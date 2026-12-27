@@ -17,7 +17,8 @@ CREATE INDEX IF NOT EXISTS idx_risk_scores_band_date
     ON risk_scores (band, snapshot_date);
 
 -- 현재 위험 구간 기업 목록 (가장 최근 스냅샷 기준)
-CREATE OR REPLACE VIEW watchlist AS
+DROP VIEW IF EXISTS watchlist;
+CREATE VIEW watchlist AS
 SELECT c.corp_name, c.stock_code, r.bsns_year, r.z2,
        r.impairment_pct, r.current_ratio_pct, r.debt_ratio_pct, r.snapshot_date
 FROM risk_scores r
