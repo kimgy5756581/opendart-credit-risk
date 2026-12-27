@@ -11,13 +11,15 @@ CREATE TABLE IF NOT EXISTS event_rules (
 );
 
 INSERT INTO event_rules (rule_id, pattern, exclude, event_type, severity) VALUES
-    ('delisting',    '상장폐지',       '해제|취소|철회|이의신청|관련|우려|정리매매|사유|여부|심사|안내|기간변경', 'delisting', 3),
-    ('rehab',        '회생절차',       '해제|취소|철회|종결|폐지', 'rehab',        3),
-    ('bankruptcy',   '부도',           '해제|취소',               'bankruptcy',   3),
-    ('admin_issue',  '관리종목지정',   '해제|취소|철회|우려',     'admin_issue',  2),
-    ('audit_opinion','감사의견',       '적정',                    'audit_opinion',2),
+    ('delisting',    '상장폐지',       '해제|취소|철회|이의신청|관련|우려|정리매매|여부|안내|기간변경|이전상장|합병|자진', 'delisting', 3),
+    ('rehab',        '회생절차',       '해제|취소|철회|종결|폐지|자회사|종속회사|타법인', 'rehab', 3),
+    ('bankruptcy',   '부도',           '해제|취소|자회사|종속회사|타법인', 'bankruptcy', 3),
+    ('admin_issue',  '관리종목\s*지정', '해제|취소|철회|우려',     'admin_issue',  2),
+    ('audit_opinion','감사의견',       '(?<![부비])적정',          'audit_opinion',2),
     ('trading_halt', '거래정지',       '해제|취소|무상증자|병합|분할|액면|감자|전자등록|풍문|기간변경', 'trading_halt', 1),
-    ('dissolution',  '해산',           '취소|철회',               'dissolution',  3)
+    ('dissolution',  '해산',           '취소|철회',               'dissolution',  3),
+    ('delisting_cause', '상장폐지\s*사유', '해제|취소|철회',       'delisting_cause', 2),
+    ('substantive_review', '상장적격성\s*실질심사', '해제|취소|철회', 'substantive_review', 2)
 ON CONFLICT (rule_id) DO UPDATE SET
     pattern = EXCLUDED.pattern,
     exclude = EXCLUDED.exclude,
@@ -36,14 +38,19 @@ CREATE TABLE IF NOT EXISTS credit_events (
 CREATE INDEX IF NOT EXISTS idx_credit_events_corp_dt
     ON credit_events (corp_code, event_dt);
 
--- 규칙으로 credit_events를 다시 만드는 쿼리 (규칙 수정 후 실행)
--- INSERT INTO credit_events (rcept_no, corp_code, event_type, severity, event_dt, rule_id)
--- SELECT d.rcept_no, d.corp_code, r.event_type, r.severity, d.rcept_dt, r.rule_id
--- FROM disclosures d
--- JOIN event_rules r
---   ON d.report_nm LIKE '%' || r.pattern || '%'
---  AND (r.exclude IS NULL OR d.report_nm !~ r.exclude)
--- ON CONFLICT (rcept_no) DO NOTHING;
+-- 규칙으로 credit_events를 다시 만드는 절차. 규칙을 고치면 이걸 호출한다.
+-- 전부 지우고 다시 넣어야 옛 규칙의 잔재가 남지 않는다.
+CREATE OR REPLACE PROCEDURE rebuild_credit_events() LANGUAGE sql AS $$
+  DELETE FROM credit_events;
+  INSERT INTO credit_events (rcept_no, corp_code, event_type, severity, event_dt, rule_id)
+  SELECT DISTINCT ON (d.rcept_no)
+         d.rcept_no, d.corp_code, r.event_type, r.severity, d.rcept_dt, r.rule_id
+  FROM disclosures d
+  JOIN event_rules r
+    ON d.report_nm ~ r.pattern
+   AND (r.exclude IS NULL OR d.report_nm !~ r.exclude)
+  ORDER BY d.rcept_no, r.severity DESC, r.rule_id;
+$$;
 
 -- 라벨 뷰: 사업보고서 최초 접수일(signal_dt) 이후 365일 안에
 -- severity 2 이상 이벤트가 있으면 y=1. 관측 기간이 끝나지 않았으면 y=NULL.

@@ -9,8 +9,8 @@ WITH p AS (
         MAX(amount) FILTER (WHERE account_nm = '자산총계')   AS ta,
         MAX(amount) FILTER (WHERE account_nm = '유동자산')   AS ca,
         MAX(amount) FILTER (WHERE account_nm = '유동부채')   AS cl,
-        MAX(amount) FILTER (WHERE account_nm = '이익잉여금') AS re,
-        MAX(amount) FILTER (WHERE account_nm = '영업이익')   AS ebit,
+        MAX(amount) FILTER (WHERE account_nm IN ('이익잉여금', '이익잉여금(결손금)')) AS re,
+        MAX(amount) FILTER (WHERE account_nm IN ('영업이익', '영업이익(손실)')) AS ebit,
         MAX(amount) FILTER (WHERE account_nm = '자본총계')   AS te,
         MAX(amount) FILTER (WHERE account_nm = '부채총계')   AS tl,
         MAX(amount) FILTER (WHERE account_nm = '자본금')     AS cap
@@ -69,3 +69,30 @@ JOIN labels l USING (corp_code, bsns_year)
 WHERE l.y IS NOT NULL AND NOT l.already_distressed AND s.impairment_pct IS NOT NULL
 GROUP BY 1
 ORDER BY 1;
+
+-- 검증 4: 기준선 비교. 영업손실 단일 플래그의 lift와 나란히 놓는다.
+WITH joined AS (
+    SELECT s.z2, l.y, (p.ebit < 0) AS op_loss
+    FROM credit_signals s
+    JOIN labels l USING (corp_code, bsns_year)
+    LEFT JOIN LATERAL (
+        SELECT MAX(amount) AS ebit FROM fin_primary f
+        WHERE f.corp_code = s.corp_code AND f.bsns_year = s.bsns_year
+          AND f.reprt_code = '11011'
+          AND f.account_nm IN ('영업이익', '영업이익(손실)')
+    ) p ON true
+    WHERE l.y IS NOT NULL AND NOT l.already_distressed AND s.z2 IS NOT NULL
+)
+SELECT
+    ROUND(100.0 * AVG(y), 2) AS base_rate_pct,
+    ROUND(100.0 * AVG(y) FILTER (WHERE op_loss), 2) AS op_loss_rate_pct,
+    ROUND(AVG(y) FILTER (WHERE op_loss) / NULLIF(AVG(y), 0), 2) AS op_loss_lift
+FROM joined;
+
+-- 검증 5: z2가 NULL이라 빠지는 표본과 그 안의 이벤트 수
+SELECT COUNT(*) AS labeled,
+       COUNT(s.z2) AS with_z2,
+       COUNT(*) FILTER (WHERE s.z2 IS NULL AND l.y = 1) AS events_lost
+FROM labels l
+LEFT JOIN credit_signals s USING (corp_code, bsns_year)
+WHERE l.y IS NOT NULL AND NOT l.already_distressed;
