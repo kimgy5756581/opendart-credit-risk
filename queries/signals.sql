@@ -2,29 +2,7 @@
 -- 신호 기준일은 회계연도 말이 아니라 사업보고서 접수일(signal_dt)이다.
 -- 2025년 재무는 2026년 3월에야 공개되므로 그 전 시점에 쓰면 미래 정보가 된다.
 
--- 신호 계산: 자본잠식률, Altman Z″(장부가), 유동비율, 부채비율
-CREATE OR REPLACE VIEW credit_signals AS
-WITH p AS (
-    SELECT corp_code, bsns_year,
-        MAX(amount) FILTER (WHERE account_nm = '자산총계')   AS ta,
-        MAX(amount) FILTER (WHERE account_nm = '유동자산')   AS ca,
-        MAX(amount) FILTER (WHERE account_nm = '유동부채')   AS cl,
-        MAX(amount) FILTER (WHERE account_nm IN ('이익잉여금', '이익잉여금(결손금)')) AS re,
-        MAX(amount) FILTER (WHERE account_nm IN ('영업이익', '영업이익(손실)')) AS ebit,
-        MAX(amount) FILTER (WHERE account_nm = '자본총계')   AS te,
-        MAX(amount) FILTER (WHERE account_nm = '부채총계')   AS tl,
-        MAX(amount) FILTER (WHERE account_nm = '자본금')     AS cap
-    FROM fin_primary
-    WHERE reprt_code = '11011' AND currency = 'KRW'
-    GROUP BY corp_code, bsns_year
-)
-SELECT corp_code, bsns_year,
-    ROUND(100.0 * (cap - te) / NULLIF(cap, 0), 1) AS impairment_pct,
-    ROUND((6.56 * (ca - cl) + 3.26 * re + 6.72 * ebit) / NULLIF(ta, 0)
-          + 1.05 * te::numeric / NULLIF(tl, 0), 2) AS z2,
-    ROUND(100.0 * ca / NULLIF(cl, 0), 1) AS current_ratio_pct,
-    ROUND(100.0 * tl / NULLIF(te, 0), 1) AS debt_ratio_pct
-FROM p;
+-- 신호 뷰 credit_signals의 정본 정의는 migrations/005_clip_and_params.sql
 
 -- 검증 1: Z″ 구간별 이벤트율. 구간이 나빠질수록 이벤트율이
 -- 단조 증가하면 신호가 방향을 잡고 있는 것이다.
