@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS financial_accounts (
     sj_div      CHAR(3) NOT NULL,              -- BS 재무상태표, IS 손익계산서 등
     account_nm  TEXT NOT NULL,                 -- 계정명 (예: 자산총계, 부채총계, 매출액)
     amount      BIGINT,                        -- 당기 금액. 쉼표 문자열을 숫자로 변환, 결측은 NULL
+    prev_amount BIGINT,                        -- 같은 보고서의 재작성 전기 금액 (YoY 계산용)
     currency    CHAR(3) NOT NULL DEFAULT 'KRW',
     rcept_no    CHAR(14),                      -- 이 숫자가 실린 공시 접수번호
     ord         SMALLINT,                      -- 응답 내 계정 순서
@@ -93,7 +94,7 @@ CREATE TABLE IF NOT EXISTS collection_runs (
     started_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     finished_at   TIMESTAMPTZ,
     status        TEXT NOT NULL DEFAULT 'running'
-                  CHECK (status IN ('running', 'success', 'failed')),
+                  CHECK (status IN ('running', 'success', 'partial', 'failed')),
     rows_fetched  INTEGER NOT NULL DEFAULT 0,
     rows_upserted INTEGER NOT NULL DEFAULT 0,
     error_message TEXT
@@ -102,3 +103,15 @@ CREATE TABLE IF NOT EXISTS collection_runs (
 CREATE INDEX IF NOT EXISTS idx_collection_runs_started ON collection_runs (started_at DESC);
 
 COMMENT ON TABLE collection_runs IS '수집 실행 로그. 성공·실패와 처리 행 수를 남긴다.';
+
+-- 분석용 대표 재무제표 뷰. 기업·연도 단위로 연결(CFS) 우선, 없으면 별도(OFS).
+CREATE OR REPLACE VIEW fin_primary AS
+WITH pick AS (
+    SELECT corp_code, bsns_year, reprt_code,
+           CASE WHEN bool_or(fs_div = 'CFS') THEN 'CFS' ELSE 'OFS' END AS fs_div
+    FROM financial_accounts
+    GROUP BY corp_code, bsns_year, reprt_code
+)
+SELECT f.*
+FROM financial_accounts f
+JOIN pick p USING (corp_code, bsns_year, reprt_code, fs_div);

@@ -91,9 +91,12 @@ def parse_amount(value: str | None) -> int | None:
         return None
     if text.startswith("(") and text.endswith(")"):  # 회계식 음수 표기
         text = "-" + text[1:-1]
+    text = text.replace("−", "-")  # 유니코드 마이너스
+    from decimal import Decimal, InvalidOperation
+
     try:
-        return int(float(text))
-    except ValueError:
+        return int(Decimal(text))
+    except InvalidOperation:
         return None
 
 
@@ -126,6 +129,7 @@ def financial_rows(raw_rows: list[dict]) -> list[tuple]:
                 raw["sj_div"],
                 raw["account_nm"].strip(),
                 parse_amount(raw.get("thstrm_amount")),
+                parse_amount(raw.get("frmtrm_amount")),
                 raw.get("currency") or "KRW",
                 raw.get("rcept_no") or None,
                 int(raw["ord"]) if str(raw.get("ord", "")).isdigit() else None,
@@ -162,6 +166,8 @@ def connect_db():
 def upsert_companies(conn, rows: list[tuple]) -> int:
     from psycopg2.extras import execute_values
 
+    rows = list({row[0]: row for row in rows}.values())
+
     with conn.cursor() as cursor:
         execute_values(
             cursor,
@@ -195,8 +201,20 @@ def upsert_companies(conn, rows: list[tuple]) -> int:
 def upsert_financials(conn, rows: list[tuple]) -> int:
     from psycopg2.extras import execute_values
 
-    # 같은 PK가 한 배치에 두 번 오면 ON CONFLICT가 실패하므로 마지막 값만 남긴다.
-    rows = list({row[:6]: row for row in rows}.values())
+    # 같은 PK가 한 배치에 두 번 오면 접수번호가 최신인 행을 남긴다.
+    # 2026-12-27 확인: 중복 23,004건은 전부 같은 접수번호·같은 금액이었다
+    # (당기순이익이 ord 29와 61에 반복). 금액까지 다른 충돌은 따로 센다.
+    best: dict[tuple, tuple] = {}
+    conflicts = 0
+    for row in rows:
+        key = row[:6]
+        if key in best and best[key][6] != row[6]:
+            conflicts += 1
+        if key not in best or (row[9] or "") >= (best[key][9] or ""):
+            best[key] = row
+    if conflicts:
+        print(f"경고: 금액이 다른 중복 PK {conflicts}건")
+    rows = list(best.values())
 
     with conn.cursor() as cursor:
         execute_values(
@@ -204,15 +222,18 @@ def upsert_financials(conn, rows: list[tuple]) -> int:
             """
             INSERT INTO financial_accounts
                 (corp_code, bsns_year, reprt_code, fs_div, sj_div, account_nm,
-                 amount, currency, rcept_no, ord)
+                 amount, prev_amount, currency, rcept_no, ord)
             VALUES %s
             ON CONFLICT (corp_code, bsns_year, reprt_code, fs_div, sj_div, account_nm)
             DO UPDATE SET
                 amount = EXCLUDED.amount,
+                prev_amount = EXCLUDED.prev_amount,
                 currency = EXCLUDED.currency,
                 rcept_no = EXCLUDED.rcept_no,
                 ord = EXCLUDED.ord,
                 collected_at = now()
+            WHERE financial_accounts.amount IS DISTINCT FROM EXCLUDED.amount
+               OR financial_accounts.prev_amount IS DISTINCT FROM EXCLUDED.prev_amount
             """,
             rows,
         )

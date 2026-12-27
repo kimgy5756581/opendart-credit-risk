@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -60,6 +61,7 @@ def main() -> int:
         print("DATABASE_URL이 없어 dry-run으로 진행합니다. .env를 확인하세요.")
     run_id = start_run(conn, "backfill", f"{years} 사업보고서")
     fetched = upserted = 0
+    failed: list = []
     try:
         companies = [row for row in fetch_corp_codes(key) if row.get("stock_code")]
         if args.corp_codes:
@@ -90,10 +92,14 @@ def main() -> int:
                     )
                 except Exception as error:
                     print(f"  {year} 배치 {start} 실패, 건너뜀: {error}")
+                    failed.append([year, start, str(error)[:200]])
                     continue
+                if data.get("status") == "013":
+                    continue  # 해당 배치에 데이터 없음: 정상
                 if data.get("status") != "000":
                     print(f"  {year} 배치 {start} status={data.get('status')} "
                           f"{data.get('message')}")
+                    failed.append([year, start, data.get("status")])
                     continue
                 rows = financial_rows(data.get("list", []))
                 year_rows += len(rows)
@@ -103,7 +109,9 @@ def main() -> int:
                     conn.commit()
                 time.sleep(args.delay)
             print(f"{year} 사업보고서 재무 행 {year_rows}개")
-        finish_run(conn, run_id, "success", fetched, upserted)
+        finish_run(conn, run_id, "partial" if failed else "success",
+                   fetched, upserted,
+                   json.dumps(failed)[:4000] if failed else None)
         print(f"완료. fetched={fetched} upserted={upserted}")
         return 0
     except Exception as error:
