@@ -23,3 +23,6 @@ FROM financial_accounts f
 JOIN pick p USING (corp_code, bsns_year, reprt_code, fs_div);
 
 COMMENT ON VIEW fin_primary IS '분석용 대표 재무제표. 자회사 없는 기업(OFS만 있음)이 분석에서 빠지지 않게 한다.';
+
+-- 재검수 1-F: 뷰가 RLS를 우회하지 않게
+ALTER VIEW fin_primary SET (security_invoker = on);

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 import time
@@ -36,7 +37,7 @@ from dart_common import (
 )
 
 
-def fetch_disclosures(key: str, days: int) -> list[dict]:
+def fetch_disclosures(key: str, days: int) -> tuple[list[dict], str | None]:
     today = date.today()
     rows: list[dict] = []
     page = 1
@@ -51,15 +52,17 @@ def fetch_disclosures(key: str, days: int) -> list[dict]:
             },
             key,
         )
+        if data.get("status") == "013":
+            break
         if data.get("status") != "000":
             print(f"list.json status={data.get('status')} {data.get('message')}")
-            break
+            return rows, data.get("status")
         rows.extend(data.get("list", []))
         if page >= int(data.get("total_page") or 1):
             break
         page += 1
         time.sleep(0.2)
-    return rows
+    return rows, None
 
 
 def main() -> int:
@@ -76,10 +79,14 @@ def main() -> int:
     run_id = start_run(conn, "daily_ingest", f"최근 {args.days}일 공시")
     fetched = upserted = 0
     try:
-        disclosures = fetch_disclosures(key, args.days)
+        disclosures, list_error = fetch_disclosures(key, args.days)
+        failed: list = []
+        if list_error:
+            failed.append(["list", list_error])
         print(f"공시 {len(disclosures)}건")
         fetched += len(disclosures)
 
+        known = disclosures
         if conn is not None:
             # 공시에 등장한 기업이 마스터에 없을 수 있어 먼저 채운다.
             master = {row["corp_code"]: row for row in fetch_corp_codes(key)}
@@ -87,6 +94,7 @@ def main() -> int:
             missing = [d["rcept_no"] for d in disclosures if d["corp_code"] not in master]
             if missing:
                 print(f"마스터에 없는 기업 공시 {len(missing)}건 건너뜀: {missing[:5]}")
+                failed.append(["missing_master", len(missing), missing[:20]])
             companies = [master[d["corp_code"]] for d in known]
             upserted += upsert_companies(conn, [company_row(row) for row in companies])
             upserted += upsert_disclosures(
@@ -94,22 +102,17 @@ def main() -> int:
             )
             conn.commit()
 
-        def report_year(row: dict) -> int:
-            match = re.search(r"\((\d{4})\.(\d{2})\)", row.get("report_nm") or "")
-            if match:
-                return int(match.group(1))
-            return int(row["rcept_dt"][:4]) - 1
-
-        annual_by_key = {
-            (row["corp_code"], report_year(row)): row
-            for row in disclosures
-            if "사업보고서" in (row.get("report_nm") or "")
-            and row.get("stock_code")
-        }
+        annual_re = re.compile(r"^(?:\[[^\]]+\])*\s*사업보고서\s*\((\d{4})\.(\d{2})\)")
+        source = known if conn is not None else disclosures
+        annual_by_key = {}
+        for row in source:
+            match = annual_re.match(row.get("report_nm") or "")
+            if match and row.get("stock_code"):
+                annual_by_key[(row["corp_code"], int(match.group(1)))] = row
         annual = list(annual_by_key.values())
         print(f"사업보고서 공시 {len(annual)}건")
-        for row in annual:
-            for year in (report_year(row),):
+        for (corp_code, year), row in annual_by_key.items():
+            for year in (year,):
                 data = fetch_json(
                     "fnlttSinglAcnt.json",
                     {
@@ -122,6 +125,7 @@ def main() -> int:
                 if data.get("status") not in ("000", "013"):
                     print(f"  {row.get('corp_name')} status={data.get('status')} "
                           f"{data.get('message')}")
+                    failed.append([corp_code, year, data.get("status")])
                     continue
                 rows = financial_rows(data.get("list", []))
                 if rows:
@@ -133,7 +137,9 @@ def main() -> int:
                     break
             time.sleep(0.2)
 
-        finish_run(conn, run_id, "success", fetched, upserted)
+        finish_run(conn, run_id, "partial" if failed else "success",
+                   fetched, upserted,
+                   json.dumps(failed)[:4000] if failed else None)
         print(f"완료. fetched={fetched} upserted={upserted}")
         return 0
     except Exception as error:

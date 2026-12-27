@@ -210,7 +210,9 @@ def upsert_financials(conn, rows: list[tuple]) -> int:
         key = row[:6]
         if key in best and best[key][6] != row[6]:
             conflicts += 1
-        if key not in best or (row[9] or "") >= (best[key][9] or ""):
+        if (key not in best or (row[9] or "") > (best[key][9] or "")
+                or (row[9] == best[key][9]
+                    and (row[10] or 999) < (best[key][10] or 999))):
             best[key] = row
     if conflicts:
         print(f"경고: 금액이 다른 중복 PK {conflicts}건")
