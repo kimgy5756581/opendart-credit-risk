@@ -1,9 +1,8 @@
 name: daily-ingest
 
 # 매일 06:00 KST = 전날 21:00 UTC
-# 주의: GitHub 호스팅 러너는 해외 IP라 OpenDART 연결이 끊길 수 있다.
-# 2026-12-27 Muse VM에서 같은 차단을 확인했다. 첫 실행 결과를 보고
-# 막히면 셀프호스티드 러너나 노트북 스케줄러로 옮긴다.
+# 2026-12-27 연결 테스트로 GitHub 러너에서 OpenDART와 Supabase 모두
+# 닿는 것을 확인했다 (connectivity-test.yml).
 on:
   schedule:
     - cron: "0 21 * * *"
@@ -24,3 +23,9 @@ jobs:
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: python scripts/daily_ingest.py --days 2
+      - name: Apply migrations and score companies
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          python scripts/apply_migration.py
+          python scripts/score_companies.py
