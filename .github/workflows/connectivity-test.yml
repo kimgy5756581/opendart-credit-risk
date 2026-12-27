@@ -1,33 +1,19 @@
 name: connectivity-test
 
-# 비밀값 없이 해외 러너에서 OpenDART와 Supabase에 닿는지 확인하고
-# 결과를 connectivity-result.txt로 커밋해 밖에서 읽을 수 있게 한다.
+# 비밀값 없이 해외 러너에서 OpenDART와 Supabase에 닿는지 확인한다.
+# 각 단계 성공 여부가 곧 결과다.
 on:
   workflow_dispatch:
   push:
     paths:
       - ".github/workflows/connectivity-test.yml"
 
-permissions:
-  contents: write
-
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Check reachability
-        run: |
-          echo "checked_at_utc $(date -u +%FT%TZ)" > connectivity-result.txt
-          curl -sS -m 20 -o /tmp/dart.json -w "opendart http=%{http_code}\n" "https://opendart.fss.or.kr/api/list.json?crtfc_key=invalid" >> connectivity-result.txt || echo "opendart curl failed" >> connectivity-result.txt
-          head -c 200 /tmp/dart.json >> connectivity-result.txt || true
-          echo >> connectivity-result.txt
-          python3 -c "import socket; s=socket.create_connection(('aws-0-ap-northeast-2.pooler.supabase.com',5432),timeout=15); print('supabase pooler tcp OK'); s.close()" >> connectivity-result.txt || echo "supabase pooler tcp FAIL" >> connectivity-result.txt
-          cat connectivity-result.txt
-      - name: Commit result
-        run: |
-          git config user.name "github-actions"
-          git config user.email "github-actions@github.com"
-          git add connectivity-result.txt
-          git commit -m "Connectivity test result" || echo "no change"
-          git push origin HEAD:main
+      - name: OpenDART HTTPS
+        run: curl -sS -m 20 -o /tmp/dart.json -w "opendart http=%{http_code}\n" "https://opendart.fss.or.kr/api/list.json?crtfc_key=invalid" && head -c 200 /tmp/dart.json
+      - name: Supabase pooler TCP
+        if: always()
+        run: python3 -c "import socket; s=socket.create_connection(('aws-0-ap-northeast-2.pooler.supabase.com',5432),timeout=15); print('supabase pooler tcp OK'); s.close()"
