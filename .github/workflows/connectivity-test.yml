@@ -1,0 +1,30 @@
+name: connectivity-test
+
+# 비밀값 없이 해외 러너에서 OpenDART와 Supabase에 닿는지 확인한다.
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/connectivity-test.yml"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: OpenDART HTTPS reachability
+        run: |
+          curl -sS -m 20 -o /tmp/dart.json -w "opendart http=%{http_code}\n" \
+            "https://opendart.fss.or.kr/api/list.json?crtfc_key=invalid" || echo "opendart curl failed"
+          head -c 200 /tmp/dart.json; echo
+      - name: Supabase pooler TCP reachability
+        run: |
+          python3 - <<'PY'
+          import socket
+          try:
+              with socket.create_connection(
+                  ("aws-0-ap-northeast-2.pooler.supabase.com", 5432), timeout=15
+              ):
+                  print("supabase pooler tcp OK")
+          except Exception as error:
+              print("supabase pooler tcp FAIL", error)
+          PY
