@@ -16,26 +16,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Check reachability and commit result
+      - name: Check reachability
         run: |
-          {
-            echo "checked_at_utc $(date -u +%FT%TZ)"
-            curl -sS -m 20 -o /tmp/dart.json -w "opendart http=%{http_code}\n" \
-              "https://opendart.fss.or.kr/api/list.json?crtfc_key=invalid" \
-              || echo "opendart curl failed"
-            head -c 200 /tmp/dart.json; echo
-            python3 - <<'PY'
-          import socket
-          try:
-              with socket.create_connection(
-                  ("aws-0-ap-northeast-2.pooler.supabase.com", 5432), timeout=15
-              ):
-                  print("supabase pooler tcp OK")
-          except Exception as error:
-              print("supabase pooler tcp FAIL", error)
-          PY
-          } > connectivity-result.txt
+          echo "checked_at_utc $(date -u +%FT%TZ)" > connectivity-result.txt
+          curl -sS -m 20 -o /tmp/dart.json -w "opendart http=%{http_code}\n" "https://opendart.fss.or.kr/api/list.json?crtfc_key=invalid" >> connectivity-result.txt || echo "opendart curl failed" >> connectivity-result.txt
+          head -c 200 /tmp/dart.json >> connectivity-result.txt || true
+          echo >> connectivity-result.txt
+          python3 -c "import socket; s=socket.create_connection(('aws-0-ap-northeast-2.pooler.supabase.com',5432),timeout=15); print('supabase pooler tcp OK'); s.close()" >> connectivity-result.txt || echo "supabase pooler tcp FAIL" >> connectivity-result.txt
           cat connectivity-result.txt
+      - name: Commit result
+        run: |
           git config user.name "github-actions"
           git config user.email "github-actions@github.com"
           git add connectivity-result.txt
