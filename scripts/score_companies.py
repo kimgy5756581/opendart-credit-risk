@@ -2,6 +2,8 @@
 직전 스냅샷 대비 위험 구간에 새로 들어간 기업을 출력한다.
 
 매일 수집(daily_ingest) 뒤에 실행하는 것을 전제로 한다.
+구간: critical(자본잠식 50% 이상 또는 자본총계 음수) / distress / grey /
+safe / unknown(z2 없음) / stale(사업보고서 접수 후 456일 경과, 상폐·미제출 추정)
 """
 
 import sys
@@ -10,9 +12,36 @@ sys.path.insert(0, "scripts")
 from dart_common import connect_db
 
 
+def ensure_model_params(cur):
+    cur.execute("SELECT distress_cut, grey_cut FROM model_params ORDER BY created_at DESC LIMIT 1")
+    row = cur.fetchone()
+    if row:
+        return row
+    # 백테스트 표본에서 하위 10% / 25% 지점을 한 번 계산해 고정한다.
+    cur.execute(
+        """
+        SELECT percentile_cont(0.10) WITHIN GROUP (ORDER BY s.z2),
+               percentile_cont(0.25) WITHIN GROUP (ORDER BY s.z2)
+        FROM credit_signals s
+        JOIN labels l USING (corp_code, bsns_year)
+        WHERE l.y IS NOT NULL AND NOT l.already_distressed AND s.z2 IS NOT NULL
+        """
+    )
+    distress_cut, grey_cut = cur.fetchone()
+    cur.execute(
+        "INSERT INTO model_params (model_version, distress_cut, grey_cut, note) "
+        "VALUES ('z2clip-v1', %s, %s, '백테스트 하위 10%%/25%% 지점, 2026-12-27 고정')",
+        (distress_cut, grey_cut),
+    )
+    print(f"model_params 고정: distress_cut={distress_cut:.2f}, grey_cut={grey_cut:.2f}")
+    return distress_cut, grey_cut
+
+
 def main():
     conn = connect_db()
     cur = conn.cursor()
+    distress_cut, grey_cut = ensure_model_params(cur)
+    conn.commit()
 
     cur.execute(
         """
@@ -22,11 +51,16 @@ def main():
         SELECT DISTINCT ON (s.corp_code)
                s.corp_code, CURRENT_DATE, s.bsns_year, s.z2, s.impairment_pct,
                s.current_ratio_pct, s.debt_ratio_pct,
-               CASE WHEN s.z2 IS NULL THEN 'unknown'
-                    WHEN s.z2 < 1.1 THEN 'distress'
-                    WHEN s.z2 < 2.6 THEN 'grey'
+               CASE WHEN l.signal_dt IS NULL OR l.signal_dt < CURRENT_DATE - 456 THEN 'stale'
+                    WHEN s.impairment_pct >= 50 OR s.equity < 0 THEN 'critical'
+                    WHEN s.z2 IS NULL THEN 'unknown'
+                    WHEN s.z2 < %s THEN 'distress'
+                    WHEN s.z2 < %s THEN 'grey'
                     ELSE 'safe' END
         FROM credit_signals s
+        JOIN companies c USING (corp_code)
+        LEFT JOIN labels l USING (corp_code, bsns_year)
+        WHERE c.corp_name NOT LIKE '%%스팩%%'
         ORDER BY s.corp_code, s.bsns_year DESC
         ON CONFLICT (corp_code, snapshot_date) DO UPDATE SET
             bsns_year = EXCLUDED.bsns_year,
@@ -35,7 +69,8 @@ def main():
             current_ratio_pct = EXCLUDED.current_ratio_pct,
             debt_ratio_pct = EXCLUDED.debt_ratio_pct,
             band = EXCLUDED.band
-        """
+        """,
+        (distress_cut, grey_cut),
     )
     print(f"스냅샷 저장: {cur.rowcount}개 기업")
     conn.commit()
@@ -48,7 +83,6 @@ def main():
     )
     print("구간별 기업 수:", cur.fetchall())
 
-    # 직전 스냅샷 대비 위험 구간 신규 진입
     cur.execute(
         """
         WITH dates AS (
@@ -57,16 +91,16 @@ def main():
                     WHERE snapshot_date < CURRENT_DATE) AS prev
             FROM risk_scores
         )
-        SELECT c.corp_name, c.stock_code, t.z2, t.bsns_year
+        SELECT c.corp_name, c.stock_code, t.band, t.z2, t.bsns_year
         FROM risk_scores t
         JOIN companies c USING (corp_code)
         CROSS JOIN dates d
-        WHERE t.snapshot_date = d.today AND t.band = 'distress'
+        WHERE t.snapshot_date = d.today AND t.band IN ('critical', 'distress')
           AND d.prev IS NOT NULL
           AND NOT EXISTS (
               SELECT 1 FROM risk_scores p
               WHERE p.corp_code = t.corp_code
-                AND p.snapshot_date = d.prev AND p.band = 'distress'
+                AND p.snapshot_date = d.prev AND p.band IN ('critical', 'distress')
           )
         ORDER BY t.z2 ASC
         """
@@ -74,11 +108,6 @@ def main():
     new_entries = cur.fetchall()
     print(f"위험 구간 신규 진입: {len(new_entries)}개")
     for row in new_entries[:20]:
-        print(row)
-
-    cur.execute("SELECT corp_name, stock_code, bsns_year, z2, impairment_pct FROM watchlist LIMIT 10")
-    print("watchlist 상위 10 (z2 낮은 순)")
-    for row in cur.fetchall():
         print(row)
     conn.close()
 
