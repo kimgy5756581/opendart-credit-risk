@@ -1,0 +1,9 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+step1_samples/*.json
+dump_*.json
+dump_*.jsonl
+diag_db.py
+*.txt 
