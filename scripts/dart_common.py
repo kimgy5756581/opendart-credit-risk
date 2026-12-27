@@ -160,11 +160,14 @@ def connect_db():
 
 
 def upsert_companies(conn, rows: list[tuple]) -> int:
+    from psycopg2.extras import execute_values
+
     with conn.cursor() as cursor:
-        cursor.executemany(
+        execute_values(
+            cursor,
             """
             INSERT INTO companies (corp_code, corp_name, corp_eng_name, stock_code, modify_date)
-            VALUES (%s, %s, %s, %s, %s)
+            VALUES %s
             ON CONFLICT (corp_code) DO UPDATE SET
                 corp_name = EXCLUDED.corp_name,
                 corp_eng_name = EXCLUDED.corp_eng_name,
@@ -177,10 +180,11 @@ def upsert_companies(conn, rows: list[tuple]) -> int:
         history = [
             (row[0], row[4], row[1], row[3]) for row in rows if row[4] is not None
         ]
-        cursor.executemany(
+        execute_values(
+            cursor,
             """
             INSERT INTO company_history (corp_code, modify_date, corp_name, stock_code)
-            VALUES (%s, %s, %s, %s)
+            VALUES %s
             ON CONFLICT (corp_code, modify_date) DO NOTHING
             """,
             history,
@@ -189,13 +193,19 @@ def upsert_companies(conn, rows: list[tuple]) -> int:
 
 
 def upsert_financials(conn, rows: list[tuple]) -> int:
+    from psycopg2.extras import execute_values
+
+    # 같은 PK가 한 배치에 두 번 오면 ON CONFLICT가 실패하므로 마지막 값만 남긴다.
+    rows = list({row[:6]: row for row in rows}.values())
+
     with conn.cursor() as cursor:
-        cursor.executemany(
+        execute_values(
+            cursor,
             """
             INSERT INTO financial_accounts
                 (corp_code, bsns_year, reprt_code, fs_div, sj_div, account_nm,
                  amount, currency, rcept_no, ord)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES %s
             ON CONFLICT (corp_code, bsns_year, reprt_code, fs_div, sj_div, account_nm)
             DO UPDATE SET
                 amount = EXCLUDED.amount,
@@ -210,13 +220,16 @@ def upsert_financials(conn, rows: list[tuple]) -> int:
 
 
 def upsert_disclosures(conn, rows: list[tuple]) -> int:
+    from psycopg2.extras import execute_values
+
     with conn.cursor() as cursor:
-        cursor.executemany(
+        execute_values(
+            cursor,
             """
             INSERT INTO disclosures
                 (rcept_no, corp_code, corp_name, stock_code, corp_cls,
                  report_nm, flr_nm, rcept_dt, rm)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES %s
             ON CONFLICT (rcept_no) DO NOTHING
             """,
             rows,
@@ -241,6 +254,7 @@ def finish_run(conn, run_id: int | None, status: str, fetched: int,
                upserted: int, error: str | None = None) -> None:
     if conn is None or run_id is None:
         return
+    conn.rollback()
     with conn.cursor() as cursor:
         cursor.execute(
             """
