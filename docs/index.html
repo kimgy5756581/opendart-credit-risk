@@ -36,13 +36,14 @@
 </header>
 <main>
   <div class="cards" id="cards"></div>
-  <input id="q" placeholder="기업 이름 검색 (예: 삼성)">
-  <table>
+  <input id="q" placeholder="전 기업 검색 (예: 삼성)">
+  <div class="note" id="count"></div>
+  <div style="overflow-x:auto"><table>
     <thead><tr>
       <th>기업</th><th>구간</th><th>Z″</th><th>자본잠식률</th><th>유동비율</th><th>부채비율</th><th>재무연도</th>
     </tr></thead>
     <tbody id="rows"><tr><td colspan="7">불러오는 중…</td></tr></tbody>
-  </table>
+  </table></div>
   <div class="note" id="meta"></div>
   <div class="note">
     critical은 자본잠식 50% 이상이거나 자본총계가 음수인 기업, distress는 Z″가 백테스트 하위 10% 기준(-0.67)보다 낮은 기업입니다.
@@ -62,14 +63,16 @@ async function get(path) {
 }
 
 let watch = [];
+let snapshotDate = null;
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 function render(list) {
   const tb = document.getElementById("rows");
   if (!list.length) { tb.innerHTML = '<tr><td colspan="7">결과 없음</td></tr>'; return; }
   tb.innerHTML = list.slice(0, 200).map(w => `<tr>
-    <td>${w.corp_name} <span style="color:#9aa0a6">${w.stock_code ?? ""}</span></td>
+    <td>${esc(w.corp_name)} <span style="color:#9aa0a6">${esc(w.stock_code ?? "")}</span></td>
     <td><span class="badge b-${w.band}">${w.band}</span></td>
     <td>${w.z2 ?? "-"}</td>
-    <td>${w.impairment_pct ?? "-"}%</td>
+    <td>${w.impairment_pct > 0 ? w.impairment_pct + "%" : "없음"}</td>
     <td>${w.current_ratio_pct ?? "-"}%</td>
     <td>${w.debt_ratio_pct ?? "-"}%</td>
     <td>${w.bsns_year}</td></tr>`).join("");
@@ -81,12 +84,13 @@ function render(list) {
     const crit = watch.filter(w => w.band === "critical").length;
     const dist = watch.filter(w => w.band === "distress").length;
     const date = watch[0]?.snapshot_date ?? "-";
+    snapshotDate = date;
     document.getElementById("cards").innerHTML = `
       <div class="card"><div class="n critical">${crit}</div><div class="l">critical 기업</div></div>
       <div class="card"><div class="n distress">${dist}</div><div class="l">distress 기업</div></div>
       <div class="card"><div class="n">${date}</div><div class="l">점수 기준일</div></div>`;
     render(watch);
-    const runs = await get("collection_runs?select=job_type,status,rows_fetched,started_at&order=id.desc&limit=1");
+    const runs = await get("collection_runs?select=job_type,status,rows_fetched,started_at&job_type=eq.daily_ingest&order=id.desc&limit=1");
     if (runs[0]) {
       document.getElementById("meta").textContent =
         `마지막 수집: ${new Date(runs[0].started_at).toLocaleString("ko-KR")} · 상태 ${runs[0].status} · 공시 ${runs[0].rows_fetched}건`;
@@ -97,9 +101,19 @@ function render(list) {
   }
 })();
 
+let timer;
 document.getElementById("q").addEventListener("input", e => {
+  clearTimeout(timer);
   const q = e.target.value.trim();
-  render(q ? watch.filter(w => w.corp_name.includes(q)) : watch);
+  if (!q) { render(watch); return; }
+  timer = setTimeout(async () => {
+    try {
+      const rows = await get("risk_scores?select=band,z2,impairment_pct,current_ratio_pct,debt_ratio_pct,bsns_year,"
+        + "companies!inner(corp_name,stock_code)"
+        + `&snapshot_date=eq.${snapshotDate}&companies.corp_name=ilike.*${encodeURIComponent(q)}*&limit=50`);
+      render(rows.map(r => ({ ...r, corp_name: r.companies.corp_name, stock_code: r.companies.stock_code })));
+    } catch { render([]); }
+  }, 300);
 });
 </script>
 </body>
