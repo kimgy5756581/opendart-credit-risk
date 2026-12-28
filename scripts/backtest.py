@@ -30,16 +30,17 @@ def main() -> None:
             JOIN credit_signals s
               ON s.corp_code = l.corp_code AND s.bsns_year = l.bsns_year
             WHERE l.y IS NOT NULL AND NOT l.already_distressed AND s.z2 IS NOT NULL
+              AND l.corp_code IN (SELECT corp_code FROM companies WHERE corp_name !~ '스팩|기업인수목적')
         )
         SELECT decile, COUNT(*), SUM(y) FROM scored GROUP BY decile ORDER BY decile
         """
     )
     rows = cur.fetchall()
-    cur.execute("DELETE FROM backtest_results WHERE model_version = 'z2clip-v1'")
+    cur.execute("DELETE FROM backtest_results WHERE model_version = 'z2clip-v2'")
     for decile, n, events in rows:
         lo, hi = wilson(events, n)
         cur.execute(
-            "INSERT INTO backtest_results VALUES ('z2clip-v1', %s, %s, %s, %s, %s, %s)",
+            "INSERT INTO backtest_results VALUES ('z2clip-v2', %s, %s, %s, %s, %s, %s)",
             (decile, n, events, events / n, lo, hi),
         )
         print(decile, n, events, f"{events / n:.4f}", f"CI {lo:.4f}-{hi:.4f}")
