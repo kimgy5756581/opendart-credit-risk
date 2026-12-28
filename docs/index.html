@@ -44,7 +44,13 @@
     </tr></thead>
     <tbody id="rows"><tr><td colspan="7">불러오는 중…</td></tr></tbody>
   </table></div>
-  <div class="note" id="meta"></div>
+  
+  <h2 style="font-size:17px;margin-top:36px">검증: Z″ 10분위별 1년 내 신용 이벤트율</h2>
+  <div class="sub">2021~2024 사업보고서 기준, 이미 부실했던 기업 제외. 막대는 이벤트율, 숫자는 95% 신뢰구간입니다.
+  하위 10%(1분위) 9.24%는 전체 평균 3.22%의 2.87배이고, 영업손실 단일 플래그 기준선(1.76배)보다 높습니다.
+  최상위 10분위가 다시 높아지는 것은 금융업 등 Z″ 가정이 안 맞는 업종이 섞인 영향으로 보고 있습니다.</div>
+  <div id="chart" style="margin-top:14px"></div>
+<div class="note" id="meta"></div>
   <div class="note">
     critical은 자본잠식 50% 이상이거나 자본총계가 음수인 기업, distress는 Z″가 백테스트 하위 10% 기준(-0.67)보다 낮은 기업입니다.
     이 화면은 투자 판단이 아니라 신호 탐지 연구 결과입니다.
@@ -99,6 +105,20 @@ function render(list) {
     document.getElementById("rows").innerHTML =
       '<tr><td colspan="7">데이터를 불러오지 못했습니다.</td></tr>';
   }
+
+  try {
+    const bt = await get("backtest_results?select=*&order=decile.asc");
+    const max = Math.max(...bt.map(b => b.ci_hi));
+    document.getElementById("chart").innerHTML = bt.map(b => `
+      <div style="display:flex;align-items:center;gap:10px;margin:4px 0;font-size:13px">
+        <div style="width:44px;color:#9aa0a6">${b.decile}분위</div>
+        <div style="flex:1;background:#1a1d24;border-radius:6px;height:18px;position:relative">
+          <div style="width:${(b.event_rate / max * 100).toFixed(1)}%;height:100%;border-radius:6px;
+               background:${b.decile === 1 ? "#ff6b6b" : "#4c6ef5"}"></div>
+        </div>
+        <div style="width:190px">${(b.event_rate * 100).toFixed(2)}% (${(b.ci_lo * 100).toFixed(1)}~${(b.ci_hi * 100).toFixed(1)}%, n=${b.n})</div>
+      </div>`).join("");
+  } catch {}
 })();
 
 let timer;
