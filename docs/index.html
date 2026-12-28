@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenDART 기업 신용 리스크 신호</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #0f1115; color: #e8eaed; }
+  header { padding: 24px 20px 8px; max-width: 960px; margin: 0 auto; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  .sub { color: #9aa0a6; font-size: 14px; line-height: 1.5; }
+  main { max-width: 960px; margin: 0 auto; padding: 16px 20px 40px; }
+  .cards { display: flex; gap: 12px; flex-wrap: wrap; margin: 16px 0; }
+  .card { background: #1a1d24; border-radius: 12px; padding: 14px 18px; min-width: 130px; }
+  .card .n { font-size: 26px; font-weight: 700; }
+  .card .l { color: #9aa0a6; font-size: 13px; margin-top: 2px; }
+  .critical { color: #ff6b6b; } .distress { color: #ffa94d; }
+  input { width: 100%; box-sizing: border-box; padding: 12px 14px; border-radius: 10px;
+          border: 1px solid #333; background: #1a1d24; color: #e8eaed; font-size: 15px; }
+  table { width: 100%; border-collapse: collapse; margin-top: 16px; font-size: 14px; }
+  th, td { padding: 9px 8px; border-bottom: 1px solid #262a33; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: #9aa0a6; font-weight: 600; }
+  .badge { padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+  .b-critical { background: #4a1f1f; color: #ff8585; }
+  .b-distress { background: #4a3419; color: #ffc078; }
+  .note { color: #9aa0a6; font-size: 13px; line-height: 1.6; margin-top: 24px; }
+  a { color: #8ab4f8; }
+</style>
+</head>
+<body>
+<header>
+  <h1>OpenDART 기업 신용 리스크 신호</h1>
+  <div class="sub">공개 재무·공시 데이터로 상장기업의 부실 신호를 매일 계산합니다.
+  Altman Z″ 하위 10% 기업의 1년 내 신용 이벤트율은 전체 평균의 2.87배였습니다 (2021~2024 사업보고서 백테스트).</div>
+</header>
+<main>
+  <div class="cards" id="cards"></div>
+  <input id="q" placeholder="기업 이름 검색 (예: 삼성)">
+  <table>
+    <thead><tr>
+      <th>기업</th><th>구간</th><th>Z″</th><th>자본잠식률</th><th>유동비율</th><th>부채비율</th><th>재무연도</th>
+    </tr></thead>
+    <tbody id="rows"><tr><td colspan="7">불러오는 중…</td></tr></tbody>
+  </table>
+  <div class="note" id="meta"></div>
+  <div class="note">
+    critical은 자본잠식 50% 이상이거나 자본총계가 음수인 기업, distress는 Z″가 백테스트 하위 10% 기준(-0.67)보다 낮은 기업입니다.
+    이 화면은 투자 판단이 아니라 신호 탐지 연구 결과입니다.
+    코드와 검증 방법은 <a href="https://github.com/kimgy5756581/opendart-credit-risk">GitHub 저장소</a>에 있습니다.
+  </div>
+</main>
+<script>
+const SUPABASE_URL = "https://xncszelytoeesdaubtzz.supabase.co";
+const ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InhuY3N6ZWx5dG9lZXNkYXVidHp6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTgzMDEzNDEsImV4cCI6MjExMzg3NzM0MX0.lRntnrcT8WYbYfbzRIeLgm43vz-KOK2E4xKqDn3ByTA";
+const headers = { apikey: ANON_KEY, Authorization: "Bearer " + ANON_KEY };
+
+async function get(path) {
+  const r = await fetch(SUPABASE_URL + "/rest/v1/" + path, { headers });
+  if (!r.ok) throw new Error(r.status);
+  return r.json();
+}
+
+let watch = [];
+function render(list) {
+  const tb = document.getElementById("rows");
+  if (!list.length) { tb.innerHTML = '<tr><td colspan="7">결과 없음</td></tr>'; return; }
+  tb.innerHTML = list.slice(0, 200).map(w => `<tr>
+    <td>${w.corp_name} <span style="color:#9aa0a6">${w.stock_code ?? ""}</span></td>
+    <td><span class="badge b-${w.band}">${w.band}</span></td>
+    <td>${w.z2 ?? "-"}</td>
+    <td>${w.impairment_pct ?? "-"}%</td>
+    <td>${w.current_ratio_pct ?? "-"}%</td>
+    <td>${w.debt_ratio_pct ?? "-"}%</td>
+    <td>${w.bsns_year}</td></tr>`).join("");
+}
+
+(async () => {
+  try {
+    watch = await get("watchlist?select=*&limit=1000");
+    const crit = watch.filter(w => w.band === "critical").length;
+    const dist = watch.filter(w => w.band === "distress").length;
+    const date = watch[0]?.snapshot_date ?? "-";
+    document.getElementById("cards").innerHTML = `
+      <div class="card"><div class="n critical">${crit}</div><div class="l">critical 기업</div></div>
+      <div class="card"><div class="n distress">${dist}</div><div class="l">distress 기업</div></div>
+      <div class="card"><div class="n">${date}</div><div class="l">점수 기준일</div></div>`;
+    render(watch);
+    const runs = await get("collection_runs?select=job_type,status,rows_fetched,started_at&order=id.desc&limit=1");
+    if (runs[0]) {
+      document.getElementById("meta").textContent =
+        `마지막 수집: ${new Date(runs[0].started_at).toLocaleString("ko-KR")} · 상태 ${runs[0].status} · 공시 ${runs[0].rows_fetched}건`;
+    }
+  } catch (e) {
+    document.getElementById("rows").innerHTML =
+      '<tr><td colspan="7">데이터를 불러오지 못했습니다.</td></tr>';
+  }
+})();
+
+document.getElementById("q").addEventListener("input", e => {
+  const q = e.target.value.trim();
+  render(q ? watch.filter(w => w.corp_name.includes(q)) : watch);
+});
+</script>
+</body>
+</html>
