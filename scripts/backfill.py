@@ -49,6 +49,8 @@ def main() -> int:
                         help="특정 기업만 쉼표로 지정 (예: 00126380)")
     parser.add_argument("--batch-size", type=int, default=100,
                         help="다중회사 호출 1회당 기업 수")
+    parser.add_argument("--reprt-codes", default=ANNUAL_REPORT,
+                        help="쉼표 구분. 11011 사업, 11012 반기, 11013 1분기, 11014 3분기")
     parser.add_argument("--delay", type=float, default=0.2, help="호출 간 대기(초)")
     parser.add_argument("--dry-run", action="store_true",
                         help="DB에 넣지 않고 호출과 변환만 확인")
@@ -76,39 +78,40 @@ def main() -> int:
             conn.commit()
 
         codes = [row["corp_code"] for row in companies]
-        for year in years:
-            year_rows = 0
-            for start in range(0, len(codes), args.batch_size):
-                batch = codes[start : start + args.batch_size]
-                try:
-                    data = fetch_json(
-                        "fnlttMultiAcnt.json",
-                        {
-                            "corp_code": ",".join(batch),
-                            "bsns_year": str(year),
-                            "reprt_code": ANNUAL_REPORT,
-                        },
-                        key,
-                    )
-                except Exception as error:
-                    print(f"  {year} 배치 {start} 실패, 건너뜀: {error}")
-                    failed.append([year, start, str(error)[:200]])
-                    continue
-                if data.get("status") == "013":
-                    continue  # 해당 배치에 데이터 없음: 정상
-                if data.get("status") != "000":
-                    print(f"  {year} 배치 {start} status={data.get('status')} "
-                          f"{data.get('message')}")
-                    failed.append([year, start, data.get("status")])
-                    continue
-                rows = financial_rows(data.get("list", []))
-                year_rows += len(rows)
-                fetched += len(rows)
-                if conn is not None and rows:
-                    upserted += upsert_financials(conn, rows)
-                    conn.commit()
-                time.sleep(args.delay)
-            print(f"{year} 사업보고서 재무 행 {year_rows}개")
+        for reprt_code in [c.strip() for c in args.reprt_codes.split(',') if c.strip()]:
+         for year in years:
+                year_rows = 0
+                for start in range(0, len(codes), args.batch_size):
+                    batch = codes[start : start + args.batch_size]
+                    try:
+                        data = fetch_json(
+                            "fnlttMultiAcnt.json",
+                            {
+                                "corp_code": ",".join(batch),
+                                "bsns_year": str(year),
+                                "reprt_code": reprt_code,
+                            },
+                            key,
+                        )
+                    except Exception as error:
+                        print(f"  {year} 배치 {start} 실패, 건너뜀: {error}")
+                        failed.append([year, start, str(error)[:200]])
+                        continue
+                    if data.get("status") == "013":
+                        continue  # 해당 배치에 데이터 없음: 정상
+                    if data.get("status") != "000":
+                        print(f"  {year} 배치 {start} status={data.get('status')} "
+                              f"{data.get('message')}")
+                        failed.append([year, start, data.get("status")])
+                        continue
+                    rows = financial_rows(data.get("list", []))
+                    year_rows += len(rows)
+                    fetched += len(rows)
+                    if conn is not None and rows:
+                        upserted += upsert_financials(conn, rows)
+                        conn.commit()
+                    time.sleep(args.delay)
+                print(f"{year} reprt={reprt_code} 재무 행 {year_rows}개")
         finish_run(conn, run_id, "partial" if failed else "success",
                    fetched, upserted,
                    json.dumps(failed)[:4000] if failed else None)
