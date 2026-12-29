@@ -45,6 +45,14 @@
     <tbody id="rows"><tr><td colspan="7">불러오는 중…</td></tr></tbody>
   </table></div>
   
+  <h2 style="font-size:17px;margin-top:36px">부실 이벤트 라벨 (최근)</h2>
+  <div class="sub">공시에서 뽑은 실제 부실 이벤트입니다. 위험점수가 맞았는지 채점하는 정답표로 씁니다.
+  기업명을 누르면 DART 원문 공시가 열립니다.</div>
+  <div style="overflow-x:auto"><table>
+    <thead><tr><th>기업</th><th>이벤트</th><th>심각도</th><th>날짜</th></tr></thead>
+    <tbody id="events"><tr><td colspan="4">불러오는 중…</td></tr></tbody>
+  </table></div>
+
   <h2 style="font-size:17px;margin-top:36px">검증: Z″ 10분위별 1년 내 신용 이벤트율</h2>
   <div class="sub">2021~2024 사업보고서 기준, 이미 부실했던 기업 제외. 막대는 이벤트율, 숫자는 95% 신뢰구간입니다.
   하위 10%(1분위) 8.78%는 전체 평균 2.36%의 3.72배이고, 영업손실 단일 플래그 기준선(1.76배)보다 높습니다.
@@ -104,6 +112,22 @@ function render(list) {
   } catch (e) {
     document.getElementById("rows").innerHTML =
       '<tr><td colspan="7">데이터를 불러오지 못했습니다.</td></tr>';
+  }
+
+  try {
+    const TYPE = { delisting: "상장폐지", rehab: "회생절차", bankruptcy: "부도",
+      dissolution: "해산", admin_issue: "관리종목 지정", audit_opinion: "감사의견 비적정",
+      delisting_cause: "상장폐지 사유", substantive_review: "상장적격성 실질심사",
+      trading_halt: "거래정지" };
+    const ev = await get("credit_events?select=event_type,severity,event_dt,rcept_no,"
+      + "companies(corp_name,stock_code)&severity=gte.2&order=event_dt.desc&limit=50");
+    document.getElementById("events").innerHTML = ev.map(e => `<tr>
+      <td><a href="https://dart.fss.or.kr/dsaf001/main.do?rcpNo=${esc(e.rcept_no)}" target="_blank" rel="noopener">${esc(e.companies?.corp_name ?? "")}</a>
+      <span style="color:#9aa0a6">${esc(e.companies?.stock_code ?? "")}</span></td>
+      <td>${esc(TYPE[e.event_type] ?? e.event_type)}</td>
+      <td>${e.severity}</td><td>${esc(e.event_dt)}</td></tr>`).join("");
+  } catch {
+    document.getElementById("events").innerHTML = '<tr><td colspan="4">불러오지 못했습니다.</td></tr>';
   }
 
   try {
