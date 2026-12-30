@@ -16,8 +16,8 @@
 중도 200만원/소극형 100만원 상한안은, 20일 모의투자 실험에서
 상한을 키우면 한 종목 운이 결과를 정한다는 클로드·챗지피티
 상담 뒤 폐기됐다. 대신 하루 신규를 2종목에서 6종목(출처당
-3종목)으로 늘려 노출 속도를 높인다. 유형 차이는 상한이 아니라
-허용 구간과 위험 크기(기본 목표·위험 예산·grey 위험량)에서 낸다.
+3종목)으로 늘려 노출 속도를 높인다. 유형 차이는 위험 예산
+배수(공격형 2배/중립형 1배/보수형 절반) 하나에서만 낸다.
 """
 from __future__ import annotations
 
@@ -61,12 +61,19 @@ NO_TRADE_MIN_AMOUNT_KRW = int(SEAT_AMOUNT_KRW
                               * NO_TRADE_FRACTION_OF_SEAT)     # 50,000원
 
 # 위험 예산 총량 100은 단위 정규화일 뿐 근거가 필요한 값이 아니다.
-# 그림자 배수(대담 2배/소극 절반)는 데이터 근거가 없는 비교 실험
-# 설계값이다. 기본 목표는 이 배수로 자리 기준에서 파생하되,
-# 종목당 상한은 세 유형 모두 자리 기준 5%로 고정한다.
-# 종목당 위험량 상한은 본체와 같은 원칙으로 비중 상한과 같은
-# 값을 쓴다. 해석 한계와 민감도 확인법은 shadow.py 참조.
+# 세 유형(공격형/중립형/보수형)은 위험 예산 배수 하나만 다르다:
+# 공격형 2배, 중립형(본체 실제 투자) 1배, 보수형 절반. 배수는
+# 데이터 근거가 없는 비교 실험 설계값이다. 총예산·기본 목표·
+# 종목당 위험량 상한은 전부 이 배수 하나에서 파생한다. 허용
+# 구간(safe+grey)·대기열 순서·ML 브레이크·하루 신규 6종목·
+# 최대 보유 20종목·종목당 상한 5%는 세 유형 모두 같다.
+# 종목당 위험량 상한까지 배수로 파생하는 이유: 상한을 5로
+# 고정하면 기본 목표를 키워도(공격형 10%) 위험량 상한에 걸려
+# 중립형과 금액이 같아지고, 줄여도(보수형 2.5%) 확신 배수가
+# 상한 5%까지 되돌려 보수형이 중립형만큼 사게 된다. 배수
+# 파생이어야 한도 변수 하나가 금액을 실제로 바꾼다.
 BASE_RISK_BUDGET = 100.0
+MAIN_RISK_CAP_PCT = SEAT_PCT                                     # 5단위
 SHADOW_BOLD_MULTIPLIER = 2.0
 SHADOW_CAUTIOUS_MULTIPLIER = 0.5
 SHADOW_BOLD_BUDGET = BASE_RISK_BUDGET * SHADOW_BOLD_MULTIPLIER        # 200
@@ -75,10 +82,10 @@ SHADOW_BOLD_BASE_PCT = SEAT_PCT * SHADOW_BOLD_MULTIPLIER         # 기본 목표
 SHADOW_CAUTIOUS_BASE_PCT = SEAT_PCT * SHADOW_CAUTIOUS_MULTIPLIER  # 기본 목표 2.5%
 SHADOW_BOLD_CAP_PCT = SEAT_PCT
 SHADOW_BOLD_CAP_AMOUNT_KRW = SEAT_AMOUNT_KRW                     # 500,000원
-SHADOW_BOLD_RISK_CAP = SHADOW_BOLD_CAP_PCT
+SHADOW_BOLD_RISK_CAP = SEAT_PCT * SHADOW_BOLD_MULTIPLIER         # 10단위
 SHADOW_CAUTIOUS_CAP_PCT = SEAT_PCT
 SHADOW_CAUTIOUS_CAP_AMOUNT_KRW = SEAT_AMOUNT_KRW                 # 500,000원
-SHADOW_CAUTIOUS_RISK_CAP = SHADOW_CAUTIOUS_CAP_PCT
+SHADOW_CAUTIOUS_RISK_CAP = SEAT_PCT * SHADOW_CAUTIOUS_MULTIPLIER  # 2.5단위
 
 # 머신러닝 보조 브레이크(2026-12-30 검증 후 고정).
 # 규칙 통과(safe+grey, 자본잠식 50% 미만, 자본 양수) 종목 안에서

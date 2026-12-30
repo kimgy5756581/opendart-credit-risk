@@ -142,6 +142,22 @@ def load_today_plan(log_dir: str) -> dict | None:
     return None
 
 
+def load_shadow_plans(log_dir: str) -> dict:
+    """유형별 가장 최근 그림자 계획. 본체 계획과 따로 관리한다."""
+    plans: dict = {}
+    for path in sorted(glob.glob(
+            os.path.join(log_dir, "shadow-plan-*.json"))):
+        try:
+            with open(path, encoding="utf-8") as f:
+                plan = json.load(f)
+        except (OSError, ValueError):
+            continue
+        profile = plan.get("profile")
+        if profile:
+            plans[profile] = plan  # 파일명 날짜순이라 마지막이 최신
+    return plans
+
+
 def load_daily_comment(log_dir: str) -> dict | None:
     """logs/daily_comment.json의 한줄평. 없으면 None(빈칸)."""
     path = os.path.join(log_dir, "daily_comment.json")
@@ -181,6 +197,7 @@ def export(log_dir: str = LOG_DIR, out_path: str = DEFAULT_OUT,
     private = {
         **holdings,
         "today_plan": load_today_plan(log_dir),
+        "shadow_plans": load_shadow_plans(log_dir),
         "daily_comment": load_daily_comment(log_dir),
         "generated_at": generated_at,
     }

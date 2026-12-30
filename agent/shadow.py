@@ -1,23 +1,27 @@
 """그림자 포트폴리오: 실제 주문 없이 기록으로만 굴리는 비교 실험.
 
 같은 날 같은 입력(후보 대기열·공시 경고·단기 층 판정)을 동결해
-받고, 유형별 조건으로 판정 엔진을 따로 돌린다. 그래서 종목 선택
-자체가 유형마다 달라질 수 있다: 대담형은 grey를 허용하고 ML
-브레이크 후순위를 적용하지 않으며, 소극형은 safe만 허용한다.
-종목당 상한은 세 유형 모두 5%(50만원), 하루 신규는 세 유형 모두
-6종목(출처당 3종목)으로 고정 틀을 같게 두고, 허용 구간·위험
-크기·대기열 순서만 유형 파라미터로 바꾼다. 주문 함수는 호출하지 않는다. 체결은 소수점 수량으로
+받고, 위험 예산 배수 상수 하나만 바꿔 판정 엔진을 유형마다 따로
+돌린다. 중립형(배수 1)은 본체 실제 투자이고, 공격형(배수 2)과
+보수형(배수 절반)은 여기서 기록으로만 굴린다. 허용 구간
+(safe+grey)·대기열 순서·ML 브레이크·종목당 상한 5%(50만원)·
+하루 신규 6종목(출처당 3종목)·최대 보유 20종목은 세 유형 모두
+같다. 총예산·기본 목표·종목당 위험량 상한만 배수에서 파생한다.
+선택도 유형마다 따로 한다: 같은 대기열을 같은 순서로 보되,
+유형의 남은 위험 예산과 현금으로 계획 금액(확인형 분할 1차)을
+감당할 수 없는 후보는 건너뛰고 다음 순위를 탐색한다. 그래서
+자금·예산이 차는 후반에는 선택 종목 자체가 유형마다 달라진다.
+계획도 유형마다 따로 남긴다(logs/shadow-plan-<유형>-YYYYMMDD.json).
+주문 함수는 호출하지 않는다. 체결은 소수점 수량으로
 가정하고 수수료/세금/슬리피지는 반영하지 않으므로, 수익률은 실거래
 수익이 아니라 규칙 비교용 지표다.
 
-- 대담형(bold): 위험 예산 200(본체 100의 2배), 기본 목표는
-  자리 기준의 2배인 10%이나 종목 상한 5%에 걸린다.
-  grey 허용 확대를 위해 grey의 구간 기본 위험량을 safe와 같게
-  계산하고(Z″ 가산과 경고 배수는 그대로), 대기열에서는 ML
-  브레이크 후순위를 적용하지 않고 품질 순서로 뽑는다.
-- 소극형(cautious): 위험 예산 50(본체의 절반), 기본 목표는
-  자리 기준의 절반인 2.5%, safe 구간만 허용한다. 대기열에서
-  grey를 건너뛰고 다음 safe 순위를 탐색하므로 선택이 달라진다.
+- 공격형(bold): 위험 예산 배수 2(총예산 200, 기본 목표 10%,
+  종목당 위험량 상한 10단위). 종목 상한 5%에 걸리는 safe는
+  중립형과 금액이 같고, grey·경고 종목은 중립형보다 크게 실린다.
+- 보수형(cautious): 위험 예산 배수 절반(총예산 50, 기본 목표
+  2.5%, 종목당 위험량 상한 2.5단위). 확신 배수가 높아도
+  위험량 상한에 걸려 종목당 최대 2.5%까지만 실린다.
 - ML 브레이크형(ml_brake)/ML 무브레이크형(ml_no_brake): 본체와
   같은 예산 100·기본 목표 5%·상한 5%·safe+grey 조건에서 ML 브레이크만
   켜고 끈 쌍이다. 축소 폭이 검증되지 않아, 브레이크 효과를
@@ -38,7 +42,8 @@ from __future__ import annotations
 import json
 import os
 
-from config import (BASE_RISK_BUDGET, MAIN_CAP_PCT, MAX_HOLDINGS,
+from config import (BASE_RISK_BUDGET, MAIN_BASE_PCT, MAIN_CAP_PCT,
+                    MAIN_RISK_CAP_PCT, MAX_HOLDINGS,
                     MAX_NEW_PER_DAY, MAX_NEW_PER_SOURCE, SEAT_PCT,
                     SHADOW_BOLD_BASE_PCT, SHADOW_BOLD_BUDGET,
                     SHADOW_BOLD_CAP_PCT, SHADOW_BOLD_MULTIPLIER,
@@ -53,33 +58,32 @@ STATE_FILENAME = "shadow_state.json"
 NO_TRADE_KRW = 1_000  # 이보다 작은 가상 거래는 먼지라 하지 않는다
 
 # 배수 2배/절반은 데이터 근거가 없는 비교 실험 설계값이다
-# (config.py에서 본체 자리 기준에 맞춰 파생). 해석 한계:
-# 대담형은 예산·상한뿐 아니라 grey 기본 위험량까지 safe로
-# 낮추고 소극형은 safe만 허용하므로, 본체와의 차이는 위험
-# 배수 하나의 효과가 아니라 조건 묶음의 효과다. 공정 비교가
-# 필요하면 본체와 같은 조건에서 배수만 바꾼 프로필을 따로
-# 두는 것이 민감도 확인법이다. 운영 중에는 바꾸지 않는다.
+# (config.py에서 본체 자리 기준에 맞춰 파생). 세 유형은 이
+# 배수 하나만 다르므로, 유형 간 차이는 위험 예산 한도의
+# 효과로 해석할 수 있다. 운영 중에는 바꾸지 않는다.
+# 중립형은 그림자가 아니라 본체 실제 투자다. 아래 NEUTRAL은
+# 본체(daily_run allocate 기본값)와 같은 값인지 검증하는 기준이다.
 PROFILES: dict[str, dict] = {
     "bold": {
-        "label": "대담형",
+        "label": "공격형",
         "budget_multiplier": SHADOW_BOLD_MULTIPLIER,
         "total_budget": SHADOW_BOLD_BUDGET,
         "base_pct": SHADOW_BOLD_BASE_PCT,
         "cap_pct": SHADOW_BOLD_CAP_PCT,
         "risk_cap": SHADOW_BOLD_RISK_CAP,
         "allowed_bands": ("safe", "grey"),
-        "grey_base_risk_as_safe": True,
+        "grey_base_risk_as_safe": False,
         "ml_brake_enabled": True,
-        "ignore_ml_demotion": True,
+        "ignore_ml_demotion": False,
     },
     "cautious": {
-        "label": "소극형",
+        "label": "보수형",
         "budget_multiplier": SHADOW_CAUTIOUS_MULTIPLIER,
         "total_budget": SHADOW_CAUTIOUS_BUDGET,
         "base_pct": SHADOW_CAUTIOUS_BASE_PCT,
         "cap_pct": SHADOW_CAUTIOUS_CAP_PCT,
         "risk_cap": SHADOW_CAUTIOUS_RISK_CAP,
-        "allowed_bands": ("safe",),
+        "allowed_bands": ("safe", "grey"),
         "grey_base_risk_as_safe": False,
         "ml_brake_enabled": True,
         "ignore_ml_demotion": False,
@@ -109,6 +113,28 @@ PROFILES: dict[str, dict] = {
         "ml_brake_enabled": False,
         "ignore_ml_demotion": True,
     },
+}
+
+# 중립형(본체 실제 투자) 기준값. 그림자로 따로 굴리지 않는다.
+# daily_run의 allocate 호출이 이 값(배수 1)과 같은지 테스트로 고정한다.
+NEUTRAL_PROFILE: dict = {
+    "label": "중립형",
+    "budget_multiplier": 1.0,
+    "total_budget": BASE_RISK_BUDGET,
+    "base_pct": MAIN_BASE_PCT,
+    "cap_pct": MAIN_CAP_PCT,
+    "risk_cap": MAIN_RISK_CAP_PCT,
+    "allowed_bands": ("safe", "grey"),
+    "grey_base_risk_as_safe": False,
+    "ml_brake_enabled": True,
+    "ignore_ml_demotion": False,
+}
+# 세 유형: 배수에서 파생되는 값(total_budget/base_pct/risk_cap)과
+# 라벨을 빼면 전부 같아야 한다. 테스트가 이 불변식을 고정한다.
+TYPE_PROFILES: dict[str, dict] = {
+    "bold": PROFILES["bold"],
+    "neutral": NEUTRAL_PROFILE,
+    "cautious": PROFILES["cautious"],
 }
 
 
@@ -186,17 +212,41 @@ def _position_value(positions: dict, prices: dict) -> float:
     return total
 
 
-def select_from_queues(cfg: dict, queues: dict, positions: dict,
-                       banned_codes: set[str]) -> list[dict]:
-    """유형 조건으로 대기열에서 오늘 신규 종목을 따로 뽑는다.
+def _candidate_cost(cfg: dict, item: dict,
+                    equity: float) -> tuple[float, int]:
+    """후보 1종목의 위험 예산 사용량과 1차 계획 금액(목표의 절반).
+
+    선택 단계 추정치다. 실제 목표 금액은 선택+보유 전체를 함께
+    배분하는 _targets가 정한다. 같은 allocate 규칙을 쓰므로
+    유형 차이는 배수 파생 값에서만 나온다.
+    """
+    entry = apply_ml_brake(
+        [dict(item)], enabled=cfg.get("ml_brake_enabled", True))[0]
+    alloc = allocate([entry], total_budget=1e18,
+                     cap_pct=cfg["cap_pct"], risk_cap=cfg["risk_cap"],
+                     base_pct=cfg["base_pct"])[0]
+    target_krw = int(equity * alloc["weight_pct"] / 100)
+    return float(alloc["budget_used"]), (target_krw + 1) // 2
+
+
+def select_from_queues_detailed(
+        cfg: dict, queues: dict, positions: dict,
+        banned_codes: set[str], equity: float | None = None,
+        cash_krw: float | None = None,
+        held_budget_used: float = 0.0) -> tuple[list[dict], list[str]]:
+    """같은 대기열을 같은 순서로 보되 유형 한도로 따로 뽑는다.
 
     고정 틀: 최대 보유 20, 하루 신규 6, 출처당 3, 중복이면 다음
-    순위 탐색. 유형 파라미터: 허용 구간과 ML 후순위 적용 여부.
-    기존 가상 보유는 신규로 다시 뽑지 않는다.
+    순위 탐색, 대기열 순서(queue_rank, ML 후순위 반영)는 세 유형
+    동일. 유형 차이는 남은 위험 예산(total_budget - 보유 사용량)과
+    현금뿐이다. 한도를 넘는 후보는 건너뛰고 다음 순위를 탐색하며,
+    건너뛴 종목코드를 함께 반환한다. 자금·예산이 차면 선택이
+    유형마다 달라지는 지점이 여기다.
     """
     seats = max(0, MAX_HOLDINGS - len(positions))
     capacity = min(seats, MAX_NEW_PER_DAY)
     selected, seen = [], set(positions) | set(banned_codes)
+    skipped_budget: list[str] = []
     sources = [s for s in ("liquidity_core", "hidden_gem")
                if (queues or {}).get(s)]
     ordered_by_source = {}
@@ -206,6 +256,8 @@ def select_from_queues(cfg: dict, queues: dict, positions: dict,
         ordered_by_source[source] = sorted(
             queues[source], key=lambda r: r.get(rank_key) or 999)
     taken_by_source = {s: 0 for s in sources}
+    budget_used = float(held_budget_used)
+    planned_total = 0
     while len(selected) < capacity:
         progressed = False
         for source in sources:
@@ -216,17 +268,36 @@ def select_from_queues(cfg: dict, queues: dict, positions: dict,
                 code = item["stock_code"]
                 if code in seen or item.get("band") not in cfg["allowed_bands"]:
                     continue
+                if equity:
+                    cost, planned = _candidate_cost(cfg, item, equity)
+                    if budget_used + cost > cfg["total_budget"] + 1e-9 \
+                            or (cash_krw is not None
+                                and planned_total + planned > cash_krw):
+                        if code not in skipped_budget:
+                            skipped_budget.append(code)
+                        continue
+                else:
+                    cost, planned = 0.0, 0
                 chosen = dict(item)
                 chosen["candidate_source"] = source
                 chosen["shadow_selected"] = True
                 selected.append(chosen)
                 seen.add(code)
                 taken_by_source[source] += 1
+                budget_used += cost
+                planned_total += planned
                 progressed = True
                 break
         if not progressed:
             break
-    return selected
+    return selected, skipped_budget
+
+
+def select_from_queues(cfg: dict, queues: dict, positions: dict,
+                       banned_codes: set[str], **kwargs) -> list[dict]:
+    """select_from_queues_detailed의 선택 목록만 반환한다."""
+    return select_from_queues_detailed(
+        cfg, queues, positions, banned_codes, **kwargs)[0]
 
 
 def _targets(profile_cfg: dict, pass_items: list[dict],
@@ -299,7 +370,8 @@ def _run_profile(name: str, cfg: dict, profile: dict,
                  pass_items: list[dict], short_term_results: dict,
                  prices: dict, banned_codes: set[str],
                  run_date: str, run_at: str,
-                 selected: list[dict] | None = None) -> dict:
+                 selected: list[dict] | None = None,
+                 skipped_budget_codes: list[str] | None = None) -> dict:
     positions = profile.setdefault("positions", {})
     initial = float(profile.get("initial_capital_krw") or 0)
     last_equity = float(profile.get("last_equity_krw") or initial)
@@ -334,6 +406,7 @@ def _run_profile(name: str, cfg: dict, profile: dict,
             src: [s["stock_code"] for s in (selected or [])
                   if s.get("candidate_source") == src]
             for src in ("liquidity_core", "hidden_gem")},
+        "skipped_budget_codes": list(skipped_budget_codes or []),
         "initial_capital_krw": int(initial),
     }
 
@@ -443,6 +516,76 @@ def _run_profile(name: str, cfg: dict, profile: dict,
                   missing, stale, turnover)
 
 
+def shadow_plan_filename(profile: str, run_date: str) -> str:
+    # 본체 계획(plan-YYYYMMDD.json)과 섞이지 않게 접두사를 둔다.
+    # load_staged_state/export의 plan-*.json 탐색에 걸리지 않는다.
+    return f"shadow-plan-{profile}-{run_date.replace('-', '')}.json"
+
+
+def build_shadow_plan(record: dict, selected: list[dict] | None,
+                      run_date: str, run_at: str) -> dict:
+    """유형별 하루 계획. 신규는 확인형 분할 1차(목표 절반)까지만.
+
+    본체 계획과 같은 모양(종목/목표/계획 금액/차수/상태)이되
+    virtual=True, ordered=False라 실제 주문 경로와 섞이지 않는다.
+    """
+    source_by_code = {s["stock_code"]: s.get("candidate_source")
+                      for s in (selected or [])}
+    items, held_items = [], []
+    for t in record.get("targets") or []:
+        entry = {
+            "stock_code": t["stock_code"],
+            "corp_name": t.get("corp_name"),
+            "band": t.get("band"),
+            "candidate_source": source_by_code.get(t["stock_code"]),
+            "weight_pct": t.get("weight_pct"),
+            "target_amount_krw": t.get("target_amount_krw"),
+        }
+        if t["stock_code"] in source_by_code:
+            target = int(t.get("target_amount_krw") or 0)
+            planned = (target + 1) // 2
+            items.append({**entry, "planned_amount_krw": planned,
+                          "remaining_after_krw": target - planned,
+                          "tranche": 1, "status": "virtual_planned"})
+        else:
+            held_items.append({**entry, "status": "virtual_held"})
+    return {
+        "record_type": "shadow_execution_plan",
+        "profile": record.get("profile"),
+        "profile_label": record.get("profile_label"),
+        "plan_date": run_date,
+        "created_at": run_at,
+        "virtual": True,
+        "ordered": False,
+        "config": record.get("config"),
+        "selected_codes": record.get("selected_codes") or [],
+        "selected_by_source": record.get("selected_by_source") or {},
+        "skipped_budget_codes": record.get("skipped_budget_codes") or [],
+        "items": items,
+        "held_items": held_items,
+        "target_total_krw": sum(i["target_amount_krw"] or 0 for i in items),
+        "planned_total_krw": sum(i["planned_amount_krw"] for i in items),
+        "cash_krw": record.get("cash_krw"),
+        "invested_krw": record.get("invested_krw"),
+        "equity_krw": record.get("equity_krw"),
+    }
+
+
+def save_shadow_plan(log_dir: str | None, plan: dict) -> str | None:
+    if not log_dir:
+        return None
+    os.makedirs(log_dir, exist_ok=True)
+    name = shadow_plan_filename(plan["profile"], plan["plan_date"])
+    path = os.path.join(log_dir, name)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(plan, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+    return name
+
+
+
 def run_shadow(pass_items: list[dict],
                short_term_results: dict | None = None,
                prices: dict | None = None,
@@ -453,7 +596,7 @@ def run_shadow(pass_items: list[dict],
                state: dict | None = None,
                banned_codes: set[str] | None = None,
                queues: dict | None = None) -> list[dict]:
-    """두 프로필을 하루치 가상 리밸런싱하고 그림자 기록 2건을 반환한다.
+    """프로필마다 하루치 가상 리밸런싱하고 그림자 기록을 반환한다.
 
     pass_items는 가드레일 통과 + 공시 경고가 붙은 종목 목록이다.
     차단 종목이 섞여 들어와도 허용 구간(safe/grey) 밖이라 사지 않는다.
@@ -465,21 +608,55 @@ def run_shadow(pass_items: list[dict],
     banned = set(banned_codes or set())
     records = []
     for name, cfg in PROFILES.items():
+        profile_state = state[name]
+        positions = profile_state.get("positions") or {}
         if queues:
-            # 유형별 엔진 실행: 같은 대기열에서 자기 조건으로 뽑고,
-            # 기존 가상 보유만 유지 대상으로 함께 배분한다.
-            selected = select_from_queues(
-                cfg, queues, state[name].get("positions") or {}, banned)
+            # 유형별 엔진 실행: 같은 대기열·같은 순서에서 자기
+            # 위험 예산·현금 한도로 뽑고, 기존 가상 보유만 유지
+            # 대상으로 함께 배분한다.
             held_items = [p for p in pass_items
-                          if p["stock_code"]
-                          in (state[name].get("positions") or {})]
+                          if p["stock_code"] in positions]
+            equity_before = float(profile_state.get("cash_krw") or 0) \
+                + _position_value(positions, clean)
+            held_eligible = [dict(p) for p in held_items
+                             if p.get("band") in cfg["allowed_bands"]
+                             and p["stock_code"] in clean]
+            held_budget_used = sum(
+                a["budget_used"] for a in allocate(
+                    [apply_ml_brake([p], enabled=cfg.get(
+                        "ml_brake_enabled", True))[0]
+                     for p in held_eligible],
+                    total_budget=1e18, cap_pct=cfg["cap_pct"],
+                    risk_cap=cfg["risk_cap"],
+                    base_pct=cfg["base_pct"])) if held_eligible else 0.0
+            selected, skipped = select_from_queues_detailed(
+                cfg, queues, positions, banned,
+                equity=equity_before,
+                cash_krw=float(profile_state.get("cash_krw") or 0),
+                held_budget_used=held_budget_used)
             pool = selected + [p for p in held_items
                                if p["stock_code"] not in
                                {s["stock_code"] for s in selected}]
         else:
-            selected, pool = None, pass_items
-        records.append(_run_profile(
-            name, cfg, state[name], pool, short_term_results or {},
-            clean, banned, run_date, run_at, selected=selected))
+            selected, skipped, pool = None, [], pass_items
+        record = _run_profile(
+            name, cfg, profile_state, pool, short_term_results or {},
+            clean, banned, run_date, run_at, selected=selected,
+            skipped_budget_codes=skipped)
+        # 계획은 유형마다 따로 남긴다. 중복 실행이면 기존 계획을
+        # 덮지 않고 파일 이름만 기록에 붙인다.
+        plan_name = shadow_plan_filename(name, run_date)
+        if record.get("status") == "virtual_rebalanced":
+            plan = build_shadow_plan(record, selected, run_date, run_at)
+            record["plan_target_total_krw"] = plan["target_total_krw"]
+            record["plan_planned_total_krw"] = plan["planned_total_krw"]
+            record["plan_file"] = save_shadow_plan(log_dir, plan) \
+                or plan_name
+        else:
+            record["plan_target_total_krw"] = None
+            record["plan_planned_total_krw"] = None
+            record["plan_file"] = plan_name if log_dir and os.path.exists(
+                os.path.join(log_dir, plan_name)) else None
+        records.append(record)
     save_state(log_dir, state)
     return records

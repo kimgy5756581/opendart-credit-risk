@@ -50,7 +50,9 @@ import sys
 from datetime import date, datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from config import CAPITAL_KRW, MAIN_CAP_AMOUNT_KRW  # noqa: E402
+from config import (BASE_RISK_BUDGET, CAPITAL_KRW,  # noqa: E402
+                    MAIN_BASE_PCT, MAIN_CAP_AMOUNT_KRW, MAIN_CAP_PCT,
+                    MAIN_RISK_CAP_PCT)
 from candidates import (  # noqa: E402
     SOURCE_HELD, SOURCE_STAGED, WATCH_PANEL_CODES, build_candidates,
     collect_candidate_inputs, fetch_candidate_rows)
@@ -780,7 +782,13 @@ def run_daily(candidates: list[str] | None = None,
                    and p["stock_code"] not in banned_codes
                    and p["stock_code"] not in already_bought_today
                    and p["stock_code"] not in disclosure_failed_codes]
-    allocated = {a["stock_code"]: a for a in allocate(to_allocate)}
+    # 중립형(본체 실제 투자)은 위험 예산 배수 1이다. 공격형(2배)과
+    # 보수형(절반)은 shadow.py가 같은 allocate 규칙에 배수 파생
+    # 값만 바꿔 따로 돌린다. 허용 구간·대기열·상한은 세 유형 동일.
+    allocated = {a["stock_code"]: a for a in allocate(
+        to_allocate, total_budget=BASE_RISK_BUDGET,
+        cap_pct=MAIN_CAP_PCT, risk_cap=MAIN_RISK_CAP_PCT,
+        base_pct=MAIN_BASE_PCT)}
 
     # 배분 현금 상한: 고정 원금이 아니라 실제 주문가능 현금 기준.
     # 같은 날 이미 주문한 금액을 차감하고, 총 주문이 현금을 넘으면
@@ -1104,8 +1112,8 @@ def run_daily(candidates: list[str] | None = None,
 
     if shadow:
         # 그림자 포트폴리오: 같은 대기열·경고·단기 판정을 동결해
-        # 유형별 조건으로 엔진을 따로 돌린다. 종목 선택이 유형마다
-        # 달라질 수 있다. 실제 주문은 나가지 않는다.
+        # 위험 예산 배수만 바꿔 엔진을 유형마다 따로 돌린다.
+        # 선택·계획·금액이 유형마다 따로 관리된다. 실제 주문 없음.
         try:
             shadow_pool = [p for p in apply_ml_brake(
                                attach_quality(

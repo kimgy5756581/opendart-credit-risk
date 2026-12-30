@@ -6,7 +6,8 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from daily_run import run_daily  # noqa: E402
-from shadow import PROFILES, initial_state, load_state, run_shadow  # noqa: E402
+from shadow import (PROFILES, TYPE_PROFILES, initial_state,  # noqa: E402
+                    load_state, run_shadow, select_from_queues_detailed)
 from summary import load_logs, summarize  # noqa: E402
 
 PASS = [
@@ -33,7 +34,30 @@ SCORES = {
 
 
 class ShadowProfileTest(unittest.TestCase):
-    def test_bold_grey_expanded_cautious_safe_only(self):
+    def test_types_differ_only_by_budget_multiplier(self):
+        # 세 유형은 배수 파생 값과 라벨을 빼면 전부 같아야 한다.
+        derived = {"label", "budget_multiplier", "total_budget",
+                   "base_pct", "risk_cap"}
+        base = {k: v for k, v in TYPE_PROFILES["neutral"].items()
+                if k not in derived}
+        for name in ("bold", "cautious"):
+            cfg = {k: v for k, v in TYPE_PROFILES[name].items()
+                   if k not in derived}
+            self.assertEqual(cfg, base, name)
+        self.assertEqual(
+            [TYPE_PROFILES[n]["total_budget"]
+             for n in ("bold", "neutral", "cautious")],
+            [200.0, 100.0, 50.0])
+        self.assertEqual(
+            [TYPE_PROFILES[n]["base_pct"]
+             for n in ("bold", "neutral", "cautious")],
+            [10.0, 5.0, 2.5])
+        self.assertEqual(
+            [TYPE_PROFILES[n]["risk_cap"]
+             for n in ("bold", "neutral", "cautious")],
+            [10.0, 5.0, 2.5])
+
+    def test_bold_and_cautious_amounts_from_multiplier_only(self):
         records = run_shadow(PASS, prices=PRICES, run_date="2026-12-30",
                              run_at="2026-12-30T09:30:00+09:00",
                              capital=10_000_000, log_dir=None,
@@ -42,27 +66,28 @@ class ShadowProfileTest(unittest.TestCase):
         bold, cautious = by_profile["bold"], by_profile["cautious"]
         self.assertEqual(bold["config"]["total_budget"], 200.0)
         self.assertEqual(cautious["config"]["total_budget"], 50.0)
-        # 상한은 세 유형 모두 5%(50만원), 기본 목표는 자리 기준
-        # 배수(10%/2.5%)다.
-        self.assertEqual(bold["config"]["cap_pct"], 5.0)
-        self.assertEqual(bold["config"]["risk_cap"], 5.0)
-        self.assertEqual(bold["config"]["base_pct"], 10.0)
-        self.assertEqual(cautious["config"]["cap_pct"], 5.0)
-        self.assertEqual(cautious["config"]["risk_cap"], 5.0)
-        self.assertEqual(cautious["config"]["base_pct"], 2.5)
-        for rec in (bold, cautious):
+        # 상한은 세 유형 모두 5%(50만원). 기본 목표와 위험량
+        # 상한만 배수에서 파생한다(공격 10%/10단위, 보수 2.5%/2.5단위).
+        for rec, base_pct, risk_cap in ((bold, 10.0, 10.0),
+                                        (cautious, 2.5, 2.5)):
+            self.assertEqual(rec["config"]["cap_pct"], 5.0)
+            self.assertEqual(rec["config"]["base_pct"], base_pct)
+            self.assertEqual(rec["config"]["risk_cap"], risk_cap)
+            self.assertEqual(rec["config"]["allowed_bands"],
+                             ["safe", "grey"])
             for target in rec["targets"]:
-                self.assertLessEqual(target["weight_pct"],
-                                     rec["config"]["cap_pct"])
+                self.assertLessEqual(target["weight_pct"], 5.0)
         bold_codes = {t["stock_code"] for t in bold["targets"]}
         cautious_codes = {t["stock_code"] for t in cautious["targets"]}
-        self.assertIn("000660", bold_codes)        # grey 허용
-        self.assertNotIn("000660", cautious_codes)  # safe만
-        self.assertNotIn("328130", bold_codes)      # distress는 둘 다 차단
+        # 허용 구간이 같으므로 grey는 둘 다 사고 distress는 둘 다 막는다.
+        self.assertIn("000660", bold_codes)
+        self.assertIn("000660", cautious_codes)
+        self.assertNotIn("328130", bold_codes)
         self.assertNotIn("328130", cautious_codes)
-        # 소극형은 예산 절반 + 기본 목표 2.5%라 현금이 훨씬 많이 남는다
-        self.assertGreater(bold["invested_pct"], cautious["invested_pct"])
-        self.assertGreater(cautious["cash_pct"], 50.0)
+        # 금액은 배수만큼 갈린다: 보수형 종목당 최대 2.5%(25만원).
+        self.assertTrue(all(t["target_amount_krw"] <= 250_000
+                            for t in cautious["targets"]))
+        self.assertGreater(bold["invested_krw"], cautious["invested_krw"])
         self.assertFalse(any(r["ordered"] for r in records))
         self.assertTrue(all(r["virtual"] for r in records))
         self.assertTrue(all(t["side"].startswith("virtual_")
@@ -157,15 +182,14 @@ if __name__ == "__main__":
 
 
 class ShadowSelectionSeparationTest(unittest.TestCase):
-    def test_profiles_select_differently_from_same_queues(self):
-        # 같은 대기열, 유형 조건만 다르면 선택이 달라진다.
+    def _queues(self):
         def item(code, band, qrank, queue_rank, ml=False):
             return {"stock_code": code, "corp_name": code, "band": band,
                     "z2": 5.0 if band == "safe" else 0.5,
                     "llm_warning": 0, "quality_score": 90 - qrank,
                     "quality_rank": qrank, "queue_rank": queue_rank,
                     "ml_brake": ml}
-        queues = {
+        return {
             "liquidity_core": [
                 item("100001", "grey", 1, 1),
                 item("100002", "safe", 2, 3, ml=True),
@@ -180,30 +204,74 @@ class ShadowSelectionSeparationTest(unittest.TestCase):
                 item("200004", "safe", 4, 4),
             ],
         }
+
+    def test_same_queues_same_order_amounts_differ_by_multiplier(self):
+        queues = self._queues()
         pool = [i for q in queues.values() for i in q]
         prices = {i["stock_code"]: 10_000 for i in pool}
-        records = run_shadow(pool, prices=prices, run_date="2026-12-30",
-                             capital=10_000_000, log_dir=None,
-                             state=initial_state(10_000_000),
-                             queues=queues)
-        by = {r["profile"]: r for r in records}
-        # 하루 신규 6, 출처당 3
-        for r in records:
-            self.assertEqual(len(r["selected_codes"]), 6, r["profile"])
-            self.assertEqual(
-                len(r["selected_by_source"]["liquidity_core"]), 3)
-            self.assertEqual(
-                len(r["selected_by_source"]["hidden_gem"]), 3)
-            self.assertEqual(r["config"]["cap_pct"], 5.0)
-            self.assertFalse(r["ordered"])
-        # 대담형은 grey 1위와 ML 후순위 무시로 100002를 뽑고,
-        # 소극형은 grey를 건너뛰고 다음 safe 순위를 뽑는다.
-        self.assertIn("100001", by["bold"]["selected_codes"])
-        self.assertIn("100002", by["bold"]["selected_codes"])
-        self.assertNotIn("100001", by["cautious"]["selected_codes"])
-        self.assertIn("100004", by["cautious"]["selected_codes"])
-        self.assertNotEqual(by["bold"]["selected_codes"],
-                            by["cautious"]["selected_codes"])
-        # 중복 종목은 한 번만 선택된다
-        for r in records:
-            self.assertEqual(len(set(r["selected_codes"])), 6)
+        with tempfile.TemporaryDirectory() as d:
+            records = run_shadow(pool, prices=prices,
+                                 run_date="2026-12-30",
+                                 capital=10_000_000, log_dir=d,
+                                 state=initial_state(10_000_000),
+                                 queues=queues)
+            by = {r["profile"]: r for r in records}
+            # 하루 신규 6, 출처당 3, 상한 5%는 세 유형 공통 틀.
+            for r in records:
+                self.assertEqual(len(r["selected_codes"]), 6, r["profile"])
+                self.assertEqual(
+                    len(r["selected_by_source"]["liquidity_core"]), 3)
+                self.assertEqual(
+                    len(r["selected_by_source"]["hidden_gem"]), 3)
+                self.assertEqual(r["config"]["cap_pct"], 5.0)
+                self.assertFalse(r["ordered"])
+                self.assertEqual(len(set(r["selected_codes"])), 6)
+            # 허용 구간·대기열 순서가 같아 첫날 선택은 같고,
+            # 금액만 배수만큼 갈린다(공격 > 중립 쌍 > 보수).
+            self.assertEqual(by["bold"]["selected_codes"],
+                             by["cautious"]["selected_codes"])
+            self.assertEqual(by["bold"]["selected_codes"],
+                             by["ml_brake"]["selected_codes"])
+            self.assertGreater(by["bold"]["invested_krw"],
+                               by["ml_brake"]["invested_krw"])
+            self.assertGreater(by["ml_brake"]["invested_krw"],
+                               by["cautious"]["invested_krw"])
+            # 계획 파일이 유형마다 따로 남고 본체 계획과 섞이지 않는다.
+            for name in ("bold", "cautious"):
+                path = os.path.join(
+                    d, f"shadow-plan-{name}-20261230.json")
+                self.assertTrue(os.path.exists(path), path)
+                with open(path, encoding="utf-8") as fh:
+                    plan = json.load(fh)
+                self.assertEqual(plan["profile"], name)
+                self.assertTrue(plan["virtual"])
+                self.assertFalse(plan["ordered"])
+                self.assertEqual(len(plan["items"]), 6)
+                self.assertEqual(
+                    plan["planned_total_krw"],
+                    by[name]["plan_planned_total_krw"])
+                self.assertTrue(all(
+                    i["planned_amount_krw"]
+                    == (i["target_amount_krw"] + 1) // 2
+                    for i in plan["items"]))
+            self.assertFalse(os.path.exists(
+                os.path.join(d, "plan-20261230.json")))
+
+    def test_budget_limit_skips_to_next_rank(self):
+        # 예산이 차면 비싼 후보를 건너뛰고 다음 순위를 탐색한다.
+        # 보수형(예산 50)에 보유 사용량 48을 주면 종목당 사용량
+        # 2.5인 safe 후보 1개만 들어가고 나머지는 건너뛴다.
+        queues = self._queues()
+        selected, skipped = select_from_queues_detailed(
+            TYPE_PROFILES["cautious"], queues, {}, set(),
+            equity=10_000_000, cash_krw=10_000_000,
+            held_budget_used=48.0)
+        self.assertLessEqual(len(selected), 1)
+        self.assertTrue(skipped)
+        # 같은 조건에서 공격형(예산 200)은 6종목을 다 뽑는다.
+        selected_bold, skipped_bold = select_from_queues_detailed(
+            TYPE_PROFILES["bold"], queues, {}, set(),
+            equity=10_000_000, cash_krw=10_000_000,
+            held_budget_used=48.0)
+        self.assertEqual(len(selected_bold), 6)
+        self.assertEqual(skipped_bold, [])
