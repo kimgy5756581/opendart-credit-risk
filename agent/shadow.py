@@ -17,10 +17,22 @@
 1차 80,000원이라 주가 50,000원을 살 수 있지만 중립형(1배)
 40,000원·보수형(절반) 20,000원은 못 사므로, 보수형이 가장
 많이 건너뛴다. 건너뛴 사유는 skipped 기록에 남긴다.
-계획도 유형마다 따로 남긴다(logs/shadow-plan-<유형>-YYYYMMDD.json).
-주문 함수는 호출하지 않는다. 체결은 소수점 수량으로
-가정하고 수수료/세금/슬리피지는 반영하지 않으므로, 수익률은 실거래
-수익이 아니라 규칙 비교용 지표다.
+계획도 유형마다 따로 남긴다(logs/shadow-plan-v2-<유형>-YYYYMMDD.json).
+주문 함수는 호출하지 않는다.
+
+v2(2027-01-04 시작, 사용자 승인 2026-12-30): v1 상태 파일
+(logs/shadow_state.json)은 동결해 읽지도 쓰지도 않고, 새 상태 파일
+(logs/shadow_state_v2.json)로 현금 100%에서 다시 시작한다. 소수점
+보유는 마이그레이션하지 않는다. 가상 체결도 본체와 같은 확인형
+분할이다: 첫날 목표의 절반을 정수 주식으로 사고, 다음 실행일에
+재심사(허용 구간·단기 층·오늘 목표 금액)를 통과한 종목만 나머지
+를 정수 주식으로 산다. 보유 종목은 매일 목표 비중으로 되돌리는
+드리프트 리밸런싱을 하지 않고, 목표 목록에서 사라져도 HOLD가
+기본이다. 매도는 본체 sell_rules.plan_sells를 그대로 재사용한다
+(의무 전량·경고 축소·무거래 구간·하루 축소 상한 동일). 수수료/
+세금/슬리피지는 상태에 굽지 않고 매수·매도 금액(buy_krw/sell_krw)
+을 거래와 누적에 기록해 보고 단계 시나리오로 계산한다. 그래서
+수익률은 비용 미반영 규칙 비교용 지표다.
 
 - 공격형(bold): 위험 예산 배수 2(총예산 200, 기본 목표 10%,
   종목당 위험량 상한 10단위). 종목 상한 5%에 걸리는 safe는
@@ -34,14 +46,18 @@
   이 쌍의 평가액·수익률·낙폭 차이로 먼저 측정한다.
 
 두 프로필 모두 critical/distress/stale/unknown을 사지 않는다.
-그림자 실험이 가드레일 차단을 뒤집는 일은 없다. 단기 DEFER는
-신규 매수만 미루고 기존 가상 보유는 팔지 않는다(본체 매도 규칙과
-같은 패닉 매도 방지). EXCLUDE(1000원 미만 연속)는 목표 0으로 판다.
+그림자 실험이 가드레일 차단을 뒤집는 일은 없다. 단기 DEFER/EXCLUDE는
+신규 매수와 2차 매수만 미루고 기존 가상 보유는 그 사유만으로 팔지
+않는다(본체 매도 규칙과 같은 패닉 매도 방지).
 
-상태(현금/가상 보유/마지막 날짜)는 logs/shadow_state.json에 남고,
-매일 판단 로그(decisions-YYYYMMDD.jsonl)에 record_type="shadow"
-기록으로 평가액과 수익률(누적/당일)이 쌓인다. 같은 날짜를 다시
-실행하면 중복 거래하지 않고 duplicate_skipped 기록만 남긴다.
+상태(현금/가상 보유/분할 나머지/재진입 금지/누적 매수·매도 금액/
+마지막 날짜)는 logs/shadow_state_v2.json에 남고, 매일 판단 로그
+(decisions-YYYYMMDD.jsonl)에 record_type="shadow", shadow_version=2
+기록으로 평가액과 수익률(누적/당일)이 쌓인다. 시작일 전 실행은
+v2_not_started 기록만 남기고 v1·v2 상태 파일을 건드리지 않는다.
+같은 날짜를 다시 실행하면 중복 거래하지 않고 duplicate_skipped
+기록만 남긴다. v2 상태 파일이 깨져 있으면 조용히 초기화하지 않고
+오류를 올려 운영 기록에 error로 남긴다(현금 100% 부활 방지).
 """
 from __future__ import annotations
 
@@ -58,10 +74,18 @@ from config import (BASE_RISK_BUDGET, MAIN_BASE_PCT, MAIN_CAP_PCT,
                     SHADOW_CAUTIOUS_MULTIPLIER, SHADOW_CAUTIOUS_RISK_CAP)
 from ml_brake import apply_ml_brake, ml_fields
 from risk_budget import allocate
+from sell_rules import plan_sells
 from short_term import apply_short_term
 
-STATE_FILENAME = "shadow_state.json"
-NO_TRADE_KRW = 1_000  # 이보다 작은 가상 거래는 먼지라 하지 않는다
+# v1은 동결: 이 파일은 더 이상 읽지도 쓰지도 않는다.
+STATE_FILENAME_V1_FROZEN = "shadow_state.json"
+STATE_FILENAME = "shadow_state_v2.json"
+SHADOW_VERSION = 2
+SHADOW_V2_START_DATE = "2027-01-04"
+# 비용은 상태에 반영하지 않는다. 매도 제세금 0.20%는 법정 세율
+# 참고값으로 기록에만 남기고, 수수료는 모의계좌 요율 미확정이라
+# 지어 넣지 않는다. 보고 단계에서 buy_krw/sell_krw로 시나리오 계산.
+SELL_TAX_RATE_PCT_REFERENCE = 0.20
 
 # 배수 2배/절반은 데이터 근거가 없는 비교 실험 설계값이다
 # (config.py에서 본체 자리 기준에 맞춰 파생). 세 유형은 이
@@ -145,8 +169,12 @@ TYPE_PROFILES: dict[str, dict] = {
 
 
 def _initial_profile(capital: int) -> dict:
-    return {"initial_capital_krw": capital, "cash_krw": float(capital),
-            "positions": {}, "last_date": None,
+    return {"shadow_version": SHADOW_VERSION,
+            "start_date": SHADOW_V2_START_DATE,
+            "initial_capital_krw": capital, "cash_krw": float(capital),
+            "positions": {}, "staged": {}, "reentry_bans": {},
+            "cumulative_buy_krw": 0, "cumulative_sell_krw": 0,
+            "last_date": None,
             "last_equity_krw": float(capital),
             "peak_equity_krw": float(capital), "max_drawdown_pct": 0.0}
 
@@ -156,25 +184,35 @@ def initial_state(capital: int) -> dict:
 
 
 def load_state(log_dir: str | None, capital: int) -> dict:
-    """상태 파일 읽기. 없거나 깨졌으면 초기 상태(현금 100%)로 시작한다."""
+    """v2 상태 파일 읽기. 파일이 없으면 현금 100%로 새로 시작한다.
+
+    파일이 있는데 깨졌거나 버전이 다르면 조용히 초기화하지 않고
+    ValueError를 올린다. 손상된 상태를 현금 100%로 되살리면
+    실험 기록이 거짓이 되기 때문이다. v1 파일은 동결이라 보지 않는다.
+    """
     state = initial_state(capital)
     if not log_dir:
         return state
     path = os.path.join(log_dir, STATE_FILENAME)
-    try:
-        with open(path, encoding="utf-8") as f:
-            raw = json.load(f)
-    except (OSError, ValueError):
+    if not os.path.exists(path):
         return state
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)  # 깨졌으면 ValueError 그대로 올린다
     if not isinstance(raw, dict):
-        return state
+        raise ValueError(f"그림자 v2 상태 파일 형식 오류: {path}")
     for name in PROFILES:
         saved = raw.get(name)
-        if isinstance(saved, dict) and isinstance(saved.get("positions"), dict):
-            merged = _initial_profile(
-                int(saved.get("initial_capital_krw") or capital))
-            merged.update({k: saved[k] for k in merged if k in saved})
-            state[name] = merged
+        if saved is None:
+            continue
+        if not isinstance(saved, dict) \
+                or not isinstance(saved.get("positions"), dict) \
+                or saved.get("shadow_version") != SHADOW_VERSION:
+            raise ValueError(
+                f"그림자 v2 상태 파일 {name} 항목 형식/버전 오류: {path}")
+        merged = _initial_profile(
+            int(saved.get("initial_capital_krw") or capital))
+        merged.update({k: saved[k] for k in merged if k in saved})
+        state[name] = merged
     return state
 
 
@@ -191,10 +229,11 @@ def save_state(log_dir: str | None, state: dict) -> None:
 
 
 def needed_price_codes(state: dict, pass_items: list[dict]) -> list[str]:
-    """가격이 필요한 종목: 통과 종목 + 두 프로필의 기존 가상 보유."""
+    """가격이 필요한 종목: 통과 종목 + 프로필별 기존 보유·분할 나머지."""
     codes = [p["stock_code"] for p in pass_items]
     for profile in state.values():
         codes += list((profile.get("positions") or {}).keys())
+        codes += list((profile.get("staged") or {}).keys())
     return list(dict.fromkeys(codes))
 
 
@@ -468,13 +507,27 @@ def _run_profile(name: str, cfg: dict, profile: dict,
                  selected: list[dict] | None = None,
                  skipped_budget_codes: list[str] | None = None,
                  skipped_records: list[dict] | None = None) -> dict:
+    """그림자 v2 하루 실행. 실제 주문 없이 정수 주식으로만 가상 체결한다.
+
+    순서: plan_sells 매도 -> 분할 2차 재심사 -> 신규 1차 절반.
+    보유 종목은 목표 비중으로 되돌리지 않는다(드리프트 리밸런싱
+    제거). 목표 목록에서 사라진 보유도 HOLD가 기본이고, 매도는
+    plan_sells 판정(critical/distress/severity3/경고 축소)만으로 한다.
+    """
+    from datetime import date as _date
+
     positions = profile.setdefault("positions", {})
+    staged = profile.setdefault("staged", {})
+    reentry_bans = profile.setdefault("reentry_bans", {})
     initial = float(profile.get("initial_capital_krw") or 0)
     last_equity = float(profile.get("last_equity_krw") or initial)
     equity_before = float(profile.get("cash_krw") or 0) \
         + _position_value(positions, prices)
     base = {
         "record_type": "shadow",
+        "shadow_version": SHADOW_VERSION,
+        "shadow_start_date": SHADOW_V2_START_DATE,
+        "state_file": STATE_FILENAME,
         "date": run_date,
         "run_at": run_at,
         "stock_code": None,
@@ -496,6 +549,8 @@ def _run_profile(name: str, cfg: dict, profile: dict,
             "max_new_per_day": MAX_NEW_PER_DAY,
             "max_new_per_source": MAX_NEW_PER_SOURCE,
             "max_holdings": MAX_HOLDINGS,
+            "fill_rule": "integer_shares_confirmation_split",
+            "cost_applied": False,
         },
         "selected_codes": [s["stock_code"] for s in (selected or [])],
         "selected_by_source": {
@@ -513,10 +568,14 @@ def _run_profile(name: str, cfg: dict, profile: dict,
 
     def finish(status: str, equity: float, trades: list[dict],
                details: list[dict], missing: list[str],
-               stale: list[str], turnover: float) -> dict:
+               stale: list[str], turnover: float,
+               sell_plans: list[dict] | None = None,
+               cancelled_staged: list[dict] | None = None) -> dict:
         invested = _position_value(positions, prices)
         peak = max(float(profile.get("peak_equity_krw") or equity), equity)
         drawdown = round((equity / peak - 1) * 100, 2) if peak else 0.0
+        buy_krw = sum(t.get("buy_krw") or 0 for t in trades)
+        sell_krw = sum(t.get("sell_krw") or 0 for t in trades)
         return {
             **base,
             "status": status,
@@ -529,21 +588,53 @@ def _run_profile(name: str, cfg: dict, profile: dict,
                             if equity else 0.0,
             "return_pct": round((equity / initial - 1) * 100, 2)
                           if initial else None,
-            "daily_return_pct": round((equity_before / last_equity - 1) * 100, 2)
-                                if last_equity and status == "virtual_rebalanced"
-                                else 0.0,
+            "daily_return_pct": round(
+                (equity_before / last_equity - 1) * 100, 2)
+                if last_equity and status == "virtual_v2" else 0.0,
             "max_drawdown_pct": min(
                 float(profile.get("max_drawdown_pct") or 0.0), drawdown),
             "position_count": len(positions),
+            "positions": {
+                code: {"qty": int(pos.get("qty") or 0),
+                       "corp_name": pos.get("corp_name"),
+                       "band": pos.get("band"),
+                       "purchase_date": pos.get("purchase_date"),
+                       "last_price": pos.get("last_price")}
+                for code, pos in sorted(positions.items())},
+            "staged_after": [
+                {"stock_code": code, **dict(info)}
+                for code, info in sorted(staged.items())],
+            "cancelled_staged": cancelled_staged or [],
+            "sell_plans": sell_plans or [],
             "turnover_pct": round(turnover, 2),
+            "buy_krw": int(buy_krw),
+            "sell_krw": int(sell_krw),
+            "cumulative_buy_krw": int(
+                profile.get("cumulative_buy_krw") or 0),
+            "cumulative_sell_krw": int(
+                profile.get("cumulative_sell_krw") or 0),
+            "cost": {
+                "applied": False,
+                "status": "recorded_for_scenario_not_applied",
+                "buy_krw": int(buy_krw),
+                "sell_krw": int(sell_krw),
+                "sell_tax_rate_pct_reference":
+                    SELL_TAX_RATE_PCT_REFERENCE,
+                "fee_rate_pct": None,
+                "fee_note": "모의계좌 수수료 요율 미확정이라 지어 넣지 않음",
+                "slippage_krw": None,
+            },
             "targets": details,
             "trades": trades,
             "missing_price_codes": missing,
             "stale_price_codes": stale,
-            "reason": "실제 주문 없음, 기록 전용 가상 리밸런싱"
-                      " (수수료/세금/슬리피지 미반영)",
+            "reason": "실제 주문 없음, 그림자 v2 정수 주식 확인형 분할 "
+                      "가상 체결 (비용은 기록만 하고 미반영)",
         }
 
+    # 시작일 전에는 v1 동결·v2 미시작이라 상태를 건드리지 않는다.
+    if not run_date or run_date < SHADOW_V2_START_DATE:
+        return finish("v2_not_started", equity_before, [], [], [], [], 0.0)
     last_date = profile.get("last_date")
     if last_date and run_date <= last_date:
         status = "duplicate_skipped" if run_date == last_date \
@@ -555,49 +646,279 @@ def _run_profile(name: str, cfg: dict, profile: dict,
     target_amounts, details, missing = _targets(
         cfg, pass_items, short_term_results, prices, equity_before,
         positions, banned_codes)
+    detail_by_code = {d["stock_code"]: d for d in details}
+    items_by_code = {p["stock_code"]: p for p in pass_items}
     stale = [c for c in positions if c not in prices]
 
+    # 정상 목표 비중(경고 0 기준): plan_sells 경고 축소의 기준이다.
+    normal_items = [dict(p, llm_warning=0, disclosure_warning=0)
+                    for p in pass_items]
+    _nt, normal_details, _nm = _targets(
+        cfg, normal_items, {}, prices, equity_before, positions,
+        banned_codes)
+    normal_targets = {d["stock_code"]: d["weight_pct"]
+                      for d in normal_details if d.get("weight_pct")}
+
+    active_bans = {code for code, until in reentry_bans.items()
+                   if str(until or "") >= run_date}
+    banned_all = set(banned_codes) | active_bans
+
     trades: list[dict] = []
-    turnover_krw = 0.0
-    names = {p["stock_code"]: p for p in pass_items}
-    for code in sorted(set(positions) | set(target_amounts)):
-        price = prices.get(code)
-        if not price:
-            continue  # 가격 없으면 가상 거래도 하지 않는다
-        current_qty = float((positions.get(code) or {}).get("qty") or 0)
-        current_value = current_qty * price
-        target_value = target_amounts.get(code, 0.0)
-        delta = target_value - current_value
-        if abs(delta) < NO_TRADE_KRW:
-            if code in positions:
-                positions[code]["last_price"] = price
-            continue
-        qty_delta = delta / price
-        new_qty = current_qty + qty_delta
-        profile["cash_krw"] = float(profile.get("cash_krw") or 0) - delta
-        turnover_krw += abs(delta)
+    cancelled_staged: list[dict] = []
+
+    def record_trade(code: str, side: str, qty: int, price: float,
+                     tranche: int | None, reason_code: str) -> int:
+        amount = int(round(qty * price))
         trades.append({
             "stock_code": code,
-            "corp_name": (names.get(code) or {}).get("corp_name")
+            "corp_name": (items_by_code.get(code) or {}).get("corp_name")
                          or (positions.get(code) or {}).get("corp_name"),
-            "side": "virtual_buy" if delta > 0 else "virtual_sell",
-            "qty": round(abs(qty_delta), 6),
-            "amount_krw": int(round(abs(delta))),
+            "side": side,
+            "qty": int(qty),
+            "amount_krw": amount,
+            "buy_krw": amount if side == "virtual_buy" else 0,
+            "sell_krw": amount if side == "virtual_sell" else 0,
             "price_krw": price,
+            "tranche": tranche,
+            "reason_code": reason_code,
+            "cost_applied": False,
+            "fee_krw": None,
+            "tax_krw": None,
+            "slippage_krw": None,
         })
-        if new_qty <= 1e-9:
+        return amount
+
+    # --- 매도: 본체 plan_sells 재사용 (HOLD 기본) ---
+    holdings = []
+    for code, pos in sorted(positions.items()):
+        raw_qty = float(pos.get("qty") or 0)
+        if raw_qty != int(raw_qty):
+            raise ValueError(
+                f"그림자 v2 보유 수량이 정수가 아님: {code} {raw_qty}")
+        price = prices.get(code) or pos.get("last_price") or 0
+        holdings.append({
+            "stock_code": code,
+            "corp_name": pos.get("corp_name"),
+            "qty": int(raw_qty),
+            "eval_amount": int(raw_qty) * float(price) if price else None,
+            "current_price": price or None,
+            "purchase_date": pos.get("purchase_date"),
+            "normal_target_weight_pct": normal_targets.get(
+                code, pos.get("normal_target_weight_pct")),
+        })
+    scores = {}
+    disclosures = {}
+    for code in positions:
+        item = items_by_code.get(code)
+        if item is not None:
+            scores[code] = {
+                "band": item.get("band"), "z2": item.get("z2"),
+                "impairment_pct": item.get("impairment_pct"),
+                "equity": item.get("equity"),
+                "audit_opinion_class": item.get("audit_opinion_class"),
+                "corp_name": item.get("corp_name"),
+            }
+            disclosures[code] = {
+                "warning": item.get("llm_warning", 0),
+                "events": item.get("disclosure_events") or [],
+                "reason": item.get("disclosure_reason", ""),
+            }
+    sell_plans = plan_sells(
+        holdings, scores, disclosures=disclosures,
+        short_terms=short_term_results,
+        today=_date.fromisoformat(run_date),
+        capital_krw=initial, normal_targets=normal_targets) \
+        if holdings else []
+    sold_today: set[str] = set()
+    sell_decision_codes: set[str] = set()
+    for plan in sell_plans:
+        code = plan["stock_code"]
+        if plan.get("decision") in ("SELL_ALL", "REDUCE"):
+            sell_decision_codes.add(code)
+        sell_qty = int(plan.get("sell_qty") or 0)
+        if sell_qty <= 0:
+            continue
+        price = prices.get(code)
+        if not price:
+            plan["virtual_sell_deferred"] = "missing_price"
+            continue
+        sell_qty = min(sell_qty, int(positions[code].get("qty") or 0))
+        if sell_qty <= 0:
+            continue
+        amount = record_trade(code, "virtual_sell", sell_qty, price,
+                              None, plan.get("reason_code") or "sell")
+        profile["cash_krw"] = float(profile.get("cash_krw") or 0) + amount
+        profile["cumulative_sell_krw"] = int(
+            profile.get("cumulative_sell_krw") or 0) + amount
+        sold_today.add(code)
+        remaining_qty = int(positions[code].get("qty") or 0) - sell_qty
+        if remaining_qty <= 0:
             positions.pop(code, None)
         else:
-            item = names.get(code) or {}
+            positions[code]["qty"] = remaining_qty
+            positions[code]["last_price"] = price
+        if plan.get("reentry_ban_until"):
+            reentry_bans[code] = plan["reentry_ban_until"]
+
+    # --- 매수 의도: 분할 2차 재심사 + 신규 1차 절반 ---
+    # 현금 상한은 본체처럼 전체 계획 총액 비례 축소로 적용한다.
+    intents: list[dict] = []
+
+    def cancel_staged(code: str, info: dict, reason: str) -> None:
+        cancelled_staged.append({
+            "stock_code": code,
+            "remaining_amount_krw": int(
+                info.get("remaining_amount_krw") or 0),
+            "first_date": info.get("first_date"),
+            "reason": reason,
+        })
+
+    for code, info in list(staged.items()):
+        if str(info.get("first_date") or "") >= run_date:
+            continue  # 같은 날 2차는 없다(다음 실행일 재심사)
+        remaining = int(info.get("remaining_amount_krw") or 0)
+        item = items_by_code.get(code)
+        verdict = (short_term_results.get(code) or {}).get("decision")
+        if remaining <= 0:
+            staged.pop(code, None)
+            continue
+        if code not in positions:
+            cancel_staged(code, info, "보유 없음으로 분할 나머지 취소")
+        elif code in sell_decision_codes:
+            cancel_staged(code, info,
+                          "같은 날 매도/축소 판정과 충돌해 2차 취소")
+        elif code in banned_all:
+            cancel_staged(code, info, "재진입 금지로 분할 나머지 취소")
+        elif item is None or item.get("band") not in cfg["allowed_bands"]:
+            cancel_staged(code, info,
+                          "다음 날 재심사 미통과(허용 구간 밖/목록 없음)"
+                          "로 나머지 취소, 보유는 HOLD")
+        elif verdict in ("DEFER", "EXCLUDE"):
+            cancel_staged(code, info,
+                          f"단기 층 {verdict}로 2차 취소, 보유는 HOLD")
+        elif code not in prices:
+            cancel_staged(code, info, "가격 없어 2차 취소, 보유는 HOLD")
+        else:
+            today_target = int(
+                (detail_by_code.get(code) or {}).get(
+                    "target_amount_krw") or 0)
+            already = int(info.get("target_amount_krw") or 0) - remaining
+            planned = min(remaining, max(0, today_target - already))
+            if planned <= 0:
+                cancel_staged(
+                    code, info,
+                    f"오늘 목표 {today_target:,}원이 1차 {already:,}원"
+                    " 이하라 2차 취소")
+            else:
+                intents.append({
+                    "stock_code": code, "tranche": 2,
+                    "target_amount_krw": int(
+                        info.get("target_amount_krw") or 0),
+                    "planned_amount_krw": planned,
+                    "staged_remaining_krw": remaining,
+                    "staged_cancelled_krw": remaining - planned,
+                    "first_date": info.get("first_date"),
+                })
+                continue
+        staged.pop(code, None)
+
+    if selected is not None:
+        new_codes = [s["stock_code"] for s in selected]
+    else:
+        new_codes = [d["stock_code"] for d in details
+                     if d["stock_code"] not in positions]
+    new_count = 0
+    for code in new_codes:
+        if new_count >= MAX_NEW_PER_DAY:
+            break
+        if code in positions or code in sold_today \
+                or code in banned_all or code in staged:
+            continue
+        detail = detail_by_code.get(code)
+        if not detail or code not in prices:
+            continue
+        verdict = (short_term_results.get(code) or {}).get("decision")
+        if verdict in ("DEFER", "EXCLUDE"):
+            continue
+        target = int(detail.get("target_amount_krw") or 0)
+        if target <= 0:
+            continue
+        planned = (target + 1) // 2  # 첫날 목표의 절반(올림, 본체 동일)
+        intents.append({
+            "stock_code": code, "tranche": 1,
+            "target_amount_krw": target,
+            "planned_amount_krw": planned,
+        })
+        new_count += 1
+
+    cash = float(profile.get("cash_krw") or 0)
+    total_planned = sum(i["planned_amount_krw"] for i in intents)
+    scale = min(1.0, cash / total_planned) if total_planned > 0 else 1.0
+    for intent in intents:
+        code = intent["stock_code"]
+        price = prices[code]
+        scaled_planned = int(intent["planned_amount_krw"] * scale)
+        qty = int(scaled_planned // price) if price else 0
+        # 자리 상한: 최대 보유를 넘겨 새로 사지 않는다.
+        if intent["tranche"] == 1 and code not in positions \
+                and len(positions) >= MAX_HOLDINGS:
+            qty = 0
+        if qty <= 0:
+            if intent["tranche"] == 2:
+                info = staged.pop(code, {})
+                cancel_staged(code, info,
+                              "현금/주가로 1주도 살 수 없어 2차 취소")
+            continue
+        amount = record_trade(
+            code, "virtual_buy", qty, price, intent["tranche"],
+            "staged_second_tranche" if intent["tranche"] == 2
+            else "new_first_tranche")
+        profile["cash_krw"] = float(profile.get("cash_krw") or 0) - amount
+        profile["cumulative_buy_krw"] = int(
+            profile.get("cumulative_buy_krw") or 0) + amount
+        item = items_by_code.get(code) or {}
+        if code in positions:
+            positions[code]["qty"] = int(
+                positions[code].get("qty") or 0) + qty
+            positions[code]["last_price"] = price
+        else:
             positions[code] = {
-                "qty": round(new_qty, 6),
+                "qty": qty,
                 "last_price": price,
-                "corp_name": item.get("corp_name")
-                             or (positions.get(code) or {}).get("corp_name"),
-                "band": item.get("band")
-                        or (positions.get(code) or {}).get("band"),
+                "corp_name": item.get("corp_name"),
+                "band": item.get("band"),
+                "purchase_date": run_date,
+                "normal_target_weight_pct": normal_targets.get(code),
+                "target_amount_krw": intent["target_amount_krw"],
             }
-    # 거래하지 않은 보유도 최신 가격으로 평가 기준을 갱신한다.
+        if intent["tranche"] == 2:
+            info = staged.pop(code, {})
+            cancelled_krw = int(intent.get("staged_remaining_krw") or 0) \
+                - scaled_planned
+            if cancelled_krw > 0:
+                cancelled_staged.append({
+                    "stock_code": code,
+                    "remaining_amount_krw": cancelled_krw,
+                    "first_date": intent.get("first_date"),
+                    "reason": "오늘 목표/현금 제한으로 잘린 2차 몫 취소"
+                              "(다음 날로 넘기지 않음)",
+                })
+            _ = info
+        else:
+            remaining_after = intent["target_amount_krw"] - scaled_planned
+            if remaining_after > 0:
+                staged[code] = {
+                    "target_amount_krw": intent["target_amount_krw"],
+                    "remaining_amount_krw": remaining_after,
+                    "first_date": run_date,
+                    "first_tranche_planned_krw":
+                        intent["planned_amount_krw"],
+                    "first_tranche_scaled_krw": scaled_planned,
+                    "first_buy_amount_krw": amount,
+                    "corp_name": item.get("corp_name"),
+                    "band": item.get("band"),
+                }
+
     for code, pos in positions.items():
         if code in prices:
             pos["last_price"] = prices[code]
@@ -612,15 +933,18 @@ def _run_profile(name: str, cfg: dict, profile: dict,
         profile["max_drawdown_pct"] = min(
             float(profile.get("max_drawdown_pct") or 0.0),
             round((equity_after / profile["peak_equity_krw"] - 1) * 100, 2))
+    turnover_krw = sum(t["amount_krw"] for t in trades)
     turnover = 100 * turnover_krw / equity_before if equity_before else 0.0
-    return finish("virtual_rebalanced", equity_after, trades, details,
-                  missing, stale, turnover)
+    return finish("virtual_v2", equity_after, trades, details,
+                  missing, stale, turnover, sell_plans=sell_plans,
+                  cancelled_staged=cancelled_staged)
+
 
 
 def shadow_plan_filename(profile: str, run_date: str) -> str:
     # 본체 계획(plan-YYYYMMDD.json)과 섞이지 않게 접두사를 둔다.
     # load_staged_state/export의 plan-*.json 탐색에 걸리지 않는다.
-    return f"shadow-plan-{profile}-{run_date.replace('-', '')}.json"
+    return f"shadow-plan-v2-{profile}-{run_date.replace('-', '')}.json"
 
 
 def build_shadow_plan(record: dict, selected: list[dict] | None,
@@ -650,8 +974,17 @@ def build_shadow_plan(record: dict, selected: list[dict] | None,
                           "tranche": 1, "status": "virtual_planned"})
         else:
             held_items.append({**entry, "status": "virtual_held"})
+    trade_by_code = {t["stock_code"]: t for t in record.get("trades") or []
+                     if t.get("side") == "virtual_buy"}
+    for entry in items:
+        trade = trade_by_code.get(entry["stock_code"]) or {}
+        entry["virtual_qty"] = trade.get("qty")
+        entry["virtual_amount_krw"] = trade.get("amount_krw")
+        entry["status"] = "virtual_filled" if trade else "virtual_planned"
     return {
         "record_type": "shadow_execution_plan",
+        "shadow_version": SHADOW_VERSION,
+        "shadow_start_date": SHADOW_V2_START_DATE,
         "profile": record.get("profile"),
         "profile_label": record.get("profile_label"),
         "plan_date": run_date,
@@ -667,6 +1000,16 @@ def build_shadow_plan(record: dict, selected: list[dict] | None,
             record.get("skipped_one_share_codes") or [],
         "items": items,
         "held_items": held_items,
+        "positions": record.get("positions") or {},
+        "staged_after": record.get("staged_after") or [],
+        "cancelled_staged": record.get("cancelled_staged") or [],
+        "sell_plans": record.get("sell_plans") or [],
+        "trades": record.get("trades") or [],
+        "buy_krw": record.get("buy_krw"),
+        "sell_krw": record.get("sell_krw"),
+        "cumulative_buy_krw": record.get("cumulative_buy_krw"),
+        "cumulative_sell_krw": record.get("cumulative_sell_krw"),
+        "cost": record.get("cost"),
         "target_total_krw": sum(i["target_amount_krw"] or 0 for i in items),
         "planned_total_krw": sum(i["planned_amount_krw"] for i in items),
         "cash_krw": record.get("cash_krw"),
@@ -700,21 +1043,28 @@ def run_shadow(pass_items: list[dict],
                state: dict | None = None,
                banned_codes: set[str] | None = None,
                queues: dict | None = None) -> list[dict]:
-    """프로필마다 하루치 가상 리밸런싱하고 그림자 기록을 반환한다.
+    """프로필마다 하루치 그림자 v2 가상 체결하고 기록을 반환한다.
 
-    pass_items는 가드레일 통과 + 공시 경고가 붙은 종목 목록이다.
-    차단 종목이 섞여 들어와도 허용 구간(safe/grey) 밖이라 사지 않는다.
+    pass_items는 통과 종목에 더해 그림자 보유 종목의 현재 구간·공시
+    정보까지 담은 목록이다. 차단 구간 보유가 섞여 들어와도 사지는
+    않고 plan_sells 의무 매도 판정에만 쓴다. 시작일 전에는 상태
+    파일을 읽지도 쓰지도 않고 v2_not_started 기록만 반환한다.
     실제 주문은 어떤 경우에도 나가지 않는다.
     """
+    started = bool(run_date) and run_date >= SHADOW_V2_START_DATE
     if state is None:
-        state = load_state(log_dir, capital)
+        state = load_state(log_dir, capital) if started \
+            else initial_state(capital)
     clean = _clean_prices(prices)
     banned = set(banned_codes or set())
     records = []
     for name, cfg in PROFILES.items():
         profile_state = state[name]
         positions = profile_state.get("positions") or {}
-        if queues:
+        own_bans = {code for code, until in
+                    (profile_state.get("reentry_bans") or {}).items()
+                    if str(until or "") >= run_date}
+        if queues and started:
             # 유형별 엔진 실행: 같은 대기열·같은 순서에서 자기
             # 위험 예산·현금 한도로 뽑고, 기존 가상 보유만 유지
             # 대상으로 함께 배분한다.
@@ -734,7 +1084,7 @@ def run_shadow(pass_items: list[dict],
                     risk_cap=cfg["risk_cap"],
                     base_pct=cfg["base_pct"])) if held_eligible else 0.0
             selected, skipped_records = select_from_queues_with_skips(
-                cfg, queues, positions, banned,
+                cfg, queues, positions, banned | own_bans,
                 equity=equity_before,
                 cash_krw=float(profile_state.get("cash_krw") or 0),
                 held_budget_used=held_budget_used,
@@ -757,7 +1107,7 @@ def run_shadow(pass_items: list[dict],
         # 계획은 유형마다 따로 남긴다. 중복 실행이면 기존 계획을
         # 덮지 않고 파일 이름만 기록에 붙인다.
         plan_name = shadow_plan_filename(name, run_date)
-        if record.get("status") == "virtual_rebalanced":
+        if record.get("status") == "virtual_v2":
             plan = build_shadow_plan(record, selected, run_date, run_at)
             record["plan_target_total_krw"] = plan["target_total_krw"]
             record["plan_planned_total_krw"] = plan["planned_total_krw"]
@@ -769,5 +1119,6 @@ def run_shadow(pass_items: list[dict],
             record["plan_file"] = plan_name if log_dir and os.path.exists(
                 os.path.join(log_dir, plan_name)) else None
         records.append(record)
-    save_state(log_dir, state)
+    if started:
+        save_state(log_dir, state)
     return records

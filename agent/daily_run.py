@@ -24,8 +24,8 @@ kiwoom_client가 코드에서 막는다.
 (execution_window 참조). 매도 판단은 계획 모드에서도 아침에
 실행된다(의무 매도를 장중까지 미루지 않는다).
 
-같은 판단으로 그림자 포트폴리오(대담형/소극형과 ML 브레이크
-측정 쌍)도 기록으로만 굴린다(shadow 참조). 실제 주문은 나가지
+같은 판단으로 그림자 포트폴리오 v2(공격형/보수형과 ML 브레이크
+측정 쌍, 2027-01-04 시작)도 기록으로만 굴린다(shadow 참조). 실제 주문은 나가지
 않고, 매일 판단 로그에 record_type="shadow" 기록으로 가상
 평가액과 수익률이 남는다. --no-shadow로 끌 수 있다.
 
@@ -72,7 +72,7 @@ from risk_budget import allocate  # noqa: E402
 from sell_rules import SEVERITY3_REENTRY_BAN_DAYS, plan_sells  # noqa: E402
 from shadow import load_state as load_shadow_state  # noqa: E402
 from shadow import needed_price_codes as shadow_needed_codes  # noqa: E402
-from shadow import run_shadow  # noqa: E402
+from shadow import SHADOW_V2_START_DATE, run_shadow  # noqa: E402
 from short_term import apply_short_term, check_short_term, evaluate  # noqa: E402
 
 # 옛 후보 유니버스: 점수 구간이 섞인 50개(2026-12-30 선정, 기준 스냅샷 2026-12-29).
@@ -1163,17 +1163,70 @@ def run_daily(candidates: list[str] | None = None,
                         "않음(fail-closed)"]
 
     if shadow:
-        # 그림자 포트폴리오: 같은 대기열·경고·단기 판정을 동결해
-        # 위험 예산 배수만 바꿔 엔진을 유형마다 따로 돌린다.
-        # 선택·계획·금액이 유형마다 따로 관리된다. 실제 주문 없음.
+        # 그림자 v2: 같은 대기열·경고·단기 판정을 동결해 위험 예산
+        # 배수만 바꿔 유형마다 따로 돌린다. v1 상태는 동결하고
+        # 2027-01-04부터 새 상태 파일로 정수 주식 확인형 분할로
+        # 가상 체결한다. 선택·계획·금액이 유형마다 따로 관리된다.
+        # 실제 주문 없음.
         try:
+            shadow_started = run_date >= SHADOW_V2_START_DATE
+            state = shadow_state if shadow_state is not None else (
+                load_shadow_state(log_dir, capital)
+                if shadow_started else None)
+            shadow_held_codes: set[str] = set()
+            if state:
+                for profile_state in state.values():
+                    shadow_held_codes |= set(
+                        (profile_state.get("positions") or {}).keys())
+                    shadow_held_codes |= set(
+                        (profile_state.get("staged") or {}).keys())
+            # 그림자 보유 종목은 본체 후보 풀에 없어도 현재 구간·공시·
+            # 단기 판정을 따로 가져온다. 안 그러면 critical 전환이나
+            # severity 3 공시를 plan_sells가 보지 못해 의무 매도가
+            # 그림자에서만 빠진다.
+            shadow_scores = dict(scores or {})
+            shadow_disclosures = dict(disclosure_warnings or {})
+            for code, warning in (sell_disclosures or {}).items():
+                shadow_disclosures.setdefault(code, warning)
+            shadow_short_terms = dict(short_term_results or {})
+            if shadow_started and real_run and shadow_held_codes:
+                missing_scores = [c for c in sorted(shadow_held_codes)
+                                  if c not in shadow_scores]
+                if missing_scores:
+                    try:
+                        shadow_scores.update(fetch_scores(missing_scores))
+                    except Exception as e:
+                        print(f"경고: 그림자 보유 점수 조회 실패: {e}",
+                              file=sys.stderr)
+                missing_disc = [c for c in sorted(shadow_held_codes)
+                                if c not in shadow_disclosures]
+                if missing_disc:
+                    try:
+                        shadow_disclosures.update(check_disclosures(
+                            missing_disc,
+                            llm_warnings_path=llm_warnings_path,
+                            today=date.fromisoformat(run_date)))
+                    except Exception as e:
+                        print(f"경고: 그림자 보유 공시 조회 실패: {e}",
+                              file=sys.stderr)
+                if client is not None:
+                    missing_short = [c for c in sorted(shadow_held_codes)
+                                     if c not in shadow_short_terms]
+                    if missing_short:
+                        shadow_short_terms.update(
+                            check_short_term(client, missing_short))
+            if llm_warnings_path and shadow_disclosures:
+                shadow_disclosures = apply_llm_warnings_file(
+                    shadow_disclosures, llm_warnings_path,
+                    today=date.fromisoformat(run_date))
             shadow_pool = [p for p in apply_ml_brake(
                                attach_quality(
                                    attach_warnings(result["pass"],
-                                                   disclosure_warnings),
+                                                   shadow_disclosures),
                                    selected_by_code, quality_history),
                                ml_scores, enabled=ml_brake_enabled)
-                           if p["stock_code"] not in banned_codes]
+                           if p["stock_code"] not in banned_codes
+                           or p["stock_code"] in shadow_held_codes]
             shadow_queues = None
             if candidate_result is not None:
                 # 대기열 전 종목을 가격 조회·유지 대상 풀에 넣는다.
@@ -1183,20 +1236,42 @@ def run_daily(candidates: list[str] | None = None,
                 for queue in shadow_queues.values():
                     for item in queue:
                         if item["stock_code"] not in known \
-                                and item["stock_code"] not in banned_codes:
+                                and (item["stock_code"] not in banned_codes
+                                     or item["stock_code"]
+                                     in shadow_held_codes):
                             entry = dict(item)
                             entry.setdefault("llm_warning", 0)
                             shadow_pool.append(entry)
                             known.add(entry["stock_code"])
-            state = shadow_state if shadow_state is not None \
-                else load_shadow_state(log_dir, capital)
+            # 차단 구간으로 바뀐 그림자 보유도 풀에 넣는다(매수 대상이
+            # 아니라 plan_sells 의무 매도 판정용이다).
+            known = {p["stock_code"] for p in shadow_pool}
+            result_by_code = {p["stock_code"]: p
+                              for p in result["pass"] + result["block"]}
+            for code in sorted(shadow_held_codes - known):
+                item = result_by_code.get(code)
+                if item is None:
+                    row = shadow_scores.get(code) or {}
+                    item = {
+                        "stock_code": code,
+                        "corp_name": (row.get("companies") or {}).get(
+                            "corp_name") or NAMES.get(code),
+                        "band": row.get("band"),
+                        "z2": row.get("z2"),
+                        "impairment_pct": row.get("impairment_pct"),
+                        "audit_opinion_class": row.get(
+                            "audit_opinion_class"),
+                    }
+                entry = attach_warnings([dict(item)],
+                                        shadow_disclosures)[0]
+                shadow_pool.append(entry)
             prices = dict(shadow_prices or {})
-            for code, verdict in short_term_results.items():
+            for code, verdict in shadow_short_terms.items():
                 last_close = ((verdict or {}).get("indicators") or {}).get(
                     "last_close")
                 if last_close and code not in prices:
                     prices[code] = last_close
-            if real_run and client is not None:
+            if real_run and client is not None and state:
                 for code in shadow_needed_codes(state, shadow_pool):
                     if code in prices:
                         continue
@@ -1206,14 +1281,15 @@ def run_daily(candidates: list[str] | None = None,
                         print(f"경고: 그림자 가격 조회 실패 {code}: {e}",
                               file=sys.stderr)
             records = records + run_shadow(
-                shadow_pool, short_term_results=short_term_results,
+                shadow_pool, short_term_results=shadow_short_terms,
                 prices=prices, run_date=run_date, run_at=run_at,
                 capital=capital, log_dir=log_dir, state=state,
                 banned_codes=banned_codes, queues=shadow_queues)
         except Exception as e:  # 그림자 실패가 운영 기록을 막으면 안 된다
             print(f"경고: 그림자 포트폴리오 실패: {e}", file=sys.stderr)
             records = records + [{
-                "record_type": "shadow", "date": run_date, "run_at": run_at,
+                "record_type": "shadow", "shadow_version": 2,
+                "date": run_date, "run_at": run_at,
                 "stock_code": None, "corp_name": None, "profile": None,
                 "profile_label": None, "virtual": True, "ordered": False,
                 "status": "error", "error": str(e),

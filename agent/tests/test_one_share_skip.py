@@ -219,7 +219,7 @@ class ShadowRecordSkipTest(unittest.TestCase):
         prices = {"100001": 50_000, "100002": 10_000}
         with tempfile.TemporaryDirectory() as d:
             records = run_shadow(pool, prices=prices,
-                                 run_date="2026-12-30", capital=CAPITAL,
+                                 run_date="2027-01-04", capital=CAPITAL,
                                  log_dir=d,
                                  state=initial_state(CAPITAL),
                                  queues=queues)
@@ -238,7 +238,7 @@ class ShadowRecordSkipTest(unittest.TestCase):
             self.assertEqual(by["bold"]["skipped"], [])
             self.assertFalse(any(r["ordered"] for r in records))
             with open(os.path.join(
-                    d, "shadow-plan-cautious-20261230.json"),
+                    d, "shadow-plan-v2-cautious-20270104.json"),
                     encoding="utf-8") as fh:
                 plan = json.load(fh)
             self.assertEqual(plan["skipped_one_share_codes"], ["100001"])

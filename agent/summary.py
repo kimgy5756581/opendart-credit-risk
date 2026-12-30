@@ -99,6 +99,13 @@ def summarize(records: list[dict]) -> dict:
             "total_budget": (r.get("config") or {}).get("total_budget"),
             "position_count": r.get("position_count"),
             "max_drawdown_pct": r.get("max_drawdown_pct"),
+            "shadow_version": r.get("shadow_version"),
+            "shadow_start_date": r.get("shadow_start_date"),
+            "buy_krw": r.get("buy_krw"),
+            "sell_krw": r.get("sell_krw"),
+            "cumulative_buy_krw": r.get("cumulative_buy_krw"),
+            "cumulative_sell_krw": r.get("cumulative_sell_krw"),
+            "cost": r.get("cost"),
         }
         for name, r in shadow_latest.items()
     }

@@ -88,19 +88,19 @@ class MlBrakeDailyShadowTest(unittest.TestCase):
         scores = {
             "000001": {"band": "safe", "z2": 8.0,
                        "impairment_pct": -10.0, "bsns_year": 2025,
-                       "snapshot_date": "2026-12-30",
+                       "snapshot_date": "2027-01-04",
                        "companies": {"corp_name": "위험상위"}},
             "000002": {"band": "safe", "z2": 8.0,
                        "impairment_pct": -10.0, "bsns_year": 2025,
-                       "snapshot_date": "2026-12-30",
+                       "snapshot_date": "2027-01-04",
                        "companies": {"corp_name": "일반"}},
         }
-        ml_scores = {"000001": score("000001"),
-                     "000002": score("000002", percentile=40, top=False)}
+        ml_scores = {"000001": score("000001", snapshot="2027-01-04"),
+                     "000002": score("000002", percentile=40, top=False, snapshot="2027-01-04")}
         prices = {"000001": 10_000, "000002": 10_000}
         records = run_daily(
             ["000001", "000002"], scores=scores, log_dir=None,
-            run_date="2026-12-30", disclosure_warnings={
+            run_date="2027-01-04", disclosure_warnings={
                 "000001": {"warning": 0, "reason": "", "events": []},
                 "000002": {"warning": 0, "reason": "", "events": []}},
             short_term_results={
@@ -152,7 +152,7 @@ class MlBrakeDailyShadowTest(unittest.TestCase):
         ]
         records = run_shadow(
             items, prices={"000001": 10_000, "000002": 10_000},
-            run_date="2026-12-30", capital=10_000_000, log_dir=None,
+            run_date="2027-01-04", capital=10_000_000, log_dir=None,
             state=initial_state(10_000_000))
         by_profile = {r["profile"]: r for r in records}
         for key in ("total_budget", "cap_pct", "risk_cap",

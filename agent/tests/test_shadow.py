@@ -58,8 +58,8 @@ class ShadowProfileTest(unittest.TestCase):
             [10.0, 5.0, 2.5])
 
     def test_bold_and_cautious_amounts_from_multiplier_only(self):
-        records = run_shadow(PASS, prices=PRICES, run_date="2026-12-30",
-                             run_at="2026-12-30T09:30:00+09:00",
+        records = run_shadow(PASS, prices=PRICES, run_date="2027-01-04",
+                             run_at="2027-01-04T09:30:00+09:00",
                              capital=10_000_000, log_dir=None,
                              state=initial_state(10_000_000))
         by_profile = {r["profile"]: r for r in records}
@@ -95,18 +95,18 @@ class ShadowProfileTest(unittest.TestCase):
 
     def test_return_and_state_persist_and_duplicate_skipped(self):
         with tempfile.TemporaryDirectory() as d:
-            day1 = run_shadow(PASS, prices=PRICES, run_date="2026-12-30",
+            day1 = run_shadow(PASS, prices=PRICES, run_date="2027-01-04",
                               capital=10_000_000, log_dir=d)
-            self.assertTrue(os.path.exists(os.path.join(d, "shadow_state.json")))
+            self.assertTrue(os.path.exists(os.path.join(d, "shadow_state_v2.json")))
             # 같은 날 재실행은 중복 거래 없이 건너뛴다
-            again = run_shadow(PASS, prices=PRICES, run_date="2026-12-30",
+            again = run_shadow(PASS, prices=PRICES, run_date="2027-01-04",
                                capital=10_000_000, log_dir=d)
             self.assertTrue(all(r["status"] == "duplicate_skipped"
                                 for r in again))
             self.assertTrue(all(not r["trades"] for r in again))
             # 다음 날 전 종목 +10%면 투자 비중만큼 수익률이 오른다
             up = {c: p * 1.1 for c, p in PRICES.items()}
-            day2 = run_shadow(PASS, prices=up, run_date="2026-12-31",
+            day2 = run_shadow(PASS, prices=up, run_date="2027-01-05",
                               capital=10_000_000, log_dir=d)
             by_profile = {r["profile"]: r for r in day2}
             for name in PROFILES:
@@ -118,17 +118,17 @@ class ShadowProfileTest(unittest.TestCase):
             self.assertGreater(by_profile["bold"]["return_pct"],
                                by_profile["cautious"]["return_pct"])
             state = load_state(d, 10_000_000)
-            self.assertEqual(state["bold"]["last_date"], "2026-12-31")
+            self.assertEqual(state["bold"]["last_date"], "2027-01-05")
             self.assertEqual(day1[0]["return_pct"], 0.0)
 
     def test_short_term_defer_holds_existing_but_blocks_new(self):
         state = initial_state(10_000_000)
-        run_shadow(PASS, prices=PRICES, run_date="2026-12-30",
+        run_shadow(PASS, prices=PRICES, run_date="2027-01-04",
                    capital=10_000_000, log_dir=None, state=state)
         defer = {"005930": {"decision": "DEFER", "multiplier": 1.0,
                             "order_cap_krw": None}}
         records = run_shadow(PASS, short_term_results=defer, prices=PRICES,
-                             run_date="2026-12-31", capital=10_000_000,
+                             run_date="2027-01-05", capital=10_000_000,
                              log_dir=None, state=state)
         for r in records:
             sold = {t["stock_code"] for t in r["trades"]
@@ -138,7 +138,7 @@ class ShadowProfileTest(unittest.TestCase):
 
     def test_missing_price_excluded_not_fatal(self):
         records = run_shadow(PASS, prices={"005930": 100_000},
-                             run_date="2026-12-30", capital=10_000_000,
+                             run_date="2027-01-04", capital=10_000_000,
                              log_dir=None, state=initial_state(10_000_000))
         bold = {r["profile"]: r for r in records}["bold"]
         self.assertIn("000660", bold["missing_price_codes"])
@@ -146,11 +146,128 @@ class ShadowProfileTest(unittest.TestCase):
                          {"005930"})
 
 
+class ShadowV2Test(unittest.TestCase):
+    ONE = [{"stock_code": "005930", "corp_name": "삼성전자",
+            "band": "safe", "z2": 7.97, "llm_warning": 0}]
+
+    def test_before_start_v1_frozen_and_no_v2_state(self):
+        with tempfile.TemporaryDirectory() as d:
+            v1 = os.path.join(d, "shadow_state.json")
+            with open(v1, "w", encoding="utf-8") as fh:
+                fh.write('{"bold": {"positions": {"005930": {"qty": 1.5}}}}')
+            records = run_shadow(self.ONE, prices={"005930": 30_000},
+                                 run_date="2026-12-30",
+                                 capital=10_000_000, log_dir=d)
+            self.assertTrue(all(r["status"] == "v2_not_started"
+                                for r in records))
+            self.assertTrue(all(r["shadow_version"] == 2 for r in records))
+            self.assertTrue(all(not r["trades"] for r in records))
+            with open(v1, encoding="utf-8") as fh:
+                self.assertIn("1.5", fh.read())
+            self.assertFalse(os.path.exists(
+                os.path.join(d, "shadow_state_v2.json")))
+
+    def test_first_half_integer_then_second_next_day(self):
+        state = initial_state(10_000_000)
+        day1 = run_shadow(self.ONE, prices={"005930": 30_000},
+                          run_date="2027-01-04", capital=10_000_000,
+                          log_dir=None, state=state)
+        rec = {r["profile"]: r for r in day1}["ml_brake"]
+        # 목표 50만원, 1차 계획 25만원, 정수 8주=24만원만 체결.
+        self.assertEqual(rec["status"], "virtual_v2")
+        self.assertEqual(rec["trades"][0]["qty"], 8)
+        self.assertEqual(rec["trades"][0]["tranche"], 1)
+        self.assertEqual(rec["buy_krw"], 240_000)
+        self.assertEqual(rec["cost"]["applied"], False)
+        self.assertEqual(state["ml_brake"]["positions"]["005930"]["qty"], 8)
+        self.assertEqual(
+            state["ml_brake"]["staged"]["005930"]["remaining_amount_krw"],
+            250_000)
+        day2 = run_shadow(self.ONE, prices={"005930": 30_000},
+                          run_date="2027-01-05", capital=10_000_000,
+                          log_dir=None, state=state)
+        rec2 = {r["profile"]: r for r in day2}["ml_brake"]
+        self.assertEqual(rec2["trades"][0]["qty"], 8)
+        self.assertEqual(rec2["trades"][0]["tranche"], 2)
+        self.assertEqual(state["ml_brake"]["positions"]["005930"]["qty"], 16)
+        self.assertEqual(state["ml_brake"]["staged"], {})
+        self.assertEqual(rec2["cumulative_buy_krw"], 480_000)
+        self.assertEqual(rec2["cumulative_sell_krw"], 0)
+
+    def test_second_cancelled_when_item_disappears_but_hold(self):
+        state = initial_state(10_000_000)
+        run_shadow(self.ONE, prices={"005930": 30_000},
+                   run_date="2027-01-04", capital=10_000_000,
+                   log_dir=None, state=state)
+        day2 = run_shadow([], prices={"005930": 30_000},
+                          run_date="2027-01-05", capital=10_000_000,
+                          log_dir=None, state=state)
+        rec = {r["profile"]: r for r in day2}["ml_brake"]
+        self.assertEqual(rec["trades"], [])
+        self.assertEqual(len(rec["cancelled_staged"]), 1)
+        self.assertIn("005930", state["ml_brake"]["positions"])
+
+    def test_no_drift_rebalance_after_staged_done(self):
+        state = initial_state(10_000_000)
+        for day, price in (("2027-01-04", 30_000), ("2027-01-05", 30_000)):
+            run_shadow(self.ONE, prices={"005930": price}, run_date=day,
+                       capital=10_000_000, log_dir=None, state=state)
+        # 가격 2배로 목표 비중을 넘어도 드리프트 매도는 없다.
+        day3 = run_shadow(self.ONE, prices={"005930": 60_000},
+                          run_date="2027-01-06", capital=10_000_000,
+                          log_dir=None, state=state)
+        rec = {r["profile"]: r for r in day3}["ml_brake"]
+        self.assertEqual(rec["trades"], [])
+        self.assertEqual(state["ml_brake"]["positions"]["005930"]["qty"], 16)
+
+    def test_mandatory_sell_reuses_plan_sells(self):
+        state = initial_state(10_000_000)
+        run_shadow(self.ONE, prices={"005930": 30_000},
+                   run_date="2027-01-04", capital=10_000_000,
+                   log_dir=None, state=state)
+        critical = [dict(self.ONE[0], band="critical", z2=-5.0)]
+        day2 = run_shadow(critical, prices={"005930": 30_000},
+                          run_date="2027-01-05", capital=10_000_000,
+                          log_dir=None, state=state)
+        rec = {r["profile"]: r for r in day2}["ml_brake"]
+        self.assertEqual(rec["sell_plans"][0]["decision"], "SELL_ALL")
+        self.assertEqual(rec["trades"][0]["side"], "virtual_sell")
+        self.assertEqual(rec["trades"][0]["qty"], 8)
+        self.assertEqual(rec["sell_krw"], 240_000)
+        self.assertNotIn("005930", state["ml_brake"]["positions"])
+        self.assertEqual(state["ml_brake"]["staged"], {})
+
+    def test_warning_reduce_reuses_plan_sells(self):
+        state = initial_state(10_000_000)
+        profile = state["ml_brake"]
+        profile["cash_krw"] = 10_000_000 - 310_000
+        profile["positions"] = {"005930": {
+            "qty": 31, "last_price": 10_000, "corp_name": "삼성전자",
+            "band": "safe", "purchase_date": "2027-01-04",
+            "normal_target_weight_pct": 5.0}}
+        item = [dict(self.ONE[0], llm_warning=2)]
+        records = run_shadow(item, prices={"005930": 10_000},
+                             run_date="2027-01-05", capital=10_000_000,
+                             log_dir=None, state=state)
+        rec = {r["profile"]: r for r in records}["ml_brake"]
+        self.assertEqual(rec["sell_plans"][0]["decision"], "REDUCE")
+        self.assertEqual(rec["trades"][0]["qty"], 6)
+        self.assertEqual(profile["positions"]["005930"]["qty"], 25)
+
+    def test_corrupt_v2_state_raises_not_reset(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "shadow_state_v2.json"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("{broken")
+            with self.assertRaises(ValueError):
+                load_state(d, 10_000_000)
+
+
 class ShadowDailyIntegrationTest(unittest.TestCase):
     def test_daily_log_and_summary_include_shadow(self):
         with tempfile.TemporaryDirectory() as d:
             records = run_daily(["005930", "000660", "341170"], scores=SCORES,
-                                log_dir=d, run_date="2026-12-30",
+                                log_dir=d, run_date="2027-01-04",
                                 shadow_prices=PRICES)
             shadows = [r for r in records if r["record_type"] == "shadow"]
             decisions = [r for r in records if r["record_type"] == "decision"]
@@ -159,7 +276,7 @@ class ShadowDailyIntegrationTest(unittest.TestCase):
                              {"bold", "cautious", "ml_brake",
                               "ml_no_brake"})
             self.assertFalse(any(r["ordered"] for r in shadows))
-            path = os.path.join(d, "decisions-20261230.jsonl")
+            path = os.path.join(d, "decisions-20270104.jsonl")
             with open(path, encoding="utf-8") as fh:
                 logged = [json.loads(line) for line in fh]
             self.assertEqual(len([r for r in logged
@@ -173,7 +290,7 @@ class ShadowDailyIntegrationTest(unittest.TestCase):
 
     def test_no_shadow_flag(self):
         records = run_daily(["005930"], scores=SCORES, log_dir=None,
-                            run_date="2026-12-30", shadow=False)
+                            run_date="2027-01-04", shadow=False)
         self.assertFalse(any(r["record_type"] == "shadow" for r in records))
 
 
@@ -211,7 +328,7 @@ class ShadowSelectionSeparationTest(unittest.TestCase):
         prices = {i["stock_code"]: 10_000 for i in pool}
         with tempfile.TemporaryDirectory() as d:
             records = run_shadow(pool, prices=prices,
-                                 run_date="2026-12-30",
+                                 run_date="2027-01-04",
                                  capital=10_000_000, log_dir=d,
                                  state=initial_state(10_000_000),
                                  queues=queues)
@@ -239,7 +356,7 @@ class ShadowSelectionSeparationTest(unittest.TestCase):
             # 계획 파일이 유형마다 따로 남고 본체 계획과 섞이지 않는다.
             for name in ("bold", "cautious"):
                 path = os.path.join(
-                    d, f"shadow-plan-{name}-20261230.json")
+                    d, f"shadow-plan-v2-{name}-20270104.json")
                 self.assertTrue(os.path.exists(path), path)
                 with open(path, encoding="utf-8") as fh:
                     plan = json.load(fh)
@@ -255,7 +372,7 @@ class ShadowSelectionSeparationTest(unittest.TestCase):
                     == (i["target_amount_krw"] + 1) // 2
                     for i in plan["items"]))
             self.assertFalse(os.path.exists(
-                os.path.join(d, "plan-20261230.json")))
+                os.path.join(d, "plan-20270104.json")))
 
     def test_budget_limit_skips_to_next_rank(self):
         # 예산이 차면 비싼 후보를 건너뛰고 다음 순위를 탐색한다.
