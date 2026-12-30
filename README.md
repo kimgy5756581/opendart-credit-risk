@@ -43,6 +43,18 @@ queries/      verify.sql, signals.sql
 study/        SQL 공부 자료
 ```
 
+## 오픈소스 채택 판단 (2026-12-30)
+
+후보를 실제로 설치·실행해 보고 판단했다. 라이선스 없는 코드는 복사하지 않는다.
+
+- **FinanceDataReader (MIT) — 채택.** `scripts/price_supplement_fdr.py`로 가격 캐시의 빈 종목을 종가로 보완한다. 가격 백테스트에서 Yahoo 확보 실패 132종목을 실제로 채운 실적이 근거다. 단 KRX 상장폐지 목록 조회는 KRX HTTP 403으로 실패해 라벨 재현율 대조에는 쓰지 않는다. 데이터 저작권은 제공처에 있어 캐시만 하고 재배포하지 않는다.
+- **FinanceToolkit (MIT) — 의존성으로는 기각.** Altman/Piotroski/Beneish/Ohlson 공식 모음은 쓸 만하지만 pandas>=3.0을 요구해 현재 환경(pandas>=2.1, lifelines 등 pandas<3)과 충돌한다. 필요해지면 공식만 참고해 재구현한다.
+- **pykrx (MIT 표기, LICENSE 파일 없음) — 기각.** FDR과 역할이 겹치고 KRX 스크래핑이라 같은 403 위험을 진다.
+- **OpenDartReader·dart-fss (MIT) — 기각.** 이미 동작하는 자체 OpenDART 파이프라인과 중복이다. 현금흐름 수집 때 계정 매핑만 참고한다.
+- **lifelines (MIT) — 보류.** 생존분석 Cox 자체 구현의 대조 검증용 후보이나, 운영 코드에 넣을 이유는 아직 없다.
+- **scikit-survival (GPL-3.0) — 기각.** 공개 저장소에 GPL 의존성을 넣지 않는다.
+- **QuantMaster 등 라이선스 없음 — 아이디어만.** 코드 복사 금지.
+
 ## 아직 남은 것
 
 - 모의투자 재시작: 계정 초기화 후 보유 0, 원금 1,000만원 상태에서 전 종목 깔때기 규칙으로 다시 운영한다. 옛 매수 기록은 지웠고 개발·교훈만 운영 일지에 남겼다.
