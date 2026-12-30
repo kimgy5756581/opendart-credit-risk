@@ -1,5 +1,6 @@
 {
   "operating_days": 1,
+  "duplicate_records_removed": 0,
   "first_date": "2026-12-30",
   "last_date": "2026-12-30",
   "total_decisions": 90,
@@ -7,8 +8,15 @@
   "blocked_ratio_pct": 16.7,
   "passed_count": 75,
   "order_count": 26,
+  "planned_count": 0,
+  "execution_count": 0,
   "deferred_count": 0,
   "excluded_short_term_count": 0,
+  "sell_check_count": 0,
+  "sell_planned_count": 0,
+  "sell_count": 0,
+  "sold_stocks": [],
+  "shadow_profiles": {},
   "blocked_stocks": [
     {
       "stock_code": "328130",
@@ -86,6 +94,5 @@
       "times_blocked": 1
     }
   ],
-  "generated_at": "2026-12-30T10:34:51+09:00",
-  "shadow_profiles": {}
+  "generated_at": "2026-12-30T11:24:55+09:00"
 }

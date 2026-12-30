@@ -31,7 +31,42 @@ def load_logs(log_dir: str = LOG_DIR) -> list[dict]:
     return records
 
 
+def dedupe_records(records: list[dict]) -> list[dict]:
+    """같은 날 재실행으로 통째로 반복된 실행(run)을 한 번만 센다.
+
+    SSH 단절 등으로 같은 판단 실행이 로그에 여러 번 append돼도
+    공개 숫자가 부풀지 않게, run_at만 다르고 기록 집합이 완전히
+    같은 실행은 첫 것만 남긴다. 서로 다른 실행에서 우연히 같은
+    기록(예: 보유 종목 skip)이 나와도 각각 센다.
+    """
+    def record_key(r: dict) -> str:
+        return json.dumps({k: v for k, v in r.items() if k != "run_at"},
+                          sort_keys=True, ensure_ascii=False, default=str)
+
+    runs: dict[str, list[dict]] = {}
+    order: list[str] = []
+    for r in records:
+        run_at = str(r.get("run_at") or "")
+        if run_at not in runs:
+            runs[run_at] = []
+            order.append(run_at)
+        runs[run_at].append(r)
+    seen_signatures = set()
+    out = []
+    for run_at in order:
+        group = runs[run_at]
+        if run_at:  # run_at 없는 옛 기록은 그대로 둔다
+            signature = tuple(sorted(record_key(r) for r in group))
+            if signature in seen_signatures:
+                continue
+            seen_signatures.add(signature)
+        out.extend(group)
+    return out
+
+
 def summarize(records: list[dict]) -> dict:
+    raw_count = len(records)
+    records = dedupe_records(records)
     dates = sorted({r["date"] for r in records})
     decisions = [r for r in records
                  if r.get("record_type") in (None, "decision")]
@@ -74,6 +109,7 @@ def summarize(records: list[dict]) -> dict:
         for r in sells if r.get("sold"))
     return {
         "operating_days": len(dates),
+        "duplicate_records_removed": raw_count - len(records),
         "first_date": dates[0] if dates else None,
         "last_date": dates[-1] if dates else None,
         "total_decisions": len(decisions),

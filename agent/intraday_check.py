@@ -64,18 +64,22 @@ def _price(client, code: str) -> int:
 
 
 def _quote(client, code: str) -> dict:
-    """현재가와 전일 대비 등락률(%). 등락률 필드는 후보 키를 시도한다."""
+    """현재가와 전일 대비 등락률(%).
+
+    키움 ka10001 실응답으로 확인한 필드만 쓴다(2026-12-30 모의
+    계좌 조회): 현재가 cur_prc(부호는 등락 방향), 등락률 flu_rt
+    (예: "-2.98", "+1.23"). flu_rt가 없으면 등락률 조회 실패로
+    취급해 안전 게이트가 실행을 막는다(fail-closed).
+    """
     info = client.stock_info(code)
     price = abs(int(str(info.get("cur_prc", "0")).replace(",", "") or 0))
     change = None
-    for key in ("flu_rt", "fluc_rt", "prdy_ctrt", "change_pct"):
-        raw = info.get(key)
-        if raw not in (None, ""):
-            try:
-                change = float(str(raw).replace(",", "").replace("+", ""))
-            except ValueError:
-                change = None
-            break
+    raw = info.get("flu_rt")
+    if raw not in (None, ""):
+        try:
+            change = float(str(raw).replace(",", ""))
+        except ValueError:
+            change = None
     return {"price": price or None, "change_pct": change}
 
 

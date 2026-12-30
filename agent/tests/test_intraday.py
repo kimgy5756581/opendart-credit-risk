@@ -6,7 +6,7 @@ import unittest
 from datetime import date, timedelta
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from intraday_check import load_sold_trigger_keys, run_intraday  # noqa: E402
+from intraday_check import _quote, load_sold_trigger_keys, run_intraday  # noqa: E402
 
 TODAY = date(2026, 12, 30)
 RUN_DATE = "2026-12-30"
@@ -45,6 +45,24 @@ class FakeClient:
 
 HOLDING = {"stock_code": "005930", "corp_name": "삼성전자", "qty": 10,
            "tradeable_qty": 10, "purchase_date": "2026-12-01"}
+
+
+class QuoteFieldTest(unittest.TestCase):
+    def test_quote_uses_flu_rt_only(self):
+        # ka10001 실응답 확인 필드: cur_prc(부호=방향), flu_rt(등락률%).
+        class C:
+            def stock_info(self, code):
+                return {"cur_prc": "-175700", "flu_rt": "-2.98",
+                        "prdy_ctrt": "9.99"}
+        self.assertEqual(_quote(C(), "005930"),
+                         {"price": 175700, "change_pct": -2.98})
+
+    def test_quote_missing_flu_rt_is_none(self):
+        class C:
+            def stock_info(self, code):
+                return {"cur_prc": "+100000"}
+        self.assertEqual(_quote(C(), "005930"),
+                         {"price": 100000, "change_pct": None})
 
 
 class IntradayTriggerTest(unittest.TestCase):

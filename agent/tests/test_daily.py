@@ -174,6 +174,24 @@ class SummaryTest(unittest.TestCase):
             blocked_codes = {b["stock_code"] for b in s["blocked_stocks"]}
             self.assertEqual(blocked_codes, {"341170", "999999"})
 
+    def test_summarize_dedupes_rerun_records(self):
+        # 같은 실행이 통째로 반복 append돼도 공개 숫자가 부풀지 않고,
+        # 다른 실행의 같은 기록은 각각 센다.
+        def rec(run_at, code="005930", ord_no="1"):
+            return {"date": "2026-12-30", "record_type": "decision",
+                    "stock_code": code, "corp_name": "삼성전자",
+                    "blocked": False, "ordered": True, "ord_no": ord_no,
+                    "run_at": run_at}
+        run1 = [rec("2026-12-30T10:44:00+09:00"),
+                rec("2026-12-30T10:44:00+09:00", "000660", "2")]
+        rerun = [dict(r, run_at="2026-12-30T10:45:00+09:00")
+                 for r in run1]
+        other = [rec("2026-12-30T10:46:00+09:00")]  # 다른 실행, 같은 기록
+        s = summarize(run1 + rerun + other)
+        self.assertEqual(s["total_decisions"], 3)
+        self.assertEqual(s["order_count"], 3)
+        self.assertEqual(s["duplicate_records_removed"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
