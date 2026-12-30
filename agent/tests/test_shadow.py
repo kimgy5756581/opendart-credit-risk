@@ -42,13 +42,18 @@ class ShadowProfileTest(unittest.TestCase):
         bold, cautious = by_profile["bold"], by_profile["cautious"]
         self.assertEqual(bold["config"]["total_budget"], 200.0)
         self.assertEqual(cautious["config"]["total_budget"], 50.0)
+        # 그림자 상한은 본체 자리 기준 5%의 배수다
+        self.assertEqual(bold["config"]["cap_pct"], 10.0)
+        self.assertEqual(bold["config"]["risk_cap"], 10.0)
+        self.assertEqual(cautious["config"]["cap_pct"], 2.5)
+        self.assertEqual(cautious["config"]["risk_cap"], 2.5)
         bold_codes = {t["stock_code"] for t in bold["targets"]}
         cautious_codes = {t["stock_code"] for t in cautious["targets"]}
         self.assertIn("000660", bold_codes)        # grey 허용
         self.assertNotIn("000660", cautious_codes)  # safe만
         self.assertNotIn("328130", bold_codes)      # distress는 둘 다 차단
         self.assertNotIn("328130", cautious_codes)
-        # 소극적인 놈은 예산 절반 + 상한 10%라 현금이 훨씬 많이 남는다
+        # 소극적인 놈은 예산 절반 + 상한 2.5%라 현금이 훨씬 많이 남는다
         self.assertGreater(bold["invested_pct"], cautious["invested_pct"])
         self.assertGreater(cautious["cash_pct"], 50.0)
         self.assertFalse(any(r["ordered"] for r in records))

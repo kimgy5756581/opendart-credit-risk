@@ -202,9 +202,9 @@ class RiskBudgetTest(unittest.TestCase):
         items = [{"stock_code": str(i), "band": "safe", "z2": 8.0}
                  for i in range(10)]
         out = allocate(items)
-        # 상한은 최대 보유 30종목 자리 기준 약 3.33%
-        self.assertTrue(all(o["weight_pct"] <= 3.33 for o in out))
-        self.assertAlmostEqual(sum(o["weight_pct"] for o in out), 33.3, places=1)
+        # 상한은 최대 보유 20종목 자리 기준 5%
+        self.assertTrue(all(o["weight_pct"] <= 5.0 for o in out))
+        self.assertAlmostEqual(sum(o["weight_pct"] for o in out), 50.0, places=1)
         self.assertLessEqual(sum(o["budget_used"] for o in out), 100.01)
 
     def test_allocate_riskier_gets_less(self):
@@ -218,11 +218,11 @@ class RiskBudgetTest(unittest.TestCase):
 
     def test_allocate_few_stocks_leaves_cash(self):
         out = allocate([{"stock_code": "A", "band": "safe", "z2": 8.0}])
-        self.assertEqual(out[0]["weight_pct"], 3.33)
+        self.assertEqual(out[0]["weight_pct"], 5.0)
 
     def test_warning_reduces_single_capped_stock(self):
-        # 상한 3.33%에 걸린 종목 1개라도 경고가 비중을 실제로 줄이고
-        # 축소분은 현금으로 남는다: 3.33 -> 2.22 -> 1.11
+        # 상한 5%에 걸린 종목 1개라도 경고가 비중을 실제로 줄이고
+        # 축소분은 현금으로 남는다: 5 -> 3.33 -> 1.67
         weights = []
         for w in (0, 1, 2):
             out = allocate([{"stock_code": "A", "band": "safe", "z2": 8.0,
@@ -230,8 +230,8 @@ class RiskBudgetTest(unittest.TestCase):
             weights.append(out[0]["weight_pct"])
             self.assertAlmostEqual(
                 out[0]["weight_pct"] + out[0]["cash_reserved_pct"],
-                3.33, places=1)
-        self.assertEqual(weights, [3.33, 2.22, 1.11])
+                5.0, places=1)
+        self.assertEqual(weights, [5.0, 3.33, 1.67])
 
     def test_warning_reduction_not_redistributed(self):
         items = [{"stock_code": "A", "band": "safe", "z2": 8.0},
@@ -240,24 +240,24 @@ class RiskBudgetTest(unittest.TestCase):
                 [{"stock_code": str(i), "band": "safe", "z2": 8.0}
                  for i in range(8)]
         out = {o["stock_code"]: o for o in allocate(items)}
-        self.assertEqual(out["A"]["weight_pct"], 3.33)  # 다른 종목 무영향
-        self.assertEqual(out["B"]["weight_pct"], 1.11)
+        self.assertEqual(out["A"]["weight_pct"], 5.0)  # 다른 종목 무영향
+        self.assertEqual(out["B"]["weight_pct"], 1.67)
         self.assertAlmostEqual(sum(o["weight_pct"] for o in out.values()),
-                               31.08, places=1)  # 축소분은 현금
+                               46.67, places=1)  # 축소분은 현금
 
     def test_per_stock_risk_cap(self):
-        # 종목당 위험량 상한은 비중 상한(3.33%)과 맞춘다. grey(z2=0,
-        # 기본 위험량 3.3)는 3.33/3.3=1.01%까지만 실리고, 종목이
-        # 적어도 grey가 safe(3.33%)와 같은 비중을 받지 않는다.
+        # 종목당 위험량 상한은 비중 상한(5%)과 맞춘다. grey(z2=0,
+        # 기본 위험량 3.3)는 5/3.3=1.52%까지만 실리고, 종목이
+        # 적어도 grey가 safe(5%)와 같은 비중을 받지 않는다.
         out = allocate([{"stock_code": "G", "band": "grey", "z2": 0.0}],
                        cap_pct=20.0)
-        self.assertEqual(out[0]["weight_pct"], 1.01)
-        self.assertLessEqual(out[0]["budget_used"], 3.34)
-        self.assertEqual(out[0]["weight_cap_pct"], 1.01)
+        self.assertEqual(out[0]["weight_pct"], 1.52)
+        self.assertLessEqual(out[0]["budget_used"], 5.01)
+        self.assertEqual(out[0]["weight_cap_pct"], 1.52)
         pair = {o["stock_code"]: o for o in allocate([
             {"stock_code": "S", "band": "safe", "z2": 8.0},
             {"stock_code": "G", "band": "grey", "z2": 1.0}])}
-        self.assertEqual(pair["S"]["weight_pct"], 3.33)
+        self.assertEqual(pair["S"]["weight_pct"], 5.0)
         self.assertLess(pair["G"]["weight_pct"], pair["S"]["weight_pct"])
 
     def test_warning_input_safety(self):
@@ -274,7 +274,7 @@ class RiskBudgetTest(unittest.TestCase):
         out = allocate([{"stock_code": "A", "band": "safe", "z2": 8.0,
                          "llm_warning": None}])
         self.assertEqual(out[0]["llm_warning"], 0)
-        self.assertEqual(out[0]["weight_pct"], 3.33)
+        self.assertEqual(out[0]["weight_pct"], 5.0)
 
 
 if __name__ == "__main__":

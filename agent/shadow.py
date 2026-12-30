@@ -6,11 +6,13 @@
 가정하고 수수료/세금/슬리피지는 반영하지 않으므로, 수익률은 실거래
 수익이 아니라 규칙 비교용 지표다.
 
-- 대담한 놈(bold): 위험 예산 200(본체 100의 2배), 종목 상한 30%,
-  종목당 위험량 상한 40단위. grey 허용 확대를 위해 grey의 구간
+- 대담한 놈(bold): 위험 예산 200(본체 100의 2배), 종목 상한은
+  본체 자리 기준(5%)의 2배인 10%, 종목당 위험량 상한도 10단위.
+  grey 허용 확대를 위해 grey의 구간
   기본 위험량을 safe와 같게 계산한다(Z″ 가산과 경고 배수는 그대로).
-- 소극적인 놈(cautious): 위험 예산 50(본체의 절반), 종목 상한 10%,
-  종목당 위험량 상한 10단위, safe 구간만 허용한다.
+- 소극적인 놈(cautious): 위험 예산 50(본체의 절반), 종목 상한은
+  본체 자리 기준의 절반인 2.5%, 종목당 위험량 상한도 2.5단위,
+  safe 구간만 허용한다.
 
 두 프로필 모두 critical/distress/stale/unknown을 사지 않는다.
 그림자 실험이 가드레일 차단을 뒤집는 일은 없다. 단기 DEFER는
@@ -27,6 +29,8 @@ from __future__ import annotations
 import json
 import os
 
+from config import (SHADOW_BOLD_CAP_PCT, SHADOW_BOLD_RISK_CAP,
+                    SHADOW_CAUTIOUS_CAP_PCT, SHADOW_CAUTIOUS_RISK_CAP)
 from risk_budget import allocate
 from short_term import apply_short_term
 
@@ -38,8 +42,8 @@ PROFILES: dict[str, dict] = {
         "label": "대담한 놈",
         "budget_multiplier": 2.0,
         "total_budget": 200.0,
-        "cap_pct": 30.0,
-        "risk_cap": 40.0,
+        "cap_pct": SHADOW_BOLD_CAP_PCT,
+        "risk_cap": SHADOW_BOLD_RISK_CAP,
         "allowed_bands": ("safe", "grey"),
         "grey_base_risk_as_safe": True,
     },
@@ -47,8 +51,8 @@ PROFILES: dict[str, dict] = {
         "label": "소극적인 놈",
         "budget_multiplier": 0.5,
         "total_budget": 50.0,
-        "cap_pct": 10.0,
-        "risk_cap": 10.0,
+        "cap_pct": SHADOW_CAUTIOUS_CAP_PCT,
+        "risk_cap": SHADOW_CAUTIOUS_RISK_CAP,
         "allowed_bands": ("safe",),
         "grey_base_risk_as_safe": False,
     },

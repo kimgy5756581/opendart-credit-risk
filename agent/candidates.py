@@ -13,13 +13,13 @@
   이 출처만으로는 절대 선택되지 않는다.
 
 공통 안전 조건(사전 고정): 보유/재진입 금지/위험 감시 패널 제외,
-20일 평균 거래대금 3.3억원 이상, 가격 2,000~165,000원, 공시 경고
+20일 평균 거래대금 5억원 이상, 가격 2,000~250,000원, 공시 경고
 0단계, 단기 층 PASS. 품질 점수는 같은 날·같은 출처 안에서
 Z″/전년 대비 Z″ 변화/영업이익률/낮은 부채비율/낮은 20일 변동성의
 백분위를 동일가중 평균한 값이며 대기열 순서만 정한다. 실제 비중은
 risk_budget의 위험 예산이 정한다. 결측 백분위는 50으로 둔다.
 
-선택 상한: 최대 보유 30종목, 하루 신규 최대 2종목, 출처별 최대
+선택 상한: 최대 보유 20종목, 하루 신규 최대 2종목, 출처별 최대
 1종목. 한 출처 대기열이 비어도 다른 출처로 채우지 않는다.
 거래대금 순위 조회가 실패하면 유동성 핵심 대기열은 비운다.
 순위 없이 시장 자료가 있는 종목(숨은 진주 등)을 핵심으로
@@ -37,21 +37,20 @@ import urllib.parse
 from collections import Counter
 from datetime import date
 
+from config import (MAX_HOLDINGS, MAX_PRICE_KRW,
+                    MIN_AVG_TRADING_VALUE_20D_KRW)
 from guardrail import DEFAULT_SUPABASE_URL, _get
 from short_term import evaluate as evaluate_short_term
 from short_term import indicators as short_term_indicators
 
-RULE_VERSION = "candidate-funnel-v1-20261230"
-MAX_HOLDINGS = 30
+RULE_VERSION = "candidate-funnel-v2-20261230"
 MAX_NEW_PER_DAY = 2
 MAX_NEW_PER_SOURCE = 1
 QUEUE_SIZE = 15
 CORE_SEED_SIZE = 60
 SURGE_WATCH_SIZE = 30
 GEM_TOP_RATIO = 0.20
-MIN_AVG_TRADING_VALUE_20D_KRW = 330_000_000
 MIN_PRICE_KRW = 2_000
-MAX_PRICE_KRW = 165_000
 SURGE_RATIO_MIN = 3.0
 MARKET_BATCH_SIZE = 60
 SNAPSHOT_MAX_AGE_DAYS = 3  # 3일 초과 스냅샷으로는 신규 매수하지 않는다

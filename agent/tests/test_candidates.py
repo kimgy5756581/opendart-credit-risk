@@ -96,7 +96,7 @@ def fixture():
 class CandidateFunnelTest(unittest.TestCase):
     def test_funnel_counts_queues_and_selection(self):
         rows, markets, disclosures, shorts, seed = fixture()
-        held = {f"900{i:03d}" for i in range(28)}
+        held = {f"900{i:03d}" for i in range(18)}
         result = build_candidates(
             rows, market=markets, disclosures=disclosures,
             short_terms=shorts, held_codes=held,
@@ -163,10 +163,10 @@ class CandidateFunnelTest(unittest.TestCase):
                          SOURCE_LIQUIDITY_CORE)
 
         rows, markets, disclosures, shorts, seed = fixture()
-        held29 = {f"900{i:03d}" for i in range(29)}
+        held19 = {f"900{i:03d}" for i in range(19)}
         result = build_candidates(
             rows, market=markets, disclosures=disclosures,
-            short_terms=shorts, held_codes=held29,
+            short_terms=shorts, held_codes=held19,
             liquidity_seed_codes=seed, run_date="2026-12-31")
         self.assertEqual(result["stage_counts"]["seats"], 1)
         self.assertEqual(len(result["selected"]), 1)
@@ -311,7 +311,7 @@ class DailyFunnelIntegrationTest(unittest.TestCase):
         shorts[held_code] = {"decision": "PASS", "multiplier": 1.0,
                              "order_cap_krw": None, "indicators": {},
                              "reasons": []}
-        held = {held_code} | {f"900{i:03d}" for i in range(27)}
+        held = {held_code} | {f"900{i:03d}" for i in range(17)}
         with tempfile.TemporaryDirectory() as d:
             records = run_daily(
                 holdings=[{"stock_code": held_code, "corp_name": "보유",
@@ -329,7 +329,7 @@ class DailyFunnelIntegrationTest(unittest.TestCase):
                 sell_short_terms={held_code: shorts[held_code]})
             decisions = [r for r in records
                          if r.get("record_type") == "decision"]
-            self.assertEqual(len(decisions), 30)  # 보유 28 + 신규 2
+            self.assertEqual(len(decisions), 20)  # 보유 18 + 신규 2
             self.assertTrue(all(r["stock_code"] not in WATCH_PANEL_CODES
                                 for r in decisions))
             selected = [r for r in decisions if not r["held"]]

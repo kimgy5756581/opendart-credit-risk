@@ -82,8 +82,8 @@ class DailyRunTest(unittest.TestCase):
         by_code = {r["stock_code"]: r for r in records}
         # 비중 금액이 상한 50만원을 넘지 않고 수량은 금액/현재가
         self.assertLessEqual(by_code["005930"]["order_amount_krw"], 500_000)
-        # 비중 상한 3.33%라 목표 약 33.3만원, 10만원 주식 3주
-        self.assertEqual(by_code["005930"]["order_qty"], 3)
+        # 비중 상한 5%라 목표 50만원, 10만원 주식 5주
+        self.assertEqual(by_code["005930"]["order_qty"], 5)
         self.assertTrue(by_code["005930"]["ordered"])
         self.assertEqual(by_code["005930"]["ord_no"], "0000001")
         self.assertFalse(by_code["341170"]["ordered"])

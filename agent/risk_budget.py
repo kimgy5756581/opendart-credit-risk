@@ -9,21 +9,22 @@ LLM은 경고 단계(0 없음/1 주의/2 강함)만 판정하고, 비중 계산�
 경고 배수는 보수적 익스포저 통제 계수다. 기본 비중(경고 없는 상태로
 계산한 비중)에 배수의 역수를 곱해 줄이고, 줄어든 몫은 다른 종목에
 재배분하지 않고 현금으로 유보한다. 그래야 종목이 적어 상한에
-걸린 경우에도 경고가 실제로 비중을 줄인다(예: 3.33% -> 2.22% -> 1.11%).
-종목별 비중 상한은 최대 보유 30종목 자리 기준 약 3.3%다. 하루
+걸린 경우에도 경고가 실제로 비중을 줄인다(예: 5% -> 3.33% -> 1.67%).
+종목별 비중 상한은 최대 보유 20종목 자리 기준 5%다. 하루
 신규 2종목씩 천천히 채우는 구조라 첫날부터 큰 비중을 싣지 않는다.
 """
 from __future__ import annotations
 
+from config import MAX_HOLDINGS, SEAT_PCT
+
 BASE_RISK = {"safe": 1.0, "grey": 2.0}
 LLM_MULTIPLIER = {0: 1.0, 1: 1.5, 2: 3.0}
 DEFAULT_BUDGET = 100.0
-MAX_HOLDINGS = 30
-DEFAULT_CAP_PCT = round(100.0 / MAX_HOLDINGS, 2)  # 약 3.33%
+DEFAULT_CAP_PCT = SEAT_PCT  # 5%
 # 종목당 위험량 상한(budget_used 단위). 비중 상한과 맞춰야 한다.
-# 예전 20.0은 비중 상한 3.33%보다 훨씬 커서 safe(위험량 1)와
-# grey(위험량 2 이상)가 둘 다 3.33%에 걸려 같은 비중을 받았다.
-# risk_cap = cap_pct로 두면 safe 상한 3.33%, grey 상한 약 1.67%로
+# 예전 20.0은 비중 상한보다 훨씬 커서 safe(위험량 1)와
+# grey(위험량 2 이상)가 둘 다 비중 상한에 걸려 같은 비중을 받았다.
+# risk_cap = cap_pct로 두면 safe 상한 5%, grey 상한 약 2.5%로
 # 위험한 구간이 실제로 더 적게 실린다.
 # 최종 비중 상한 = min(cap_pct, risk_cap / 기본 위험량).
 DEFAULT_RISK_CAP = DEFAULT_CAP_PCT

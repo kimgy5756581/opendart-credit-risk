@@ -28,7 +28,7 @@
 
 종목코드를 주지 않으면 고정 유니버스가 아니라 후보 깔때기
 (candidates 참조)를 쓴다. 전 종목 점수에서 유동성 핵심과 숨은
-진주 대기열을 만들고, 최대 보유 30종목 안에서 하루 신규 최대
+진주 대기열을 만들고, 최대 보유 20종목 안에서 하루 신규 최대
 2종목(출처별 1종목)만 매수 판단 대상으로 삼는다. 관심 급증은
 감시 전용이고, 옛 distress/critical 15개는 주문 대상에서 제외한
 위험 감시 패널로만 기록한다. 단계별 통과 수와 출처 태그도
@@ -45,6 +45,7 @@ import sys
 from datetime import date, datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config import CAPITAL_KRW, SEAT_AMOUNT_KRW  # noqa: E402
 from candidates import (  # noqa: E402
     SOURCE_HELD, SOURCE_STAGED, WATCH_PANEL_CODES, build_candidates,
     collect_candidate_inputs, fetch_candidate_rows)
@@ -125,9 +126,9 @@ UNIVERSE: list[tuple[str, str, str]] = [
 ]
 NAMES = {code: name for code, name, _band in UNIVERSE}
 
-DEFAULT_CAPITAL = 10_000_000       # 모의투자 원금(원)
-# 종목당 최대 주문 금액(원). 최대 보유 30종목 자리 기준 약 3.3%.
-DEFAULT_MAX_PER_STOCK = 333_333
+DEFAULT_CAPITAL = CAPITAL_KRW     # 모의투자 원금(원)
+# 종목당 최대 주문 금액(원). 최대 보유 20종목 자리 기준 5%.
+DEFAULT_MAX_PER_STOCK = SEAT_AMOUNT_KRW
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 
 
@@ -621,7 +622,7 @@ def run_daily(candidates: list[str] | None = None,
 
     # 비중 배분: 깔때기에서는 보유+선택 신규를 한 포트폴리오로 보고
     # 위험 예산을 나눈다. 신규 2종목만 배분하면 종목당 목표가
-    # 최대 보유 30종목 기준보다 과도하게 커지기 때문이다. 보유
+    # 최대 보유 20종목 기준보다 과도하게 커지기 때문이다. 보유
     # 종목은 목표 비중만 기록하고 주문하지 않는다. 명시 목록 방식은
     # 기존처럼 보유를 빼고 재배분한다.
     to_allocate = [p for p in attach_warnings(result["pass"],

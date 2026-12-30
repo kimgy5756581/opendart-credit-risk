@@ -366,9 +366,9 @@ class DailySellIntegrationTest(unittest.TestCase):
                             short_term_results={})
         sell = records[0]
         self.assertEqual(sell["decision"], "REDUCE")
-        # 정상 목표가 자리 기준 3.33%라 20% 보유는 경고 축소로
-        # 거의 전량(10주) 줄인다
-        self.assertEqual(sell["sell_qty"], 10)
+        # 정상 목표가 자리 기준 5%라 20% 보유는 경고 축소로
+        # 목표의 절반(2.5%)까지 9주 줄인다
+        self.assertEqual(sell["sell_qty"], 9)
         self.assertEqual(sell["sell_status"], "dry_run")
         self.assertFalse(sell["sold"])
         self.assertEqual(client.orders, [])
