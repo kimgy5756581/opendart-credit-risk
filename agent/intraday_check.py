@@ -203,7 +203,10 @@ def run_intraday(holdings: list[dict] | None = None,
         execution_plan = load_plan(log_dir, run_date)
     plan_codes = [i["stock_code"] for i in (execution_plan or {}).get("items") or []
                   if i.get("status") == "pending"]
-    watch_codes = list(dict.fromkeys(codes + plan_codes))
+    # 완료 항목도 점수/공시를 본다(게이트 그림자 재생용, 주문 무관).
+    all_plan_codes = [i["stock_code"]
+                      for i in (execution_plan or {}).get("items") or []]
+    watch_codes = list(dict.fromkeys(codes + all_plan_codes))
 
     if purchase_dates is None:
         purchase_dates, _bans = load_position_history(log_dir, run_date)
@@ -350,7 +353,10 @@ def run_intraday(holdings: list[dict] | None = None,
     # --- 실행 창 매수: 아침 계획 파일을 실행/대기/건너뛰기만 한다 ---
     if execution_plan and execution_plan.get("items"):
         urgent_blocks: dict[str, str] = {}
-        for code in plan_codes:
+        # 그림자 재생용으로 완료 항목까지 긴급 차단을 판정한다.
+        # 실주문 판정은 pending 항목에서만 이 값을 쓴다.
+        for code in list(dict.fromkeys(
+                i["stock_code"] for i in execution_plan["items"])):
             band = (scores.get(code) or {}).get("band")
             if band in ("critical", "distress"):
                 urgent_blocks[code] = f"{band} 구간 전환"
@@ -381,7 +387,12 @@ def run_intraday(holdings: list[dict] | None = None,
                     f"(심각도 {top.get('severity')}, "
                     f"접수번호 {top.get('rcept_no')})")
         quotes = dict(plan_quotes or {})
-        for code in plan_codes:
+        # 이미 실행/건너뜀 항목도 시세를 계속 본다. 실주문보다
+        # 엄격한 게이트 그림자 조합이 늦게 회복해 진입했을지를
+        # 기록으로 재생하기 위해서다(주문 경로는 pending만 본다).
+        shadow_codes = list(dict.fromkeys(
+            i["stock_code"] for i in execution_plan["items"]))
+        for code in shadow_codes:
             if code in data_errors:
                 # 점수/공시 조회 실패는 안전 게이트다. 주입된 시세가
                 # 있어도 게이트 통과로 치지 않는다(강제 실행도 못 풂).

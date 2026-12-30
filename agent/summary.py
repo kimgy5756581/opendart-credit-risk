@@ -145,6 +145,39 @@ def summarize(records: list[dict]) -> dict:
             "max_drawdown_diff_pct": _diff("max_drawdown_pct"),
             "invested_diff_pct": _diff("invested_pct"),
         }
+    # 게이트 그림자 실험 집계: 조합별 가상 판정 수와 실주문
+    # 조합(-5%/+7%)과 달라진 횟수. 수익률 비교는 재생 분석
+    # (gate_shadow_analysis.py)이 맡고, 여기서는 기록이 쌓이는지
+    # 와 조합이 실제로 갈리는지(live와 다른 판정 수)만 본다.
+    gate_combos: dict[str, dict] = {}
+    gate_observations = 0
+    for r in executions:
+        shadow = r.get("gate_shadow") or {}
+        combos = shadow.get("combos") or []
+        if not combos:
+            continue
+        gate_observations += 1
+        live_action = next((c["action"] for c in combos
+                            if c.get("is_live")), None)
+        for c in combos:
+            key = f"{c['down_pct']:+g}/{c['up_pct']:+g}"
+            agg = gate_combos.setdefault(key, {
+                "down_pct": c["down_pct"], "up_pct": c["up_pct"],
+                "is_live": bool(c.get("is_live")),
+                "execute": 0, "wait": 0, "skip": 0, "gated": 0,
+                "differs_from_live": 0})
+            agg[c["action"].lower()] = agg.get(c["action"].lower(), 0) + 1
+            if c.get("gated"):
+                agg["gated"] += 1
+            if live_action is not None and c["action"] != live_action:
+                agg["differs_from_live"] += 1
+    gate_shadow_summary = {
+        "observations": gate_observations,
+        "combos": [gate_combos[k] for k in sorted(
+            gate_combos,
+            key=lambda k: (gate_combos[k]["down_pct"],
+                           gate_combos[k]["up_pct"]))],
+    }
     return {
         "operating_days": len(dates),
         "duplicate_records_removed": raw_count - len(records),
@@ -171,6 +204,7 @@ def summarize(records: list[dict]) -> dict:
             for (code, name), n in sold_counter.most_common()
         ],
         "shadow_profiles": shadow_profiles,
+        "gate_shadow": gate_shadow_summary,
         "ml_brake": ml_brake_summary,
         "ml_shadow_pair": ml_pair,
         "blocked_stocks": [
@@ -211,6 +245,16 @@ def format_summary(s: dict) -> str:
             f"ML 브레이크: 판단 {ml.get('decision_count', 0)}건, "
             f"경고 상향 {ml.get('warning_uplift_count', 0)}건, "
             f"대기열 후순위 {ml.get('queue_demoted_count', 0)}건")
+    gate = s.get("gate_shadow") or {}
+    if gate.get("observations"):
+        live = next((c for c in gate["combos"] if c["is_live"]), None)
+        differs = max((c["differs_from_live"] for c in gate["combos"]),
+                      default=0)
+        lines.append(
+            f"게이트 그림자: 관측 {gate['observations']}건, "
+            f"실주문 조합({live['down_pct']:+g}%/{live['up_pct']:+g}%) "
+            f"게이트 {live['gated']}건, 조합 간 최대 판정 차이 {differs}건 "
+            "(기록 전용, 주문 무관)")
     pair = s.get("ml_shadow_pair")
     if pair:
         lines.append(

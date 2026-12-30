@@ -84,6 +84,16 @@ SAFETY_GATE_UP_PCT = 7.0
 INTRADAY_SHOCK_DOWN_PCT = SAFETY_GATE_DOWN_PCT
 INTRADAY_SHOCK_UP_PCT = SAFETY_GATE_UP_PCT
 
+# 게이트 그림자 실험(기록 전용, 실주문 규칙 아님): -5%/+7%는
+# 상담에서 온 값이라 데이터 근거가 없다. 같은 장중 점검 시세로
+# 아래 9개 조합이 각각 실행/대기/취소 중 무엇을 했을지 기록만
+# 남겨, 하루치 기록 재생(replay)으로 조합별 첫 진입 시점·가격과
+# 이후 수익률을 비교할 수 있게 한다. 실주문 판정은 위
+# SAFETY_GATE_* 값만 쓴다. 조합을 바꾸면 버전을 올린다.
+GATE_SHADOW_VERSION = "gate-shadow-v1-20261230"
+GATE_SHADOW_DOWN_PCTS = (-3.0, -5.0, -7.0)
+GATE_SHADOW_UP_PCTS = (5.0, 7.0, 10.0)
+
 # 계획에 들어갈 수 없는 아침 판단 상태. 차단/연기/제외/재진입 금지/
 # 같은 날 매도 종목은 장중 층이 되살릴 수 없다.
 _INELIGIBLE_STATUSES = {
@@ -353,7 +363,9 @@ def _parse_time(value) -> time:
 
 
 def evaluate_item(item: dict, now, quote: dict | None = None,
-                  urgent_block_reason: str | None = None) -> dict:
+                  urgent_block_reason: str | None = None,
+                  down_pct: float = SAFETY_GATE_DOWN_PCT,
+                  up_pct: float = SAFETY_GATE_UP_PCT) -> dict:
     """계획 항목 하나의 장중 판정: EXECUTE / WAIT / SKIP만 낸다.
 
     quote: {price, change_pct} 현재가와 전일 대비 등락률(%).
@@ -361,6 +373,9 @@ def evaluate_item(item: dict, now, quote: dict | None = None,
     distress 전환, 아침 이후 새 공시). 있으면 시간과
     무관하게 SKIP한다. 15:00 강제 실행도 안전 게이트(당일
     -5%/+7%, 새 공시 긴급 차단, 조회 실패)를 풀지 못한다.
+    down_pct/up_pct는 그림자 실험이 같은 판정 로직으로 다른
+    임계값을 재생하기 위한 인자다. 기본값이 실주문 규칙이며,
+    실주문 경로는 이 인자를 넘기지 않는다.
     """
     now_t = _parse_time(now)
     if item.get("status") != "pending":
@@ -390,25 +405,55 @@ def evaluate_item(item: dict, now, quote: dict | None = None,
                                 "(fail-closed, 강제 실행이 게이트를 풀지 못함)"]}
         return {"action": "WAIT", "reason_code": "quote_unavailable",
                 "reasons": [f"{missing} 조회 실패로 안전 게이트 확인 불가, 대기"]}
-    gated = (float(change) <= SAFETY_GATE_DOWN_PCT
-             or float(change) >= SAFETY_GATE_UP_PCT)
+    gated = float(change) <= down_pct or float(change) >= up_pct
     if gated:
         if now_t >= FORCE_AT:
             return {"action": "SKIP",
                     "reason_code": "safety_gate_at_force",
                     "reasons": [f"당일 등락 {float(change):+.2f}%가 안전 게이트"
-                                f"({SAFETY_GATE_DOWN_PCT}%/{SAFETY_GATE_UP_PCT:+}%)"
+                                f"({down_pct}%/{up_pct:+}%)"
                                 "에 걸려 강제 실행에서도 건너뜀"
                                 "(강제 실행이 게이트를 풀지 못함)"]}
         return {"action": "WAIT", "reason_code": "safety_gate_wait",
                 "reasons": [f"당일 등락 {float(change):+.2f}%가 안전 게이트"
-                            f"({SAFETY_GATE_DOWN_PCT}%/{SAFETY_GATE_UP_PCT:+}%)"
+                            f"({down_pct}%/{up_pct:+}%)"
                             "에 걸려 대기"]}
     if now_t >= FORCE_AT:
         return {"action": "EXECUTE", "reason_code": "forced_execution",
                 "reasons": [f"{FORCE_AT:%H:%M} 강제 실행(안전 게이트 통과)"]}
     return {"action": "EXECUTE", "reason_code": "conditions_met",
             "reasons": ["실행 창 안, 안전 게이트 통과"]}
+
+
+def gate_shadow_verdicts(item: dict, now, quote: dict | None = None,
+                         urgent_block_reason: str | None = None) -> dict:
+    """그림자 조합 9개의 가상 판정(기록 전용, 주문에 영향 없음).
+
+    실제 항목이 이미 실행/건너뜀 상태여도 pending으로 놓고
+    판정한다. 실주문보다 엄격한 조합이 그날 늦게 회복해
+    진입했을지를 재생으로 볼 수 있어야 하기 때문이다. 실제
+    상태는 실행 기록의 action/order_status가 따로 남긴다.
+    gated는 등락률이 그 조합 임계값을 넘었는지 여부로,
+    등락률을 모르면 None이다.
+    """
+    probe = dict(item, status="pending")
+    change = (quote or {}).get("change_pct")
+    combos = []
+    for down in GATE_SHADOW_DOWN_PCTS:
+        for up in GATE_SHADOW_UP_PCTS:
+            v = evaluate_item(probe, now, quote, urgent_block_reason,
+                              down_pct=down, up_pct=up)
+            combos.append({
+                "down_pct": down,
+                "up_pct": up,
+                "action": v["action"],
+                "reason_code": v["reason_code"],
+                "gated": (None if change is None else bool(
+                    float(change) <= down or float(change) >= up)),
+                "is_live": down == SAFETY_GATE_DOWN_PCT
+                           and up == SAFETY_GATE_UP_PCT,
+            })
+    return {"version": GATE_SHADOW_VERSION, "combos": combos}
 
 
 def execute_plan(plan: dict, now, quotes: dict | None = None,
@@ -497,6 +542,12 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
                       reason_code=verdict["reason_code"],
                       reasons=verdict["reasons"],
                       reason=" / ".join(verdict["reasons"]))
+        # 게이트 그림자 실험: 같은 시세로 9개 조합의 가상 판정을
+        # 기록만 한다. 실주문 판정(verdict)은 바꾸지 않는다.
+        # 계획 무결성/날짜/초기화 검사를 통과한 경우에만 남긴다.
+        if plan_ok and date_ok and epoch_ok:
+            record["gate_shadow"] = gate_shadow_verdicts(
+                item, now, quotes.get(code), urgent_blocks.get(code))
 
         if verdict["action"] == "WAIT":
             record["order_status"] = "waiting"
