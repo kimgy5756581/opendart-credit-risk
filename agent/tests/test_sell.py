@@ -6,6 +6,8 @@ import unittest
 from datetime import date
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from config import (NO_TRADE_MIN_AMOUNT_KRW,  # noqa: E402
+                    NO_TRADE_WEIGHT_GAP_PCT, SEAT_AMOUNT_KRW, SEAT_PCT)
 from daily_run import run_daily  # noqa: E402
 from sell_rules import evaluate_holding, plan_sells  # noqa: E402
 from summary import load_logs, summarize  # noqa: E402
@@ -225,9 +227,14 @@ class TargetWeightTest(unittest.TestCase):
         self.assertEqual(p["sell_qty"], 0)
         self.assertEqual(p["reason_code"], "already_at_target")
 
+    def test_no_trade_band_derived_from_seat(self):
+        # 무거래 하한은 자리 기준의 10% 파생값이어야 한다
+        self.assertEqual(NO_TRADE_WEIGHT_GAP_PCT, SEAT_PCT * 0.1)
+        self.assertEqual(NO_TRADE_MIN_AMOUNT_KRW, SEAT_AMOUNT_KRW // 10)
+
     def test_no_trade_band_small_gap(self):
-        # 현재 10.5%, 목표 10% -> 차이 0.5%p < 1%p, 거래 없음
-        hold = dict(self.HOLD, qty=21, eval_amount=1_050_000)
+        # 현재 10.4%, 목표 10% -> 차이 0.4%p < 0.5%p, 거래 없음
+        hold = dict(self.HOLD, qty=104, eval_amount=1_040_000)
         p = evaluate_holding(hold, score("safe", 5), disclosure(2),
                              today=TODAY, capital_krw=10_000_000,
                              normal_target_weight_pct=20.0)
@@ -236,15 +243,28 @@ class TargetWeightTest(unittest.TestCase):
         self.assertEqual(p["reason_code"], "no_trade_band")
 
     def test_no_trade_band_small_amount(self):
-        # 차이 1.5%p지만 원금이 작아 매도 금액 15만원 < 20만원
-        hold = {"stock_code": "005930", "qty": 115,
-                "eval_amount": 1_150_000}
+        # 차이 1.5%p지만 원금이 작아 매도 금액 3만원 < 5만원
+        hold = {"stock_code": "005930", "qty": 23,
+                "eval_amount": 230_000}
         p = evaluate_holding(hold, score("safe", 5), disclosure(2),
-                             today=TODAY, capital_krw=10_000_000,
+                             today=TODAY, capital_krw=2_000_000,
                              normal_target_weight_pct=20.0)
-        # 현재 11.5%, 목표 10%, 차이 1.5%p, 금액 15만원
+        # 현재 11.5%, 목표 10%, 차이 1.5%p, 금액 3만원
         self.assertEqual(p["decision"], "HOLD")
         self.assertTrue(p["no_trade"])
+
+    def test_grey_sized_reduce_is_not_blocked_by_no_trade_band(self):
+        # grey 정상 목표 1.6%를 절반으로 줄이면 차이 0.8%p,
+        # 금액 8만원이라 옛 하한(1%p/20만원)에는 막혔지만
+        # 자리 파생 하한(0.5%p/5만원)에서는 축소가 실행돼야 한다
+        hold = {"stock_code": "005930", "qty": 160,
+                "eval_amount": 160_000}
+        p = evaluate_holding(hold, score("grey", 0.5), disclosure(2),
+                             today=TODAY, capital_krw=10_000_000,
+                             normal_target_weight_pct=1.6)
+        self.assertEqual(p["decision"], "REDUCE")
+        self.assertFalse(p["no_trade"])
+        self.assertEqual(p["sell_qty"], 80)
 
     def test_mandatory_ignores_no_trade_band(self):
         hold = dict(self.HOLD, qty=1, eval_amount=50_000)

@@ -24,6 +24,12 @@
   .badge { padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; }
   .b-critical { background: #4a1f1f; color: #ff8585; }
   .b-distress { background: #4a3419; color: #ffc078; }
+  .b-grey { background: #3d3a1f; color: #e6d98a; }
+  .b-safe { background: #1f3a2a; color: #8fd6a8; }
+  .b-unknown { background: #2e2e33; color: #b8bcc4; }
+  .b-stale { background: #33283d; color: #c4a8e0; }
+  .nodata { color: #9aa0a6; font-size: 12px; }
+  .warn { color: #ffc078; }
   .note { color: #9aa0a6; font-size: 13px; line-height: 1.6; margin-top: 24px; }
   a { color: #8ab4f8; }
 </style>
@@ -32,7 +38,9 @@
 <header>
   <h1>OpenDART 기업 신용 리스크 신호</h1>
   <div class="sub">공개 재무·공시 데이터로 상장기업의 부실 신호를 매일 계산합니다.
-  Altman Z″ 하위 10% 기업의 1년 내 신용 이벤트율은 전체 평균의 3.72배였습니다 (2021~2024 사업보고서 백테스트).</div>
+  Altman Z″ 하위 10%(1분위, 가장 위험한 쪽) 기업의 1년 내 신용 이벤트율은
+  <span id="hero-lift">전체 평균 대비 배수를 계산 중입니다</span> (2021~2024 사업보고서 백테스트,
+  아래 검증 차트와 같은 데이터에서 계산).</div>
 </header>
 <main>
   <div class="cards" id="cards"></div>
@@ -44,7 +52,13 @@
     </tr></thead>
     <tbody id="rows"><tr><td colspan="7">불러오는 중…</td></tr></tbody>
   </table></div>
-  
+  <div class="note">구간 읽는 법: <b>위기(critical)</b> 자본잠식 50% 이상이거나 자본총계가 음수 ·
+  <b>위험(distress)</b> Z″가 백테스트 하위 10% 기준보다 낮음 · <b>주의(grey)</b> 그 위 구간 ·
+  <b>양호(safe)</b> Z″가 높은 쪽 · <b>판정 불가(unknown)</b> Z″ 계산에 필요한 재무 항목이 없어
+  점수를 매기지 못함(안전하다는 뜻이 아님) · <b>오래된 재무(stale)</b> 최근 사업보고서 접수 후
+  456일이 지나 미제출·상장폐지가 추정됨(표시된 재무는 오래된 연도 기준이라 현재 상태와 다를 수 있음).
+  기본 목록은 위기·위험 기업만 보여주고, 검색하면 전 구간이 나옵니다.</div>
+
 
   <section id="ops" style="display:none">
   <h2 style="font-size:17px;margin-top:36px">에이전트 운영 기록</h2>
@@ -59,12 +73,13 @@
   <section id="shadow">
   <h2 style="font-size:17px;margin-top:36px">그림자 포트폴리오</h2>
   <div class="sub">같은 판단으로 위험 성향만 바꿔 기록으로만 굴리는 비교 실험입니다.
-  대담한 놈은 위험 예산 2배, 소극적인 놈은 절반에 safe 구간만 삽니다.
-  중도는 실제 모의 계좌입니다(계정 초기화 후 재시작 전). 그림자는 실제 주문이 나가지 않습니다.</div>
+  대담형은 위험 예산 2배, 소극형은 위험 예산 절반에 양호(safe) 구간만 삽니다.
+  중도는 실제 모의 계좌이며, 실제 보유 종목과 수익률은 공개하지 않습니다.
+  그림자 포트폴리오는 실제 주문이 나가지 않는 가상 기록이라 평가액과 수익률을 그대로 공개합니다.</div>
   <div class="cards" id="shadow-cards">
-    <div class="card"><div class="n" style="font-size:19px">기록 시작 전</div><div class="l">대담한 놈 (그림자)</div></div>
-    <div class="card"><div class="n" style="font-size:19px">재시작 전</div><div class="l">중도 (실제 운영, 비공개)</div></div>
-    <div class="card"><div class="n" style="font-size:19px">기록 시작 전</div><div class="l">소극적인 놈 (그림자)</div></div>
+    <div class="card"><div class="n" style="font-size:19px">기록 시작 전</div><div class="l">대담형 (그림자)</div></div>
+    <div class="card"><div class="n" style="font-size:19px">비공개</div><div class="l">중도 (실제 운영)</div></div>
+    <div class="card"><div class="n" style="font-size:19px">기록 시작 전</div><div class="l">소극형 (그림자)</div></div>
   </div>
   <div class="note" id="shadow-meta"></div>
   </section>
@@ -79,12 +94,18 @@
 
   <h2 style="font-size:17px;margin-top:36px">검증: Z″ 10분위별 1년 내 신용 이벤트율</h2>
   <div class="sub">2021~2024 사업보고서 기준, 이미 부실했던 기업 제외. 막대는 이벤트율, 숫자는 95% 신뢰구간입니다.
-  하위 10%(1분위) 8.78%는 전체 평균 2.36%의 3.72배이고, 영업손실 단일 플래그 기준선(1.81배)보다 높습니다.
+  <b>1분위가 Z″가 가장 낮은, 가장 위험한 쪽</b>이고 10분위가 Z″가 가장 높은 쪽입니다.
+  점선은 전체 평균 이벤트율(base rate)입니다.
   스팩은 합병 실패 시 해산이 예정된 구조라 분석 대상에서 제외했습니다.</div>
+  <div class="sub" id="bt-summary" style="margin-top:8px">백테스트 수치를 계산 중…</div>
   <div id="chart" style="margin-top:14px"></div>
+  <div class="note" id="bt-axis"></div>
 <div class="note" id="meta"></div>
   <div class="note">
-    critical은 자본잠식 50% 이상이거나 자본총계가 음수인 기업, distress는 Z″가 백테스트 하위 10% 기준(-0.67)보다 낮은 기업입니다.
+    위기(critical)는 자본잠식 50% 이상이거나 자본총계가 음수인 기업, 위험(distress)은 Z″가
+    백테스트 하위 10% 지점에서 고정해 둔 기준값(-0.67)보다 낮은 기업입니다.
+    판정 불가(unknown)와 오래된 재무(stale)는 안전하다는 뜻이 아니라, 점수를 매길 자료가
+    없거나 오래됐다는 뜻입니다.
     이 화면은 투자 판단이 아니라 신호 탐지 연구 결과입니다.
     코드와 검증 방법은 <a href="https://github.com/kimgy5756581/opendart-credit-risk">GitHub 저장소</a>에 있습니다.
   </div>
@@ -103,30 +124,55 @@ async function get(path) {
 let watch = [];
 let snapshotDate = null;
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const BAND = {
+  critical: "위기", distress: "위험", grey: "주의", safe: "양호",
+  unknown: "판정 불가", stale: "오래된 재무",
+};
+const nodata = '<span class="nodata">자료 없음</span>';
+const pctCell = v => v == null ? nodata : esc(v) + "%";
 function render(list) {
   const tb = document.getElementById("rows");
+  document.getElementById("count").textContent = list.length
+    ? `${list.length}개 기업${list.length > 200 ? " 중 앞 200개 표시 (검색으로 좁혀 보세요)" : ""}`
+    : "";
   if (!list.length) { tb.innerHTML = '<tr><td colspan="7">결과 없음</td></tr>'; return; }
-  tb.innerHTML = list.slice(0, 200).map(w => `<tr>
+  tb.innerHTML = list.slice(0, 200).map(w => {
+    const band = BAND[w.band] ? w.band : "unknown";
+    return `<tr>
     <td>${esc(w.corp_name)} <span style="color:#9aa0a6">${esc(w.stock_code ?? "")}</span></td>
-    <td><span class="badge b-${w.band}">${w.band}</span></td>
-    <td>${w.z2 ?? "-"}</td>
-    <td>${w.impairment_pct > 0 ? w.impairment_pct + "%" : "없음"}</td>
-    <td>${w.current_ratio_pct ?? "-"}%</td>
-    <td>${w.debt_ratio_pct ?? "-"}%</td>
-    <td>${w.bsns_year}</td></tr>`).join("");
+    <td><span class="badge b-${band}" title="${esc(w.band ?? "")}">${BAND[band]}</span></td>
+    <td>${w.z2 == null ? nodata : esc(w.z2)}</td>
+    <td>${w.impairment_pct == null ? nodata : w.impairment_pct > 0 ? esc(w.impairment_pct) + "%" : "없음"}</td>
+    <td>${pctCell(w.current_ratio_pct)}</td>
+    <td>${pctCell(w.debt_ratio_pct)}</td>
+    <td>${esc(w.bsns_year ?? "-")}${band === "stale" ? ' <span class="warn">(구자료)</span>' : ""}</td></tr>`;
+  }).join("");
 }
 
 (async () => {
   try {
-    watch = await get("watchlist?select=*&limit=1000");
+    // 서버가 한 번에 최대 1000행만 주므로, 위기·위험 합계가 잘리지 않게 나눠 받는다.
+    watch = [];
+    for (let offset = 0; ; offset += 1000) {
+      const page = await get(`watchlist?select=*&limit=1000&offset=${offset}`);
+      watch.push(...page);
+      if (page.length < 1000) break;
+    }
     const crit = watch.filter(w => w.band === "critical").length;
     const dist = watch.filter(w => w.band === "distress").length;
     const date = watch[0]?.snapshot_date ?? "-";
-    snapshotDate = date;
+    snapshotDate = watch[0]?.snapshot_date ?? null;
+    const ageDays = snapshotDate
+      ? Math.floor((Date.now() - new Date(snapshotDate + "T00:00:00+09:00")) / 86400000)
+      : null;
+    const staleNote = ageDays != null && ageDays > 3
+      ? `<div class="warn">점수 기준일이 ${ageDays}일 전입니다. 최신 수집이 지연됐을 수 있으니 아래 숫자는 그 날짜 기준입니다.</div>`
+      : "";
     document.getElementById("cards").innerHTML = `
-      <div class="card"><div class="n critical">${crit}</div><div class="l">critical 기업</div></div>
-      <div class="card"><div class="n distress">${dist}</div><div class="l">distress 기업</div></div>
-      <div class="card"><div class="n">${date}</div><div class="l">점수 기준일</div></div>`;
+      <div class="card"><div class="n critical">${crit}</div><div class="l">위기(critical) 기업</div></div>
+      <div class="card"><div class="n distress">${dist}</div><div class="l">위험(distress) 기업</div></div>
+      <div class="card"><div class="n">${esc(date)}</div><div class="l">점수 기준일</div></div>
+      ${staleNote}`;
     render(watch);
     const runs = await get("collection_runs?select=job_type,status,rows_fetched,started_at&job_type=eq.daily_ingest&order=id.desc&limit=1");
     if (runs[0]) {
@@ -155,19 +201,29 @@ function render(list) {
           `${o.first_date} ~ ${o.last_date} · 차단 비율 ${o.blocked_ratio_pct}% · ` +
           `기록 생성 ${new Date(o.generated_at).toLocaleString("ko-KR")}`;
       }
+      // 그림자(가상) 기록만 읽는다. 중도(실제 운영)의 보유·수익률은
+      // ops_summary.json에 있어도 이 화면에 표시하지 않는다.
       const sp = o.shadow_profiles || {};
       const won = v => v == null ? "기록 시작 전" : Math.round(v).toLocaleString("ko-KR") + "원";
       const pct = v => v == null ? "" : ` (${v >= 0 ? "+" : ""}${Number(v).toFixed(2)}%)`;
-      const card = (label, p) => `<div class="card"><div class="n" style="font-size:19px">${p ? won(p.equity_krw) + pct(p.return_pct) : "기록 시작 전"}</div><div class="l">${label}${p && p.last_date ? " · " + esc(p.last_date) : ""}</div></div>`;
+      const card = (label, p) => `<div class="card"><div class="n" style="font-size:19px">${p && p.equity_krw != null ? won(p.equity_krw) + pct(p.return_pct) : "기록 시작 전"}</div><div class="l">${label}${p && p.last_date ? " · " + esc(p.last_date) + " 기준" : ""}</div></div>`;
       document.getElementById("shadow-cards").innerHTML =
-        card("대담한 놈 (그림자)", sp.bold) +
-        `<div class="card"><div class="n" style="font-size:19px">재시작 전</div><div class="l">중도 (실제 운영, 비공개)</div></div>` +
-        card("소극적인 놈 (그림자)", sp.cautious);
+        card("대담형 (그림자)", sp.bold) +
+        `<div class="card"><div class="n" style="font-size:19px">비공개</div><div class="l">중도 (실제 운영)</div></div>` +
+        card("소극형 (그림자)", sp.cautious);
+      const shadowMeta = document.getElementById("shadow-meta");
       if (!sp.bold && !sp.cautious) {
-        document.getElementById("shadow-meta").textContent = "그림자 기록 시작 전입니다. 다음 운영일부터 매일 기록됩니다.";
+        shadowMeta.textContent = "그림자 기록 시작 전입니다. 다음 운영일부터 매일 기록됩니다.";
+      } else if (o.generated_at) {
+        shadowMeta.textContent =
+          `요약 생성 ${new Date(o.generated_at).toLocaleString("ko-KR")} · 그림자 수익률은 수수료·세금·슬리피지를 반영하지 않은 규칙 비교용 가상 수치입니다.`;
       }
+    } else {
+      document.getElementById("shadow-meta").textContent = "운영 요약을 불러오지 못했습니다.";
     }
-  } catch {}
+  } catch {
+    document.getElementById("shadow-meta").textContent = "운영 요약을 불러오지 못했습니다.";
+  }
 
   try {
     const TYPE = { delisting: "상장폐지", rehab: "회생절차", bankruptcy: "부도",
@@ -176,28 +232,52 @@ function render(list) {
       trading_halt: "거래정지" };
     const ev = await get("credit_events?select=event_type,severity,event_dt,rcept_no,"
       + "companies(corp_name,stock_code)&severity=gte.2&order=event_dt.desc&limit=50");
-    document.getElementById("events").innerHTML = ev.map(e => `<tr>
+    document.getElementById("events").innerHTML = ev.length ? ev.map(e => `<tr>
       <td><a href="https://dart.fss.or.kr/dsaf001/main.do?rcpNo=${esc(e.rcept_no)}" target="_blank" rel="noopener">${esc(e.companies?.corp_name ?? "")}</a>
       <span style="color:#9aa0a6">${esc(e.companies?.stock_code ?? "")}</span></td>
       <td>${esc(TYPE[e.event_type] ?? e.event_type)}</td>
-      <td>${e.severity}</td><td>${esc(e.event_dt)}</td></tr>`).join("");
+      <td>${e.severity}</td><td>${esc(e.event_dt)}</td></tr>`).join("")
+      : '<tr><td colspan="4">표시할 이벤트가 없습니다.</td></tr>';
   } catch {
     document.getElementById("events").innerHTML = '<tr><td colspan="4">불러오지 못했습니다.</td></tr>';
   }
 
   try {
     const bt = await get("backtest_results?select=*&model_version=eq.z2clip-v2&order=decile.asc");
-    const max = Math.max(...bt.map(b => b.ci_hi));
+    if (!bt.length) throw new Error("empty backtest_results");
+    // 핵심 숫자는 화면에 박아 두지 않고 backtest_results 원본 건수에서 계산한다.
+    const totalN = bt.reduce((s, b) => s + b.n, 0);
+    const totalEvents = bt.reduce((s, b) => s + b.events, 0);
+    const baseRate = totalEvents / totalN;              // 전체 평균 이벤트율
+    const d1 = bt.find(b => b.decile === 1);            // Z″ 하위 10%, 가장 위험한 쪽
+    const d1Rate = d1.events / d1.n;
+    const lift = d1Rate / baseRate;
+    const pct2 = v => (v * 100).toFixed(2) + "%";
+    document.getElementById("hero-lift").textContent = `전체 평균의 ${lift.toFixed(2)}배였습니다`;
+    document.getElementById("bt-summary").textContent =
+      `하위 10%(1분위, 가장 위험) 이벤트율 ${pct2(d1Rate)}(${d1.events}/${d1.n}건)는 ` +
+      `전체 평균(base rate) ${pct2(baseRate)}(${totalEvents}/${totalN}건)의 ${lift.toFixed(2)}배입니다. ` +
+      `같은 라벨로 별도 계산한 영업손실 단일 플래그 기준선은 1.81배였습니다.`;
+    document.getElementById("bt-axis").textContent =
+      `← 1분위: Z″ 가장 낮음(가장 위험) · 10분위: Z″ 가장 높음(가장 안전) → · ` +
+      `점선: 전체 평균(base rate) ${pct2(baseRate)}`;
+    const max = Math.max(...bt.map(b => Number(b.ci_hi)));
+    const baseLeft = (baseRate / max * 100).toFixed(1);
     document.getElementById("chart").innerHTML = bt.map(b => `
       <div style="display:flex;align-items:center;gap:10px;margin:4px 0;font-size:13px">
-        <div style="width:44px;color:#9aa0a6">${b.decile}분위</div>
+        <div style="width:86px;color:${b.decile === 1 ? "#ff8585" : "#9aa0a6"}">${b.decile}분위${b.decile === 1 ? " (가장 위험)" : b.decile === 10 ? " (가장 안전)" : ""}</div>
         <div style="flex:1;background:#1a1d24;border-radius:6px;height:18px;position:relative">
           <div style="width:${(b.event_rate / max * 100).toFixed(1)}%;height:100%;border-radius:6px;
                background:${b.decile === 1 ? "#ff6b6b" : "#4c6ef5"}"></div>
+          <div title="전체 평균(base rate) ${pct2(baseRate)}" style="position:absolute;top:-2px;bottom:-2px;left:${baseLeft}%;border-left:2px dashed #e8eaed"></div>
         </div>
-        <div style="width:190px">${(b.event_rate * 100).toFixed(2)}% (${(b.ci_lo * 100).toFixed(1)}~${(b.ci_hi * 100).toFixed(1)}%, n=${b.n})</div>
+        <div style="width:210px">${pct2(b.event_rate)} (${(b.ci_lo * 100).toFixed(1)}~${(b.ci_hi * 100).toFixed(1)}%, n=${b.n}, 평균의 ${(b.event_rate / baseRate).toFixed(2)}배)</div>
       </div>`).join("");
-  } catch {}
+  } catch {
+    document.getElementById("hero-lift").textContent = "백테스트 수치를 불러오지 못해 표시할 수 없습니다";
+    document.getElementById("bt-summary").textContent = "백테스트 수치를 불러오지 못했습니다.";
+    document.getElementById("chart").innerHTML = '<div class="note">차트 데이터를 불러오지 못했습니다.</div>';
+  }
 })();
 
 let timer;
@@ -206,6 +286,10 @@ document.getElementById("q").addEventListener("input", e => {
   const q = e.target.value.trim();
   if (!q) { render(watch); return; }
   timer = setTimeout(async () => {
+    if (!snapshotDate) {
+      document.getElementById("count").textContent = "점수 데이터를 불러오는 중입니다. 잠시 뒤 다시 검색해 주세요.";
+      return;
+    }
     try {
       const rows = await get("risk_scores?select=band,z2,impairment_pct,current_ratio_pct,debt_ratio_pct,bsns_year,"
         + "companies!inner(corp_name,stock_code)"

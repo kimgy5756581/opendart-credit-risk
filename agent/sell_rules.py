@@ -16,10 +16,12 @@
   정하고, 현재 비중이 목표를 넘는 만큼만 판다. 매일 보유량의 절반을
   반복해 파는 방식(100->50->25...)이 아니다. 이미 목표 이하면 팔지
   않는다.
-- 무거래 구간: 축소 거래는 목표와의 차이 1%p 미만이면 하지 않고,
-  매도 금액 20만원 미만이어도 하지 않는다. 수수료와 회전율만
-  늘리는 미세 조정 방지다. 의무 매도는 무거래 구간과 하루 상한의
-  예외다.
+- 무거래 구간: 축소 거래는 목표와의 차이가 자리 비중의 10%
+  (0.5%p) 미만이면 하지 않고, 매도 금액이 자리 금액의 10%
+  (5만원) 미만이어도 하지 않는다(config.py 파생). 수수료와
+  회전율만 늘리는 미세 조정 방지다. 옛 값(1%p/20만원)은 grey
+  축소를 사실상 막아 자리 기준으로 고쳤다. 의무 매도는 무거래
+  구간과 하루 상한의 예외다.
 - 단기 DEFER(급락/급등 충격)만으로는 팔지 않는다(패닉 매도 방지).
 - 손절/익절 가격 규칙은 없다. 평가손익 -20% 이하는 매도 사유가
   아니라 검토 기록(review_required)만 남긴다. 가격만으로 팔면
@@ -56,18 +58,29 @@ import sys
 from datetime import date, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config import (MAX_HOLDINGS, NO_TRADE_MIN_AMOUNT_KRW,  # noqa: E402
+                    NO_TRADE_WEIGHT_GAP_PCT)
 from disclosure_check import EVENT_TYPE_KO, _event_date  # noqa: E402
 from risk_budget import normalize_warning  # noqa: E402
 
-# 사전 고정 임계값
+# 사전 고정 임계값. 아래 값들은 데이터 근거가 없는 고정값이다
+# (무거래 구간만 config 자리 기준 파생). 운영 중 모의 결과에
+# 맞춰 바꾸지 않으며, 민감도 확인은 판단 로그 재생으로만 한다:
+# 재진입 금지 30/90/180일이면 재진입 차단 건수가, 하루 축소
+# 상한 3/5/10개면 연기 건수와 회전율이, 낙폭 -20/-30/-40%와
+# 축소 목표 25/50/75%면 축소 건수와 축소 후 낙폭이 어떻게
+# 달라지는지 본다. 변경은 다음 버전 재시작 전에만 결정한다.
 SEVERITY3_UNKNOWN_PURCHASE_WINDOW_DAYS = 30
+# 재진입 금지 90일은 공시 경고 창(90일)과 맞춘 값일 뿐,
+# severity 3 이후 회복 기간을 측정한 값이 아니다.
 SEVERITY3_REENTRY_BAN_DAYS = 90
 DRAWDOWN_REDUCE_PCT = -30.0
 REDUCE_TARGET_RATIO = 0.5  # 경고 시 목표 = 정상 목표의 50%
-MAX_REDUCES_PER_DAY = 5
+# 하루 축소 상한은 최대 보유의 1/4이다. 비율 자체는 회전율
+# 제한용 고정값이라 근거가 없다.
+MAX_REDUCES_PER_DAY = MAX_HOLDINGS // 4  # 5
 MAX_SELLS_PER_DAY = MAX_REDUCES_PER_DAY  # 옛 이름(축소 상한)
-NO_TRADE_WEIGHT_GAP_PCT = 1.0     # 목표와 차이 1%p 미만이면 거래 없음
-NO_TRADE_MIN_AMOUNT_KRW = 200_000  # 매도 금액 20만원 미만이면 거래 없음
+# 무거래 구간: config 자리 기준 파생(자리의 10% = 0.5%p/5만원)
 REVIEW_LOSS_PCT = -20.0           # 검토 기록만, 매도 사유 아님
 # 이 구간이면 판단 자료가 없어 매도하지 않는다(fail-safe).
 # 예외: 점수 없음/unknown/stale이어도 severity 3 공시가 확인되면
@@ -324,13 +337,14 @@ def evaluate_holding(holding: dict, score: dict | None,
                            "(목표 비중 방식)"] + review_reasons
         return base
     sell_amount = capital * gap / 100
-    # 무거래 구간: 차이 1%p 미만 또는 금액 20만원 미만이면 거래 없음.
+    # 무거래 구간: 차이/금액이 자리 기준 하한 미만이면 거래 없음.
     if gap < NO_TRADE_WEIGHT_GAP_PCT or sell_amount < NO_TRADE_MIN_AMOUNT_KRW:
         base["no_trade"] = True
         base["reason_code"] = "no_trade_band"
         base["reasons"] = [f"{trigger}: 목표와 차이 {gap:.2f}%p, "
                            f"매도 금액 약 {int(sell_amount):,}원으로 "
-                           "무거래 구간(1%p/20만원 미만), 거래 없음"] \
+                           f"무거래 구간({NO_TRADE_WEIGHT_GAP_PCT:g}%p/"
+                           f"{NO_TRADE_MIN_AMOUNT_KRW:,}원 미만), 거래 없음"] \
             + review_reasons
         return base
     sell_qty = min(qty, math.ceil(sell_amount / price))
