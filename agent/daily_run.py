@@ -21,10 +21,15 @@
 (execution_window 참조). 매도 판단은 계획 모드에서도 아침에
 실행된다(의무 매도를 장중까지 미루지 않는다).
 
-같은 판단으로 그림자 포트폴리오 2종(대담형/소극형)도
-기록으로만 굴린다(shadow 참조). 실제 주문은 나가지 않고, 매일
-판단 로그에 record_type="shadow" 기록으로 가상 평가액과 수익률이
-남는다. --no-shadow로 끌 수 있다.
+같은 판단으로 그림자 포트폴리오(대담형/소극형과 ML 브레이크
+측정 쌍)도 기록으로만 굴린다(shadow 참조). 실제 주문은 나가지
+않고, 매일 판단 로그에 record_type="shadow" 기록으로 가상
+평가액과 수익률이 남는다. --no-shadow로 끌 수 있다.
+
+머신러닝 보조 브레이크(ml_brake 참조): 규칙 통과 종목 중 ML
+위험 상위 10%는 차단하지 않고 대기열 후순위와 경고 +1단계
+(비중 축소)로만 반영한다. 점수 조회가 실패하면 브레이크 없이
+진행하고 실패를 기록한다.
 
 종목코드를 주지 않으면 고정 유니버스가 아니라 후보 깔때기
 (candidates 참조)를 쓴다. 전 종목 점수에서 유동성 핵심과 숨은
@@ -56,6 +61,7 @@ from execution_window import (  # noqa: E402
     load_staged_state, save_plan)
 from kiwoom_client import allocatable_cash_from_detail  # noqa: E402
 from guardrail import decide, fetch_scores  # noqa: E402
+from ml_brake import apply_ml_brake, fetch_ml_scores, ml_fields  # noqa: E402
 from risk_budget import allocate  # noqa: E402
 from sell_rules import SEVERITY3_REENTRY_BAN_DAYS, plan_sells  # noqa: E402
 from shadow import load_state as load_shadow_state  # noqa: E402
@@ -356,7 +362,9 @@ def run_daily(candidates: list[str] | None = None,
               liquidity_seed_codes: list[str] | None = None,
               liquidity_ranking_failed: bool = False,
               available_cash_krw: int | None = None,
-              today_ordered_krw: int | None = None) -> list[dict]:
+              today_ordered_krw: int | None = None,
+              ml_scores: dict | None = None,
+              ml_brake_enabled: bool = True) -> list[dict]:
     """하루치 판단을 수행하고 기록 목록을 반환한다. log_dir가 있으면 JSONL에 추가.
 
     순서: 보유 종목 매도 판단 -> 후보 매수 판단. 매도 기록은
@@ -422,6 +430,20 @@ def run_daily(candidates: list[str] | None = None,
         if not h.get("purchase_date") and purchase_dates.get(h["stock_code"]):
             h["purchase_date"] = purchase_dates[h["stock_code"]]
 
+    # ML 보조 점수: 실제 실행에서만 조회한다. 실패하면 브레이크
+    # 없이 진행하되 기록에 남긴다(보조 층 실패가 규칙 판단을
+    # 막지 않는다). 주입된 점수가 있으면 그대로 쓴다(테스트).
+    ml_score_error = None
+    if ml_scores is None and real_run and ml_brake_enabled:
+        try:
+            ml_scores = fetch_ml_scores()
+        except Exception as e:
+            ml_scores = {}
+            ml_score_error = f"ML 점수 조회 실패: {e}"
+            print(f"경고: {ml_score_error}, 브레이크 없이 진행",
+                  file=sys.stderr)
+    ml_scores = ml_scores or {}
+
     candidate_result = None
     candidate_fetch_counts: dict = {}
     candidate_error = None
@@ -447,7 +469,8 @@ def run_daily(candidates: list[str] | None = None,
                     disclosure_checker=lambda codes: check_disclosures(
                         codes, llm_warnings_path=llm_warnings_path,
                         today=date.fromisoformat(run_date)),
-                    run_date=run_date)
+                    run_date=run_date,
+                    ml_scores=ml_scores if ml_brake_enabled else {})
                 candidate_market = inputs["market"] \
                     if candidate_market is None else candidate_market
                 candidate_disclosures = inputs["disclosures"] \
@@ -471,7 +494,8 @@ def run_daily(candidates: list[str] | None = None,
             held_codes=held_codes, banned_codes=banned_codes,
             liquidity_seed_codes=liquidity_seed_codes,
             liquidity_ranking_failed=liquidity_ranking_failed,
-            run_date=run_date)
+            run_date=run_date,
+            ml_scores=ml_scores if ml_brake_enabled else {})
         selected_by_code = {r["stock_code"]: r
                             for r in candidate_result["selected"]}
         staged_codes = {c for c, s in (staged_state or {}).items()
@@ -555,8 +579,12 @@ def run_daily(candidates: list[str] | None = None,
                                     "z2": score_by_code[code].get("z2"),
                                     "llm_warning": 0})
         normal_targets = {a["stock_code"]: a["weight_pct"]
-                          for a in allocate(
-                              [dict(p, llm_warning=0) for p in normal_pool])}
+                          for a in allocate(apply_ml_brake(
+                              [dict(p, llm_warning=0,
+                                    disclosure_warning=0)
+                               for p in normal_pool],
+                              ml_scores,
+                              enabled=ml_brake_enabled))}
         for plan in plan_sells(holdings, score_by_code,
                                disclosures=sell_disclosures,
                                short_terms=sell_short_terms,
@@ -680,8 +708,10 @@ def run_daily(candidates: list[str] | None = None,
     # 최대 보유 20종목 기준보다 과도하게 커지기 때문이다. 보유
     # 종목은 목표 비중만 기록하고 주문하지 않는다. 명시 목록 방식은
     # 기존처럼 보유를 빼고 재배분한다.
-    to_allocate = [p for p in attach_warnings(result["pass"],
-                                              disclosure_warnings)
+    to_allocate = [p for p in apply_ml_brake(
+                       attach_warnings(result["pass"],
+                                       disclosure_warnings),
+                       ml_scores, enabled=ml_brake_enabled)
                    if (use_funnel or p["stock_code"] not in held_codes)
                    and p["stock_code"] not in sold_today
                    and p["stock_code"] not in banned_codes
@@ -758,6 +788,21 @@ def run_daily(candidates: list[str] | None = None,
             SOURCE_STAGED if staged_item and staged_item.get(
                 "remaining_amount_krw", 0) > 0 else
             SOURCE_HELD if held and use_funnel else None)
+        disclosure_warning = (disclosure_warnings.get(code) or {}).get(
+            "warning", 0)
+        if blocked:
+            ml_item = {}
+            effective_warning = None
+        elif alloc:
+            ml_item = alloc
+            effective_warning = alloc.get("llm_warning", disclosure_warning)
+        else:
+            ml_item = apply_ml_brake(
+                [dict(item, llm_warning=disclosure_warning,
+                      disclosure_warning=disclosure_warning)],
+                ml_scores, enabled=ml_brake_enabled)[0]
+            effective_warning = ml_item.get("llm_warning",
+                                            disclosure_warning)
         record = {
             "record_type": "decision",
             "date": run_date,
@@ -781,8 +826,10 @@ def run_daily(candidates: list[str] | None = None,
             "candidate_queue_rank": selected_item.get("queue_rank"),
             "candidate_selection_reason": selected_item.get(
                 "selection_reason"),
-            "llm_warning": (disclosure_warnings.get(code) or {}).get(
-                "warning", 0) if not blocked else None,
+            **ml_fields(ml_item),
+            "ml_score_error": ml_score_error,
+            "disclosure_warning": disclosure_warning if not blocked else None,
+            "llm_warning": effective_warning,
             "disclosure_reason": (disclosure_warnings.get(code) or {}).get(
                 "reason", "") if not blocked else "",
             "disclosure_events": (disclosure_warnings.get(code) or {}).get(
@@ -866,11 +913,13 @@ def run_daily(candidates: list[str] | None = None,
             "stage_counts": candidate_result["stage_counts"],
             "fetch_counts": candidate_fetch_counts,
             "error": candidate_error,
+            "ml_score_error": ml_score_error,
             "selected": [
                 {k: r.get(k) for k in (
                     "stock_code", "corp_name", "candidate_source",
                     "candidate_sources", "quality_score", "queue_rank",
-                    "band", "z2", "selection_reason")}
+                    "band", "z2", "selection_reason",
+                    "ml_percentile", "ml_brake", "ml_queue_demoted")}
                 for r in candidate_result["selected"]],
             "ordered": False,
             "reason": "전 종목 후보 깔때기 단계별 통과 수",
@@ -891,7 +940,10 @@ def run_daily(candidates: list[str] | None = None,
                     "quality_score": item.get("quality_score"),
                     "quality_components_pct": item.get(
                         "quality_components_pct"),
+                    "quality_rank": item.get("quality_rank"),
                     "queue_rank": item.get("queue_rank"),
+                    **ml_fields(item),
+                    "ml_queue_demoted": bool(item.get("ml_queue_demoted")),
                     "market": item.get("market"),
                     "selected": item["stock_code"] in selected_codes,
                     "watch_only": False,
@@ -987,8 +1039,10 @@ def run_daily(candidates: list[str] | None = None,
         # 통과 종목 전체(재진입 금지 제외)를 같은 경고/단기 판정으로 굴린다.
         # 실제 주문은 나가지 않고, 실패해도 본체 판단 기록은 남긴다.
         try:
-            shadow_pool = [p for p in attach_warnings(result["pass"],
-                                                      disclosure_warnings)
+            shadow_pool = [p for p in apply_ml_brake(
+                               attach_warnings(result["pass"],
+                                               disclosure_warnings),
+                               ml_scores, enabled=ml_brake_enabled)
                            if p["stock_code"] not in banned_codes]
             state = shadow_state if shadow_state is not None \
                 else load_shadow_state(log_dir, capital)
@@ -1050,7 +1104,9 @@ def main() -> None:
                     help="매수는 주문하지 않고 실행 계획 파일만 남긴다"
                          "(장중 감시가 10:00~15:20에 실행, 확인형 분할)")
     ap.add_argument("--no-shadow", action="store_true",
-                    help="그림자 포트폴리오 2종 기록을 끈다(기본 켜짐)")
+                    help="그림자 포트폴리오 기록을 끈다(기본 켜짐)")
+    ap.add_argument("--no-ml-brake", action="store_true",
+                    help="머신러닝 보조 브레이크를 끈다(진단용, 기본 켜짐)")
     args = ap.parse_args()
 
     load_env()
@@ -1071,6 +1127,7 @@ def main() -> None:
                         log_dir=args.log_dir, run_date=args.date,
                         plan_only=args.plan_only,
                         shadow=not args.no_shadow,
+                        ml_brake_enabled=not args.no_ml_brake,
                         use_funnel=False if args.legacy_universe else None)
     decisions = [r for r in records
                  if r.get("record_type") in (None, "decision")]

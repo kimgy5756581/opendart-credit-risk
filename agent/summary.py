@@ -107,6 +107,44 @@ def summarize(records: list[dict]) -> dict:
     sold_counter = Counter(
         (r["stock_code"], r.get("corp_name") or "")
         for r in sells if r.get("sold"))
+    queue_records = [r for r in records
+                     if r.get("record_type") == "candidate_queue"]
+    ml_decisions = [r for r in decisions if r.get("ml_brake")]
+    ml_brake_summary = {
+        "decision_count": len(ml_decisions),
+        "selected_count": len([r for r in ml_decisions
+                               if r.get("candidate_source") in (
+                                   "liquidity_core", "hidden_gem")]),
+        "warning_uplift_count": len([
+            r for r in ml_decisions
+            if (r.get("ml_warning_uplift") or 0) > 0]),
+        "queue_count": len([r for r in queue_records
+                            if r.get("ml_brake")]),
+        "queue_demoted_count": len([
+            r for r in queue_records if r.get("ml_queue_demoted")]),
+        "score_missing_count": len([
+            r for r in decisions
+            if r.get("ml_score_status") == "missing"]),
+        "score_error_count": len([
+            r for r in records if r.get("ml_score_error")]),
+    }
+    # ML 그림자 쌍 차이: 같은 조건에서 브레이크만 다르므로
+    # 평가액/수익률/낙폭 차이가 브레이크 효과 측정값이다.
+    ml_pair = None
+    brake_p = shadow_profiles.get("ml_brake")
+    no_brake_p = shadow_profiles.get("ml_no_brake")
+    if brake_p and no_brake_p:
+        def _diff(key):
+            a, b = brake_p.get(key), no_brake_p.get(key)
+            return round(a - b, 2) if isinstance(a, (int, float)) \
+                and isinstance(b, (int, float)) else None
+        ml_pair = {
+            "last_date": brake_p.get("last_date"),
+            "equity_diff_krw": _diff("equity_krw"),
+            "return_diff_pct": _diff("return_pct"),
+            "max_drawdown_diff_pct": _diff("max_drawdown_pct"),
+            "invested_diff_pct": _diff("invested_pct"),
+        }
     return {
         "operating_days": len(dates),
         "duplicate_records_removed": raw_count - len(records),
@@ -133,6 +171,8 @@ def summarize(records: list[dict]) -> dict:
             for (code, name), n in sold_counter.most_common()
         ],
         "shadow_profiles": shadow_profiles,
+        "ml_brake": ml_brake_summary,
+        "ml_shadow_pair": ml_pair,
         "blocked_stocks": [
             {"stock_code": code, "corp_name": name, "times_blocked": n}
             for (code, name), n in blocked_counter.most_common()
@@ -157,7 +197,7 @@ def format_summary(s: dict) -> str:
         f"매도 계획: {s.get('sell_planned_count', 0)}건, "
         f"모의 매도: {s.get('sell_count', 0)}건",
     ]
-    for name in ("bold", "cautious"):
+    for name in ("bold", "cautious", "ml_brake", "ml_no_brake"):
         p = (s.get("shadow_profiles") or {}).get(name)
         if p:
             lines.append(
@@ -165,6 +205,18 @@ def format_summary(s: dict) -> str:
                 f"누적 {p['return_pct']:+.2f}%, 당일 {p['daily_return_pct']:+.2f}%, "
                 f"투자 {p['invested_pct']}%, 현금 {p['cash_pct']}% "
                 f"({p['last_date']}, 실제 주문 없음)")
+    ml = s.get("ml_brake") or {}
+    if ml:
+        lines.append(
+            f"ML 브레이크: 판단 {ml.get('decision_count', 0)}건, "
+            f"경고 상향 {ml.get('warning_uplift_count', 0)}건, "
+            f"대기열 후순위 {ml.get('queue_demoted_count', 0)}건")
+    pair = s.get("ml_shadow_pair")
+    if pair:
+        lines.append(
+            f"ML 그림자 쌍 차이(브레이크-무브레이크): "
+            f"평가액 {pair['equity_diff_krw']:,}원, "
+            f"누적 {pair['return_diff_pct']:+.2f}%p")
     lines.append("차단 종목:")
     if s["blocked_stocks"]:
         for b in s["blocked_stocks"]:

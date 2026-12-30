@@ -25,11 +25,47 @@ MAX_PRICE_KRW = SEAT_AMOUNT_KRW // 2          # 250,000원
 # 전액을 그 상한 안에서 사려면 평균 거래대금이 5억원 이상이어야 한다.
 MIN_AVG_TRADING_VALUE_20D_KRW = SEAT_AMOUNT_KRW * 1000
 
-# 그림자 포트폴리오 상한도 본체 자리 기준의 배수로 맞춘다.
-# 대담형은 위험 예산 2배에 맞춰 상한도 2배, 소극형은
-# 위험 예산 절반에 맞춰 상한도 절반이다. 종목당 위험량 상한은
-# 본체와 같은 원칙으로 비중 상한과 같은 값을 쓴다.
-SHADOW_BOLD_CAP_PCT = SEAT_PCT * 2.0          # 10%
+# 축소 매도 무거래 구간도 자리 기준에서 파생한다.
+# 옛 값(차이 1%p 미만 또는 매도 금액 20만원 미만)은 자리 금액
+# 50만원의 40%라, 정상 목표가 최대 약 1.9%(grey 위험량 상한
+# 5/2.61)인 grey 종목은 목표를 절반으로 줄여도 차이 약 0.96%p·
+# 금액 약 9.6만원이라 두 조건 모두에 걸려 축소가 사실상 불가능했다.
+# 자리 크기의 10%를 미세 조정 하한으로 두면 차이 0.5%p와 금액
+# 5만원이 서로 일치하고(0.5% x 원금 1,000만원 = 5만원), grey
+# 축소(차이 약 0.8~0.96%p·금액 약 8~9.6만원)는 실행된다.
+# 10%라는 비율 자체는 데이터 근거가 없는 사전 고정값이다.
+# 민감도 확인: 비율 5%/10%/20%로 바꿔 과거 판단 로그의 축소
+# 계획 중 무거래로 막히는 건수와 회전율을 비교한다(운영 중 변경 금지,
+# 다음 버전 재시작 전에만 결정).
+NO_TRADE_FRACTION_OF_SEAT = 0.1
+NO_TRADE_WEIGHT_GAP_PCT = SEAT_PCT * NO_TRADE_FRACTION_OF_SEAT  # 0.5%p
+NO_TRADE_MIN_AMOUNT_KRW = int(SEAT_AMOUNT_KRW
+                              * NO_TRADE_FRACTION_OF_SEAT)     # 50,000원
+
+# 위험 예산 총량 100은 단위 정규화일 뿐 근거가 필요한 값이 아니다.
+# 그림자 배수(대담 2배/소극 절반)는 데이터 근거가 없는 비교 실험
+# 설계값이다. 상한도 같은 배수로 맞춰 본체 자리 기준과 어긋나지
+# 않게 한다. 종목당 위험량 상한은 본체와 같은 원칙으로 비중
+# 상한과 같은 값을 쓴다. 해석 한계와 민감도 확인법은 shadow.py 참조.
+BASE_RISK_BUDGET = 100.0
+SHADOW_BOLD_MULTIPLIER = 2.0
+SHADOW_CAUTIOUS_MULTIPLIER = 0.5
+SHADOW_BOLD_BUDGET = BASE_RISK_BUDGET * SHADOW_BOLD_MULTIPLIER        # 200
+SHADOW_CAUTIOUS_BUDGET = BASE_RISK_BUDGET * SHADOW_CAUTIOUS_MULTIPLIER  # 50
+SHADOW_BOLD_CAP_PCT = SEAT_PCT * SHADOW_BOLD_MULTIPLIER          # 10%
 SHADOW_BOLD_RISK_CAP = SHADOW_BOLD_CAP_PCT
-SHADOW_CAUTIOUS_CAP_PCT = SEAT_PCT * 0.5      # 2.5%
+SHADOW_CAUTIOUS_CAP_PCT = SEAT_PCT * SHADOW_CAUTIOUS_MULTIPLIER  # 2.5%
 SHADOW_CAUTIOUS_RISK_CAP = SHADOW_CAUTIOUS_CAP_PCT
+
+# 머신러닝 보조 브레이크(2026-12-30 검증 후 고정).
+# 규칙 통과(safe+grey, 자본잠식 50% 미만, 자본 양수) 종목 안에서
+# 로지스틱+랜덤포레스트 앙상블 위험 상위 10%만 브레이크 대상이다.
+# 합본 표본 외 검증(2023+2024, 통과 4,140행)에서 상위 10%
+# 이벤트율은 4.35%(18/414), 나머지는 1.18%(44/3,726)였다.
+# 다만 상위 10%도 이벤트 없는 종목이 95% 이상이고 +100% 도달
+# 비율이 더 높아, 차단이 아니라 경고 +1단계(비중 축소)와
+# 대기열 후순위로만 쓴다. 축소 폭 자체는 검증되지 않았으므로
+# 그림자 쌍(ml_brake/ml_no_brake)으로 먼저 측정한다.
+ML_BRAKE_TOP_RATIO = 0.10
+ML_BRAKE_WARNING_UPLIFT = 1
+ML_BRAKE_MODEL_VERSION = "ml-brake-v1-20261230"

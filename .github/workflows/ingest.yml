@@ -29,3 +29,7 @@ jobs:
         run: |
           python scripts/apply_migration.py
           python scripts/score_companies.py
+      - name: Train ML brake scores
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: python scripts/train_ml_brake.py

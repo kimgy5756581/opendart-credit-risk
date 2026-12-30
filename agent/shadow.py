@@ -13,6 +13,10 @@
 - 소극형(cautious): 위험 예산 50(본체의 절반), 종목 상한은
   본체 자리 기준의 절반인 2.5%, 종목당 위험량 상한도 2.5단위,
   safe 구간만 허용한다.
+- ML 브레이크형(ml_brake)/ML 무브레이크형(ml_no_brake): 본체와
+  같은 예산 100·상한 5%·safe+grey 조건에서 ML 브레이크만
+  켜고 끈 쌍이다. 축소 폭이 검증되지 않아, 브레이크 효과를
+  이 쌍의 평가액·수익률·낙폭 차이로 먼저 측정한다.
 
 두 프로필 모두 critical/distress/stale/unknown을 사지 않는다.
 그림자 실험이 가드레일 차단을 뒤집는 일은 없다. 단기 DEFER는
@@ -29,32 +33,66 @@ from __future__ import annotations
 import json
 import os
 
-from config import (SHADOW_BOLD_CAP_PCT, SHADOW_BOLD_RISK_CAP,
-                    SHADOW_CAUTIOUS_CAP_PCT, SHADOW_CAUTIOUS_RISK_CAP)
+from config import (BASE_RISK_BUDGET, SEAT_PCT, SHADOW_BOLD_BUDGET,
+                    SHADOW_BOLD_CAP_PCT, SHADOW_BOLD_MULTIPLIER,
+                    SHADOW_BOLD_RISK_CAP, SHADOW_CAUTIOUS_BUDGET,
+                    SHADOW_CAUTIOUS_CAP_PCT, SHADOW_CAUTIOUS_MULTIPLIER,
+                    SHADOW_CAUTIOUS_RISK_CAP)
+from ml_brake import apply_ml_brake, ml_fields
 from risk_budget import allocate
 from short_term import apply_short_term
 
 STATE_FILENAME = "shadow_state.json"
 NO_TRADE_KRW = 1_000  # 이보다 작은 가상 거래는 먼지라 하지 않는다
 
+# 배수 2배/절반은 데이터 근거가 없는 비교 실험 설계값이다
+# (config.py에서 본체 자리 기준에 맞춰 파생). 해석 한계:
+# 대담형은 예산·상한뿐 아니라 grey 기본 위험량까지 safe로
+# 낮추고 소극형은 safe만 허용하므로, 본체와의 차이는 위험
+# 배수 하나의 효과가 아니라 조건 묶음의 효과다. 공정 비교가
+# 필요하면 본체와 같은 조건에서 배수만 바꾼 프로필을 따로
+# 두는 것이 민감도 확인법이다. 운영 중에는 바꾸지 않는다.
 PROFILES: dict[str, dict] = {
     "bold": {
         "label": "대담형",
-        "budget_multiplier": 2.0,
-        "total_budget": 200.0,
+        "budget_multiplier": SHADOW_BOLD_MULTIPLIER,
+        "total_budget": SHADOW_BOLD_BUDGET,
         "cap_pct": SHADOW_BOLD_CAP_PCT,
         "risk_cap": SHADOW_BOLD_RISK_CAP,
         "allowed_bands": ("safe", "grey"),
         "grey_base_risk_as_safe": True,
+        "ml_brake_enabled": True,
     },
     "cautious": {
         "label": "소극형",
-        "budget_multiplier": 0.5,
-        "total_budget": 50.0,
+        "budget_multiplier": SHADOW_CAUTIOUS_MULTIPLIER,
+        "total_budget": SHADOW_CAUTIOUS_BUDGET,
         "cap_pct": SHADOW_CAUTIOUS_CAP_PCT,
         "risk_cap": SHADOW_CAUTIOUS_RISK_CAP,
         "allowed_bands": ("safe",),
         "grey_base_risk_as_safe": False,
+        "ml_brake_enabled": True,
+    },
+    # ML 브레이크 측정 쌍: 본체와 같은 조건에서 브레이크만 다르다.
+    "ml_brake": {
+        "label": "ML 브레이크형",
+        "budget_multiplier": 1.0,
+        "total_budget": BASE_RISK_BUDGET,
+        "cap_pct": SEAT_PCT,
+        "risk_cap": SEAT_PCT,
+        "allowed_bands": ("safe", "grey"),
+        "grey_base_risk_as_safe": False,
+        "ml_brake_enabled": True,
+    },
+    "ml_no_brake": {
+        "label": "ML 무브레이크형",
+        "budget_multiplier": 1.0,
+        "total_budget": BASE_RISK_BUDGET,
+        "cap_pct": SEAT_PCT,
+        "risk_cap": SEAT_PCT,
+        "allowed_bands": ("safe", "grey"),
+        "grey_base_risk_as_safe": False,
+        "ml_brake_enabled": False,
     },
 }
 
@@ -148,7 +186,9 @@ def _targets(profile_cfg: dict, pass_items: list[dict],
         if code not in prices:
             missing.append(code)
             continue
-        entry = dict(item)
+        entry = apply_ml_brake(
+            [dict(item)], enabled=profile_cfg.get(
+                "ml_brake_enabled", True))[0]
         if profile_cfg["grey_base_risk_as_safe"] and entry.get("band") == "grey":
             # grey 허용 확대: 구간 기본 위험량만 safe로 계산한다.
             # 원래 구간은 original_band에 남겨 기록에서 구분한다.
@@ -183,6 +223,7 @@ def _targets(profile_cfg: dict, pass_items: list[dict],
             "band": alloc.get("original_band") or alloc.get("band"),
             "z2": alloc.get("z2"),
             "llm_warning": alloc.get("llm_warning", 0),
+            **ml_fields(alloc),
             "weight_pct": weight,
             "target_amount_krw": int(round(amount)),
             "price_krw": prices[code],
@@ -217,6 +258,7 @@ def _run_profile(name: str, cfg: dict, profile: dict,
             "risk_cap": cfg["risk_cap"],
             "allowed_bands": list(cfg["allowed_bands"]),
             "grey_base_risk_as_safe": cfg["grey_base_risk_as_safe"],
+            "ml_brake_enabled": cfg.get("ml_brake_enabled", True),
         },
         "initial_capital_krw": int(initial),
     }

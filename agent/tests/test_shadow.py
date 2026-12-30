@@ -124,13 +124,14 @@ class ShadowDailyIntegrationTest(unittest.TestCase):
             decisions = [r for r in records if r["record_type"] == "decision"]
             self.assertEqual(len(decisions), 3)
             self.assertEqual({r["profile"] for r in shadows},
-                             {"bold", "cautious"})
+                             {"bold", "cautious", "ml_brake",
+                              "ml_no_brake"})
             self.assertFalse(any(r["ordered"] for r in shadows))
             path = os.path.join(d, "decisions-20261230.jsonl")
             with open(path, encoding="utf-8") as fh:
                 logged = [json.loads(line) for line in fh]
             self.assertEqual(len([r for r in logged
-                                  if r["record_type"] == "shadow"]), 2)
+                                  if r["record_type"] == "shadow"]), 4)
             s = summarize(load_logs(d))
             self.assertEqual(s["total_decisions"], 3)  # 그림자는 판단 수 제외
             self.assertEqual(s["order_count"], 0)

@@ -18,6 +18,10 @@
 Z″/전년 대비 Z″ 변화/영업이익률/낮은 부채비율/낮은 20일 변동성의
 백분위를 동일가중 평균한 값이며 대기열 순서만 정한다. 실제 비중은
 risk_budget의 위험 예산이 정한다. 결측 백분위는 50으로 둔다.
+머신러닝 보조 브레이크(ml_brake 참조): 규칙 통과 종목 중 ML 위험
+상위 10%는 차단하지 않고 같은 출처 대기열의 비브레이크 종목 뒤로
+보낸다. 공시 경고 0 조건은 공시 경고 기준이라 ML 때문에 후보가
+통째로 제외되지는 않는다.
 
 선택 상한: 최대 보유 20종목, 하루 신규 최대 2종목, 출처별 최대
 1종목. 한 출처 대기열이 비어도 다른 출처로 채우지 않는다.
@@ -40,17 +44,35 @@ from datetime import date
 from config import (MAX_HOLDINGS, MAX_PRICE_KRW,
                     MIN_AVG_TRADING_VALUE_20D_KRW)
 from guardrail import DEFAULT_SUPABASE_URL, _get
+from ml_brake import annotate_ml_brake
 from short_term import evaluate as evaluate_short_term
 from short_term import indicators as short_term_indicators
 
-RULE_VERSION = "candidate-funnel-v2-20261230"
+RULE_VERSION = "candidate-funnel-v3-20261230-ml-brake"
+# 하루 신규 2종목(출처별 1종목)은 "천천히 사기" 운영 지시를
+# 숫자로 고정한 값이라 데이터 근거가 없다. 자리 20개를 채우는
+# 데 최소 10일이 걸린다는 것만 산수로 정해진다. 민감도 확인:
+# 1/2/3종목이면 자리 충전 속도와 현금 비중 추이가 어떻게
+# 달라지는지 판단 로그로 재생한다. 운영 중에는 바꾸지 않는다.
 MAX_NEW_PER_DAY = 2
 MAX_NEW_PER_SOURCE = 1
+# 대기열/씨앗/감시/배치 크기는 계산량 상한용 고정값이라
+# 근거가 없다. 대기열이 하루 선택(출처별 1종목)보다 충분히
+# 길다는 것만으로 정했다.
 QUEUE_SIZE = 15
 CORE_SEED_SIZE = 60
 SURGE_WATCH_SIZE = 30
+# 숨은 진주 상위 20%는 부분 근거만 있다. 확정 표본 8,992건에서
+# Z″ 상위 20% 1년 이벤트율은 0.72%로 safe 평균 1.43%의 절반
+# 수준이라 좁히는 방향 자체는 맞지만, 상위 10%(0.89%)가
+# 10~20% 구간보다 낮지 않아 20%가 최적이라는 근거는 없다.
+# 영업이익 2년 흑자 조건까지 붙인 실제 대기열의 이벤트율은
+# 측정되지 않았다. 민감도 확인: 비율 10/20/30%로 대기열
+# 크기와 통과 종목 Z″ 분포를 비교한다. 운영 중에는 바꾸지 않는다.
 GEM_TOP_RATIO = 0.20
+# 가격 하한 2,000원은 저가주 기준 1,000원의 2배로 둔 고정값이다.
 MIN_PRICE_KRW = 2_000
+# 거래대금 급증 3배는 감시 전용 표시 기준이라 근거가 없다.
 SURGE_RATIO_MIN = 3.0
 MARKET_BATCH_SIZE = 60
 SNAPSHOT_MAX_AGE_DAYS = 3  # 3일 초과 스냅샷으로는 신규 매수하지 않는다
@@ -207,7 +229,16 @@ def add_quality_scores(items: list[dict]) -> list[dict]:
         r["stock_code"],
     ))
     for rank, row in enumerate(scored, 1):
+        row["quality_rank"] = rank
+    # ML 브레이크 후순위: 품질 순서는 보존하되 브레이크 종목을
+    # 같은 출처의 비브레이크 종목 뒤로 보낸다. 전부 브레이크면
+    # 품질 순서 그대로라 차단으로 작동하지 않는다.
+    scored.sort(key=lambda r: (bool(r.get("ml_brake")),
+                               r["quality_rank"]))
+    for rank, row in enumerate(scored, 1):
         row["queue_rank"] = rank
+        row["ml_queue_demoted"] = bool(
+            row.get("ml_brake") and rank > row["quality_rank"])
     return scored
 
 
@@ -309,7 +340,8 @@ def build_candidates(rows: dict[str, dict] | list[dict],
                      liquidity_seed_codes: list[str] | None = None,
                      run_date: str | None = None,
                      max_holdings: int = MAX_HOLDINGS,
-                     liquidity_ranking_failed: bool = False) -> dict:
+                     liquidity_ranking_failed: bool = False,
+                     ml_scores: dict | None = None) -> dict:
     """순수 깔때기. 네트워크 없이 단계별 개수와 선택 결과를 낸다.
 
     rows는 전 종목 candidate_inputs 행, market은 종목별 시장 지표,
@@ -325,6 +357,10 @@ def build_candidates(rows: dict[str, dict] | list[dict],
         all_rows = [normalize_row(r) for r in rows]
     # 같은 종목 중복 행은 마지막 것만 남긴다.
     by_code = {r["stock_code"]: r for r in all_rows if r["stock_code"]}
+    # ML 브레이크 표시를 전 행에 붙인다. 점수가 없으면 표시만
+    # missing으로 남고 대기열 순서는 품질 순서 그대로다.
+    by_code = {code: annotate_ml_brake(row, ml_scores)
+               for code, row in by_code.items()}
     all_rows = list(by_code.values())
     band_counts = Counter(r.get("band") or "unknown" for r in all_rows)
     excluded = held_codes | banned_codes | WATCH_PANEL_CODES
@@ -437,7 +473,11 @@ def build_candidates(rows: dict[str, dict] | list[dict],
             chosen["selected"] = True
             chosen["selection_reason"] = (
                 f"{SOURCE_LABELS[source]} 대기열 {item['queue_rank']}위, "
-                f"품질 점수 {item['quality_score']}")
+                f"품질 점수 {item['quality_score']}"
+                + (f", ML 브레이크(위험 백분위 "
+                   f"{item.get('ml_percentile'):.1f}) 후순위 적용"
+                   if item.get("ml_brake")
+                   and item.get("ml_percentile") is not None else ""))
             selected.append(chosen)
             selected_codes.add(item["stock_code"])
             break
@@ -484,6 +524,21 @@ def build_candidates(rows: dict[str, dict] | list[dict],
         "selected_by_source": dict(Counter(
             r["candidate_source"] for r in selected)),
         "selected": len(selected),
+        "ml_brake": {
+            "scores_available": bool(ml_scores),
+            "rule_pass_scored": sum(
+                1 for r in all_rows
+                if r.get("ml_score_status") in ("scored", "top_decile")),
+            "top_decile": sum(1 for r in all_rows if r.get("ml_brake")),
+            "queue_top_decile": sum(
+                1 for queue in queues.values() for r in queue
+                if r.get("ml_brake")),
+            "queue_demoted": sum(
+                1 for queue in queues.values() for r in queue
+                if r.get("ml_queue_demoted")),
+            "selected_top_decile": sum(
+                1 for r in selected if r.get("ml_brake")),
+        },
         "liquidity_ranking_failed": liquidity_ranking_failed,
         "snapshot_date": (snapshot_date.isoformat()
                           if snapshot_date else None),
@@ -526,7 +581,8 @@ def collect_candidate_inputs(rows: dict[str, dict], client,
                              held_codes: set[str] | None = None,
                              banned_codes: set[str] | None = None,
                              disclosure_checker=None,
-                             run_date: str | None = None) -> dict:
+                             run_date: str | None = None,
+                             ml_scores: dict | None = None) -> dict:
     """실제 실행용 입력 수집. DB 필터를 먼저 적용해 일봉 호출을 줄인다.
 
     유동성 핵심 씨앗은 키움 거래대금 상위 순위(ka10032)에서 받고,
@@ -538,7 +594,10 @@ def collect_candidate_inputs(rows: dict[str, dict], client,
     held_codes = set(held_codes or set())
     banned_codes = set(banned_codes or set())
     excluded = held_codes | banned_codes | WATCH_PANEL_CODES
-    by_code = {code: normalize_row(row) for code, row in rows.items()}
+    # 숨은 진주 예비 순서에도 ML 후순위를 적용해, 브레이크 종목만
+    # 먼저 확인하다 대기열이 차서 비브레이크 종목을 못 보는 일을 막는다.
+    by_code = {code: annotate_ml_brake(normalize_row(row), ml_scores)
+               for code, row in rows.items()}
     market: dict[str, dict] = {}
     short_terms: dict[str, dict] = {}
     disclosures: dict[str, dict] = {}
@@ -654,31 +713,40 @@ def main() -> None:
 
     load_env()
     rows = fetch_candidate_rows()
+    from ml_brake import fetch_ml_scores
+    try:
+        ml_scores = fetch_ml_scores()
+    except Exception:
+        ml_scores = {}
     client = None
     if os.environ.get("KIWOOM_APP_KEY"):
         from kiwoom_client import KiwoomClient
         client = KiwoomClient()
     inputs = collect_candidate_inputs(
         rows, client,
-        disclosure_checker=lambda codes: check_disclosures(codes))
+        disclosure_checker=lambda codes: check_disclosures(codes),
+        ml_scores=ml_scores)
     result = build_candidates(
         rows, market=inputs["market"], disclosures=inputs["disclosures"],
         short_terms=inputs["short_terms"],
         liquidity_seed_codes=inputs["liquidity_seed_codes"],
-        liquidity_ranking_failed=inputs["liquidity_ranking_failed"])
+        liquidity_ranking_failed=inputs["liquidity_ranking_failed"],
+        ml_scores=ml_scores)
     print(json.dumps({
         "stage_counts": result["stage_counts"],
         "fetch_counts": inputs["fetch_counts"],
         "selected": [
             {k: r.get(k) for k in (
                 "stock_code", "corp_name", "candidate_source",
-                "quality_score", "queue_rank", "band", "z2")}
+                "quality_score", "queue_rank", "band", "z2",
+                "ml_percentile", "ml_brake")}
             for r in result["selected"]],
         "queues": {
             source: [
                 {k: r.get(k) for k in (
                     "stock_code", "corp_name", "quality_score",
-                    "queue_rank", "band", "z2")}
+                    "queue_rank", "band", "z2",
+                    "ml_percentile", "ml_brake", "ml_queue_demoted")}
                 for r in queue]
             for source, queue in result["queues"].items()},
     }, ensure_ascii=False, indent=2))

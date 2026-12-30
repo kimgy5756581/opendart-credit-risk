@@ -67,7 +67,7 @@ class DailyRunTest(unittest.TestCase):
             with open(path, encoding="utf-8") as fh:
                 lines = fh.read().strip().splitlines()
             # 판단 4건 + 그림자 포트폴리오 2건
-            self.assertEqual(len(lines), 6)
+            self.assertEqual(len(lines), 8)  # 판단 3 + 그림자 4 + 매도 1
             first = json.loads(lines[0])
             for field in ("date", "stock_code", "band", "z2",
                           "impairment_pct", "blocked", "reason",
@@ -122,7 +122,7 @@ class DailyRunTest(unittest.TestCase):
                                 run_date="2026-12-30")
             by_code = {r["stock_code"]: r for r in records}
             # 판단 4건 + 그림자 2건, 전체 중단 없음
-            self.assertEqual(len(records), 6)
+            self.assertEqual(len(records), 8)  # 판단 3 + 그림자 4 + 매도 1
             self.assertEqual(by_code["005930"]["order_status"], "price_error")
             self.assertIn("429", by_code["005930"]["price_error"])
             self.assertFalse(by_code["005930"]["ordered"])
