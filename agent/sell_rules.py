@@ -355,7 +355,10 @@ def evaluate_holding(holding: dict, score: dict | None,
                            f"{NO_TRADE_MIN_AMOUNT_KRW:,}원 미만), 거래 없음"] \
             + review_reasons
         return base
-    sell_qty = min(qty, math.ceil(sell_amount / price))
+    # 부동소수점 경계 보호: 정확히 정수여야 할 값이
+    # 6.000000000000001로 계산돼 1주 더 파는 오류 방지
+    # (2026-12-30 챗지피티 검수에서 재현, 로컬 확인).
+    sell_qty = min(qty, math.ceil(sell_amount / price - 1e-9))
     if sell_qty <= 0:
         base["reason_code"] = "reduce_below_one_share"
         base["reasons"] = [f"{trigger}: 축소 수량이 0주, 유지"] + review_reasons

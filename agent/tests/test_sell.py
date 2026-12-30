@@ -70,6 +70,17 @@ class EvaluateHoldingTest(unittest.TestCase):
         self.assertEqual(p["sell_qty"], 10)
         self.assertEqual(p["target_factor"], 0.5)
 
+    def test_reduce_exact_integer_boundary_no_extra_share(self):
+        # 자본 1,000만원, 정상 목표 5% -> 축소 목표 2.5%(25만원).
+        # 주가 1만원이면 25주 보유가 목표라 31주 보유는 6주만 판다.
+        # 부동소수점으로 6.000000000000001이 돼 7주 팔던 오류 방지.
+        holding = dict(HOLDING, qty=31, eval_amount=310_000)
+        p = evaluate_holding(holding, score("safe", 5), disclosure(2),
+                             today=TODAY, capital_krw=10_000_000,
+                             normal_target_weight_pct=5.0)
+        self.assertEqual(p["decision"], "REDUCE")
+        self.assertEqual(p["sell_qty"], 6)
+
     def test_warning2_without_normal_target_holds_with_alert(self):
         # 정상 목표가 없으면 폴백 절반 축소 없이 HOLD+경보
         p = evaluate_holding(REDUCE_HOLDING, score("safe", 5),
