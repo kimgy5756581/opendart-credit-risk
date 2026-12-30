@@ -1212,7 +1212,7 @@ def run_daily(candidates: list[str] | None = None,
         try:
             shadow_started = run_date >= SHADOW_V2_START_DATE
             state = shadow_state if shadow_state is not None else (
-                load_shadow_state(log_dir, capital)
+                load_shadow_state(log_dir, capital, run_date)
                 if shadow_started else None)
             shadow_held_codes: set[str] = set()
             if state:
@@ -1303,8 +1303,12 @@ def run_daily(candidates: list[str] | None = None,
                                 and (item["stock_code"] not in banned_codes
                                      or item["stock_code"]
                                      in shadow_held_codes):
-                            entry = dict(item)
-                            entry.setdefault("llm_warning", 0)
+                            # 대기열 항목에도 공시 이벤트를 붙인다.
+                            # 안 붙이면 보유 종목이 대기열 경로로만
+                            # 들어올 때 severity 3 의무 매도가
+                            # 그림자에서 빠진다(클로드 재검수 지적 1).
+                            entry = attach_warnings(
+                                [dict(item)], shadow_disclosures)[0]
                             shadow_pool.append(entry)
                             known.add(entry["stock_code"])
             # 차단 구간으로 바뀐 그림자 보유도 풀에 넣는다(매수 대상이

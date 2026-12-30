@@ -34,7 +34,18 @@ v2(2027-01-04 시작, 사용자 승인 2026-12-30): v1 상태 파일
 을 거래와 누적에 기록해 보고 단계 시나리오로 계산한다. 그래서
 수익률은 비용 미반영 규칙 비교용 지표다. 체결·평가 가격은
 현재가 우선이고, 현재가 조회가 실패할 때만 전일 종가로 대체하며
-종목별 price_source를 기록한다. 그림자는 아침 09:30 가상 체결이라
+종목별 price_source를 기록한다. 단, 대체 가격
+(last_close_fallback)으로는 거래하지 않는다: 신규 매수와 매도는
+그날 보류하고 분할 2차 나머지는 취소하지 않고 다음 실행일로
+넘겨 다시 심사한다(평가에만 대체 가격을 쓴다). 2차 공식은
+본체 build_plan과 다르다: 본체는 오늘 목표를 초기 자본 x 오늘
+목표 비중으로 구하고 목표 비중이 없으면 나머지를 공시 경고
+배수(1/1.5/3)로 나누며, 현금 비례 축소로 잘린 2차 몫은
+remaining_after로 다음 날에 넘긴다. 그림자는 오늘 목표를 현재
+평가액 x 오늘 목표 비중(ML·단기 층 반영)으로 구하고 경고 배수
+나눗셈이 없으며, 현금 축소로 잘린 몫은 취소한다. 이 차이는
+기록 execution_conditions.second_tranche_formula에도 명시한다.
+그림자는 아침 09:30 가상 체결이라
 본체 장중 안전 게이트(-5%/+7%)와 당일 공시 즉시 매도를 적용하지
 않는다. 그래서 그림자 수익률을 본체 실제 수익률과 직접 비교하지
 않고, 같은 그림자 조건 안의 유형·ML 쌍 차이로만 해석한다.
@@ -188,8 +199,14 @@ def initial_state(capital: int) -> dict:
     return {name: _initial_profile(capital) for name in PROFILES}
 
 
-def load_state(log_dir: str | None, capital: int) -> dict:
-    """v2 상태 파일 읽기. 파일이 없으면 현금 100%로 새로 시작한다.
+def load_state(log_dir: str | None, capital: int,
+               run_date: str = "") -> dict:
+    """v2 상태 파일 읽기. 시작일 당일에 파일이 없을 때만 새로 시작한다.
+
+    시작일 이후 파일이 없거나 파일에 프로필이 빠져 있으면 조용히
+    현금 100%로 되살리지 않고 ValueError를 올린다(클로드 재검수
+    2026-12-30 지적 2: 로컬·노트북 동기화 중 파일이 사라지면
+    실험이 거짓으로 재시작되는 구멍).
 
     파일이 있는데 깨졌거나 버전이 다르면 조용히 초기화하지 않고
     ValueError를 올린다. 손상된 상태를 현금 100%로 되살리면
@@ -200,6 +217,9 @@ def load_state(log_dir: str | None, capital: int) -> dict:
         return state
     path = os.path.join(log_dir, STATE_FILENAME)
     if not os.path.exists(path):
+        if run_date and run_date > SHADOW_V2_START_DATE:
+            raise ValueError(
+                f"시작일 이후 그림자 v2 상태 파일 없음: {path}")
         return state
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)  # 깨졌으면 ValueError 그대로 올린다
@@ -208,7 +228,8 @@ def load_state(log_dir: str | None, capital: int) -> dict:
     for name in PROFILES:
         saved = raw.get(name)
         if saved is None:
-            continue
+            raise ValueError(
+                f"그림자 v2 상태 파일 {name} 프로필 누락: {path}")
         if not isinstance(saved, dict) \
                 or not isinstance(saved.get("positions"), dict) \
                 or saved.get("shadow_version") != SHADOW_VERSION:
@@ -526,6 +547,9 @@ def _run_profile(name: str, cfg: dict, profile: dict,
     from datetime import date as _date
 
     price_sources = dict(price_sources or {})
+    fallback_codes = {c for c, s in price_sources.items()
+                      if s == "last_close_fallback"}
+    deferred_trades: list[dict] = []
     disclosure_failed = set(disclosure_failed_codes or set())
     positions = profile.setdefault("positions", {})
     staged = profile.setdefault("staged", {})
@@ -580,6 +604,21 @@ def _run_profile(name: str, cfg: dict, profile: dict,
         "execution_conditions": {
             "fill_timing": "morning_0930_virtual",
             "price_priority": "current_price_then_last_close_fallback",
+            "fallback_price_trade_held": True,
+            "fallback_price_use": "valuation_only_no_trade",
+            "second_tranche_formula": {
+                "shadow": "min(remaining, max(0, equity_before x "
+                          "today_weight_pct(ML/short-term applied) "
+                          "- already_planned_first_tranche)); "
+                          "cash-scaled cut is cancelled",
+                "main_build_plan": "min(remaining, max(0, initial "
+                                   "capital x today_target_weight_pct "
+                                   "- already_planned_first_tranche)), "
+                                   "or remaining / warning multiplier "
+                                   "(1/1.5/3) when no target pct; "
+                                   "cash-scaled cut carries to next day",
+                "differs_from_main": True,
+            },
             "intraday_gate_applied": False,
             "intraday_disclosure_sell_applied": False,
             "direct_comparison_with_main": False,
@@ -628,6 +667,8 @@ def _run_profile(name: str, cfg: dict, profile: dict,
                 {"stock_code": code, **dict(info)}
                 for code, info in sorted(staged.items())],
             "cancelled_staged": cancelled_staged or [],
+            "deferred_trades": list(deferred_trades),
+            "fallback_price_codes": sorted(fallback_codes),
             "sell_plans": sell_plans or [],
             "turnover_pct": round(turnover, 2),
             "buy_krw": int(buy_krw),
@@ -766,6 +807,17 @@ def _run_profile(name: str, cfg: dict, profile: dict,
         sell_qty = int(plan.get("sell_qty") or 0)
         if sell_qty <= 0:
             continue
+        if code in fallback_codes:
+            # 대체 가격(전일 종가)으로는 팔지 않는다. 판정은 다음
+            # 실행일에 현재가로 다시 내리며 재진입 금지도 걸지 않는다.
+            plan["virtual_sell_deferred"] = "fallback_price_trade_held"
+            deferred_trades.append({
+                "stock_code": code, "side": "virtual_sell",
+                "qty": sell_qty, "price_source": "last_close_fallback",
+                "reason_code": "fallback_price_trade_held",
+                "reason": "현재가 조회 실패로 전일 종가 대체, "
+                          "대체 가격 거래 보류"})
+            continue
         price = prices.get(code)
         if not price:
             plan["virtual_sell_deferred"] = "missing_price"
@@ -809,6 +861,17 @@ def _run_profile(name: str, cfg: dict, profile: dict,
         verdict = (short_term_results.get(code) or {}).get("decision")
         if remaining <= 0:
             staged.pop(code, None)
+            continue
+        if code in fallback_codes:
+            # 대체 가격으로는 2차를 사지 않되 나머지는 취소하지
+            # 않고 다음 실행일 재심사로 넘긴다.
+            deferred_trades.append({
+                "stock_code": code, "side": "virtual_buy", "tranche": 2,
+                "remaining_amount_krw": remaining,
+                "price_source": "last_close_fallback",
+                "reason_code": "fallback_price_trade_held",
+                "reason": "현재가 조회 실패로 전일 종가 대체, "
+                          "대체 가격 거래 보류(2차 나머지는 유지)"})
             continue
         if code not in positions:
             cancel_staged(code, info, "보유 없음으로 분할 나머지 취소")
@@ -866,6 +929,14 @@ def _run_profile(name: str, cfg: dict, profile: dict,
         if code in positions or code in sold_today \
                 or code in banned_all or code in staged \
                 or code in disclosure_failed:
+            continue
+        if code in fallback_codes:
+            deferred_trades.append({
+                "stock_code": code, "side": "virtual_buy", "tranche": 1,
+                "price_source": "last_close_fallback",
+                "reason_code": "fallback_price_trade_held",
+                "reason": "현재가 조회 실패로 전일 종가 대체, "
+                          "대체 가격 거래 보류"})
             continue
         detail = detail_by_code.get(code)
         if not detail or code not in prices:
@@ -1036,6 +1107,8 @@ def build_shadow_plan(record: dict, selected: list[dict] | None,
         "positions": record.get("positions") or {},
         "staged_after": record.get("staged_after") or [],
         "cancelled_staged": record.get("cancelled_staged") or [],
+        "deferred_trades": record.get("deferred_trades") or [],
+        "fallback_price_codes": record.get("fallback_price_codes") or [],
         "sell_plans": record.get("sell_plans") or [],
         "trades": record.get("trades") or [],
         "buy_krw": record.get("buy_krw"),
@@ -1093,7 +1166,7 @@ def run_shadow(pass_items: list[dict],
     """
     started = bool(run_date) and run_date >= SHADOW_V2_START_DATE
     if state is None:
-        state = load_state(log_dir, capital) if started \
+        state = load_state(log_dir, capital, run_date) if started \
             else initial_state(capital)
     clean = _clean_prices(prices)
     banned = set(banned_codes or set())

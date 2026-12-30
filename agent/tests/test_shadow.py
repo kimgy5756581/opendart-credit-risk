@@ -254,6 +254,45 @@ class ShadowV2Test(unittest.TestCase):
         self.assertEqual(rec["trades"][0]["qty"], 6)
         self.assertEqual(profile["positions"]["005930"]["qty"], 25)
 
+    def test_fallback_price_holds_new_buy_and_marks_formula_diff(self):
+        state = initial_state(10_000_000)
+        records = run_shadow(
+            self.ONE, prices={"005930": 20_000}, run_date="2027-01-04",
+            capital=10_000_000, log_dir=None, state=state,
+            price_sources={"005930": "last_close_fallback"})
+        rec = {r["profile"]: r for r in records}["ml_brake"]
+        self.assertEqual(rec["trades"], [])
+        self.assertEqual(rec["fallback_price_codes"], ["005930"])
+        self.assertEqual(rec["deferred_trades"][0]["reason_code"],
+                         "fallback_price_trade_held")
+        self.assertEqual(state["ml_brake"]["positions"], {})
+        cond = rec["execution_conditions"]
+        self.assertTrue(cond["fallback_price_trade_held"])
+        self.assertTrue(
+            cond["second_tranche_formula"]["differs_from_main"])
+        self.assertIn("warning multiplier",
+                      cond["second_tranche_formula"]["main_build_plan"])
+
+    def test_fallback_price_holds_second_and_sell_keeps_staged(self):
+        state = initial_state(10_000_000)
+        run_shadow(self.ONE, prices={"005930": 30_000},
+                   run_date="2027-01-04", capital=10_000_000,
+                   log_dir=None, state=state,
+                   price_sources={"005930": "current"})
+        critical = [dict(self.ONE[0], band="critical", z2=-5.0)]
+        records = run_shadow(
+            critical, prices={"005930": 20_000}, run_date="2027-01-05",
+            capital=10_000_000, log_dir=None, state=state,
+            price_sources={"005930": "last_close_fallback"})
+        rec = {r["profile"]: r for r in records}["ml_brake"]
+        self.assertEqual(rec["trades"], [])
+        self.assertEqual(
+            {d["side"] for d in rec["deferred_trades"]},
+            {"virtual_sell", "virtual_buy"})
+        self.assertIn("005930", state["ml_brake"]["positions"])
+        self.assertIn("005930", state["ml_brake"]["staged"])
+        self.assertEqual(rec["cancelled_staged"], [])
+
     def test_corrupt_v2_state_raises_not_reset(self):
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, "shadow_state_v2.json"), "w",
@@ -261,6 +300,24 @@ class ShadowV2Test(unittest.TestCase):
                 fh.write("{broken")
             with self.assertRaises(ValueError):
                 load_state(d, 10_000_000)
+
+    def test_missing_profile_in_v2_state_raises_not_reset(self):
+        # 클로드 재검수 2026-12-30 지적 2: 프로필이 빠지면 그
+        # 프로필만 현금 100%로 조용히 부활하면 안 된다.
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "shadow_state_v2.json"), "w",
+                      encoding="utf-8") as fh:
+                json.dump({}, fh)
+            with self.assertRaises(ValueError):
+                load_state(d, 10_000_000, "2027-01-05")
+
+    def test_missing_v2_state_after_start_raises(self):
+        with tempfile.TemporaryDirectory() as d:
+            # 시작일 당일에는 파일 없음이 정상(첫 시작)이다.
+            state = load_state(d, 10_000_000, "2027-01-04")
+            self.assertEqual(set(state), set(PROFILES))
+            with self.assertRaises(ValueError):
+                load_state(d, 10_000_000, "2027-01-05")
 
 
 class ShadowDailyIntegrationTest(unittest.TestCase):
