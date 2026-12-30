@@ -237,6 +237,25 @@ class ExecutePlanTest(unittest.TestCase):
                                        stock_code="000660"))
         self.assertFalse(verify_plan(self.plan))
 
+    def test_tampered_known_disclosure_refused_by_checksum(self):
+        # 아침에 알던 공시 목록에 새 공시를 끼워 넣으면 장중 긴급
+        # 차단을 우회할 수 있어 체크섬이 덮어야 한다.
+        self.plan["items"][0]["known_disclosure_rcept_nos"] = ["999"]
+        self.assertFalse(verify_plan(self.plan))
+
+    def test_tampered_remaining_and_created_at_refused(self):
+        plan = build_plan([decision()], DATE)
+        plan["items"][0]["remaining_after_krw"] = 9_999_999
+        self.assertFalse(verify_plan(plan))
+        plan = build_plan([decision()], DATE)
+        plan["created_at"] = "2027-01-01T09:00:00+09:00"
+        self.assertFalse(verify_plan(plan))
+
+    def test_status_change_keeps_checksum_valid(self):
+        self.plan["items"][0]["status"] = "accepted"
+        self.plan["items"][0]["accepted_qty"] = 5
+        self.assertTrue(verify_plan(self.plan))
+
     def test_stale_plan_not_executed_next_day(self):
         client = FakeClient()
         records = execute_plan(self.plan, "10:30", quotes=self.quotes,
@@ -326,6 +345,14 @@ class StagedStateFileTest(unittest.TestCase):
             self.assertEqual(load_plan(d, "2026-12-29")["plan_date"],
                              "2026-12-29")
 
+    def test_tampered_plan_leaves_no_remainder(self):
+        with tempfile.TemporaryDirectory() as d:
+            plan = build_plan([decision()], "2026-12-29")
+            plan["items"][0]["status"] = "accepted"
+            plan["items"][0]["remaining_after_krw"] = 9_999_999
+            save_plan(d, plan)
+            self.assertEqual(load_staged_state(d, DATE), {})
+
 
 SCORES = {
     "005930": {"band": "safe", "z2": 7.97, "impairment_pct": -10.0,
@@ -356,12 +383,22 @@ class DailyPlanOnlyTest(unittest.TestCase):
             self.assertTrue(verify_plan(plan))
 
 
+def checked_intraday(*codes):
+    """당일 공시 직접 조회 완료(새 공시 없음) 주입. 없으면 N1
+    fail-closed로 계획 매수가 막히는 것이 정상 동작이다."""
+    return {code: {"status": "checked", "checked": True,
+                   "corp_code": "00000000", "raw_count": 0,
+                   "events": [], "error": None, "date": DATE}
+            for code in codes}
+
+
 class IntradayPlanExecutionTest(unittest.TestCase):
     def _run(self, d, now_time, client, scores=None, disclosures=None):
         return run_intraday(
             holdings=[], execute=True, client=client,
             scores=scores if scores is not None else SCORES,
             disclosures=disclosures if disclosures is not None else {},
+            intraday_disclosures=checked_intraday("005930", "341170"),
             log_dir=d, run_date=DATE, now_time=now_time)
 
     def test_intraday_waits_before_window_executes_in_window(self):
@@ -457,6 +494,8 @@ class SummaryExecutionCountTest(unittest.TestCase):
                       run_date=DATE, plan_only=True)
             run_intraday(holdings=[], execute=True, client=client,
                          scores=SCORES, disclosures={}, log_dir=d,
+                         intraday_disclosures=checked_intraday(
+                             "005930", "341170"),
                          run_date=DATE, now_time="10:30")
             s = summarize(load_logs(d))
             self.assertEqual(s["total_decisions"], 2)  # 실행 기록 제외

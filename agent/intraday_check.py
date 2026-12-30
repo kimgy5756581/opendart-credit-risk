@@ -37,7 +37,23 @@ severity 3 공시)이 확인된 종목을 통과시키지 못한다. 15:00까지
 차단, 조회 실패)를 통과한 경우에만 그때 실행한다. 강제 실행이
 안전 게이트를 풀지 못하며, 게이트에 걸린 계획은 그날 만료된다.
 실행 기록은 record_type="execution"으로 같은 로그에 쌓이고,
-계획 파일 상태(executed/skipped)가 갱신돼 중복 실행을 막는다.
+계획 파일 상태(accepted/skipped)가 갱신돼 중복 실행을 막는다.
+장중 작업과 마감 작업이 겹쳐도 계획 파일 단위 프로세스 간
+잠금(plan-YYYYMMDD.json.lock)을 공유하므로 한쪽만 주문하고,
+잠금을 못 얻은 쪽은 plan_lock_unavailable 기록만 남긴다.
+
+당일 공시 확인(N1 수정, 2026-12-30 클로드 재검수): credit_events는
+매일 06:00 KST 수집에서만 갱신되므로, 그것만 읽으면 06:00 이후
+공시가 장중 긴급 매도·안전 게이트·09:30 계획 실행에 당일 반영되지
+않는다. 그래서 보유·계획 종목은 매 장중 점검마다 OpenDART
+list.json을 당일·corp_code 기준으로 직접 조회해
+(disclosure_check.check_intraday_disclosures, 키는 환경변수
+DART_API_KEY에서만 읽고 값은 기록하지 않음) credit_events 평가에
+합친다. severity 3이면 긴급 매도/매수 차단, severity 1 이상 새
+공시면 안전 게이트 차단이다. 키가 없거나 조회에 실패하면
+"당일 공시 미확인"으로 기록하고 계획 매수는 fail-closed로
+막는다(대기, 15:00 강제 실행에서도 미확인이면 건너뜀). 보유
+종목은 미확인만으로 팔지 않되 기록에 상태를 남긴다.
 """
 from __future__ import annotations
 
@@ -50,10 +66,11 @@ from datetime import date, datetime
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from daily_run import LOG_DIR, NAMES, load_env, load_position_history  # noqa: E402
 from disclosure_check import (  # noqa: E402
-    apply_llm_warnings_file, check_disclosures)
+    apply_llm_warnings_file, check_disclosures,
+    check_intraday_disclosures, merge_intraday_disclosures)
 from guardrail import fetch_scores  # noqa: E402
 from execution_window import (  # noqa: E402
-    after_account_epoch, execute_plan, load_plan, save_plan)
+    after_account_epoch, execute_plan, load_plan)
 from sell_rules import evaluate_holding  # noqa: E402
 from order_ledger import acceptance_fields, not_submitted_fields, unknown_fields  # noqa: E402
 
@@ -152,12 +169,22 @@ def run_intraday(holdings: list[dict] | None = None,
                  plan: dict | None = None,
                  plan_quotes: dict | None = None,
                  now_time=None,
-                 llm_warnings_path: str | None = None) -> list[dict]:
+                 llm_warnings_path: str | None = None,
+                 intraday_disclosures: dict | None = None,
+                 corp_code_map: dict | None = None,
+                 dart_fetch_rows=None) -> list[dict]:
     """장중 감시 1회. 보유 종목별 기록 목록을 반환하고 JSONL에 추가한다.
 
     holdings/scores/disclosures/prices를 주입하면 네트워크 없이
     테스트할 수 있다. 실제 실행에서는 잔고(kt00018), risk_scores
-    최신 스냅샷, 최근 credit_events, 현재가(ka10001)를 조회한다.
+    최신 스냅샷, 최근 credit_events, 현재가(ka10001)를 조회하고,
+    보유·계획 종목의 당일 공시를 OpenDART list.json으로 직접
+    조회해 합친다(credit_events는 매일 06:00 KST 1회만 갱신).
+    intraday_disclosures(직접 조회 결과)나 corp_code_map+
+    dart_fetch_rows(목 조회 함수)를 주입하면 그 경로도 네트워크
+    없이 테스트할 수 있다. 주입이 없으면 환경변수 DART_API_KEY로
+    실제 조회하며, 키가 없거나 조회에 실패하면 당일 공시 미확인으로
+    기록하고 계획 매수를 fail-closed로 막는다.
     조회가 실패한 종목은 매도하지 않고 실패 사유를 기록한다.
     execute=True일 때만 긴급 트리거 종목에 모의 매도 주문을 넣는다.
     오늘 계획 파일이 있으면 실행 창 매수 판정 기록(record_type=
@@ -237,6 +264,27 @@ def run_intraday(holdings: list[dict] | None = None,
                 data_errors.setdefault(c, f"공시 조회 실패: {e}")
             disclosures = {}
     disclosures = disclosures or {}
+    # 당일 공시 직접 조회: credit_events(06:00 1회 갱신)에 아직 없는
+    # 오늘 공시를 보유·계획 종목에 대해 OpenDART list.json으로 확인해
+    # 합친다. 미확인 종목은 아래 실행 창에서 매수가 차단된다.
+    if intraday_disclosures is None:
+        intraday_disclosures = check_intraday_disclosures(
+            watch_codes, corp_code_map=corp_code_map, today=today,
+            fetch_rows=dart_fetch_rows)
+    else:
+        # 주입 결과에 없는 종목은 확인한 것으로 치지 않는다.
+        for code in watch_codes:
+            intraday_disclosures.setdefault(code, {
+                "status": "unverified", "checked": False,
+                "corp_code": None, "raw_count": None, "events": [],
+                "error": "장중 직접 조회 결과 없음: 당일 공시 미확인",
+                "date": run_date})
+    disclosures = merge_intraday_disclosures(
+        disclosures, intraday_disclosures, today=today)
+    disclosure_unverified = {
+        code: (check.get("error") or "당일 공시 미확인")
+        for code, check in intraday_disclosures.items()
+        if check.get("status") != "checked"}
     if llm_warnings_path and disclosures:
         disclosures = apply_llm_warnings_file(
             disclosures, llm_warnings_path, today=today)
@@ -290,6 +338,14 @@ def run_intraday(holdings: list[dict] | None = None,
             "alert": sell_plan.get("alert", False),
             "alert_reasons": sell_plan.get("alert_reasons", []),
             "disclosure_events": (disclosure or {}).get("events", []),
+            "intraday_disclosure_status": (disclosure or {}).get(
+                "intraday_disclosure_status"),
+            "intraday_disclosure_error": (disclosure or {}).get(
+                "intraday_disclosure_error"),
+            "intraday_disclosure_raw_count": (disclosure or {}).get(
+                "intraday_disclosure_raw_count"),
+            "intraday_disclosure_events": (disclosure or {}).get(
+                "intraday_disclosure_events", []),
             "held_qty": sell_plan.get("held_qty"),
             "current_price": current_price,
             "price_error": price_error,
@@ -313,6 +369,13 @@ def run_intraday(holdings: list[dict] | None = None,
             "sell_error": None,
             "ord_no": None,
         }
+        if record["intraday_disclosure_status"] != "checked":
+            # 미확인만으로 팔지는 않지만, 조용히 통과시키지 않고
+            # 기록에 상태를 남긴다. 계획 매수는 아래에서 차단된다.
+            record["reasons"] = record["reasons"] + [
+                "당일 공시 미확인(장중 OpenDART 직접 조회 실패): "
+                f"{record['intraday_disclosure_error']}"]
+            record["reason"] = " / ".join(record["reasons"])
         if trigger:
             # 매도 가능 수량을 넘기지 않는다(미체결/결제 전 수량 보호).
             tradeable = h.get("tradeable_qty")
@@ -410,16 +473,20 @@ def run_intraday(holdings: list[dict] | None = None,
                     quotes[code] = _quote(client, code)
                 except Exception:
                     quotes[code] = {"price": None, "change_pct": None}
+        # 계획 파일 단위 잠금(log_dir)으로 실행 구간 전체를 감싼다.
+        # 장중 작업과 마감 작업이 겹쳐도 같은 잠금을 공유하므로
+        # 한쪽만 주문하고, 다른 쪽은 plan_lock_unavailable 기록만
+        # 남긴다. 계획 재읽기와 최종 상태 저장도 잠금 안에서
+        # 끝나므로 여기서 사후 저장하지 않는다(낡은 사본이
+        # accepted를 pending으로 되돌리는 것 방지).
         records.extend(execute_plan(
             execution_plan, now_time if now_time is not None
             else datetime.now().time(), quotes=quotes,
             execute=execute, client=client,
             urgent_blocks=urgent_blocks,
+            disclosure_unverified=disclosure_unverified,
             run_date=run_date, run_at=run_at,
-            persist_plan=(lambda p: save_plan(log_dir, p))
-            if log_dir else None))
-        if log_dir:
-            save_plan(log_dir, execution_plan)
+            log_dir=log_dir))
 
     _append_log(log_dir, run_date, records)
     return records

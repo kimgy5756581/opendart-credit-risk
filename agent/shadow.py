@@ -11,6 +11,12 @@
 유형의 남은 위험 예산과 현금으로 계획 금액(확인형 분할 1차)을
 감당할 수 없는 후보는 건너뛰고 다음 순위를 탐색한다. 그래서
 자금·예산이 차는 후반에는 선택 종목 자체가 유형마다 달라진다.
+1주 미만 건너뛰기(클로드 재검수 N4)도 유형마다 따로 판정한다:
+예상 목표 금액의 절반인 1차 금액이 주가보다 작으면 건너뛰고
+같은 출처 다음 순위를 탐색한다. 품질 20 종목은 공격형(2배)
+1차 80,000원이라 주가 50,000원을 살 수 있지만 중립형(1배)
+40,000원·보수형(절반) 20,000원은 못 사므로, 보수형이 가장
+많이 건너뛴다. 건너뛴 사유는 skipped 기록에 남긴다.
 계획도 유형마다 따로 남긴다(logs/shadow-plan-<유형>-YYYYMMDD.json).
 주문 함수는 호출하지 않는다. 체결은 소수점 수량으로
 가정하고 수수료/세금/슬리피지는 반영하지 않으므로, 수익률은 실거래
@@ -213,12 +219,13 @@ def _position_value(positions: dict, prices: dict) -> float:
 
 
 def _candidate_cost(cfg: dict, item: dict,
-                    equity: float) -> tuple[float, int]:
-    """후보 1종목의 위험 예산 사용량과 1차 계획 금액(목표의 절반).
+                    equity: float) -> tuple[float, int, int]:
+    """후보 1종목의 위험 예산 사용량, 1차 계획 금액, 예상 목표 금액.
 
     선택 단계 추정치다. 실제 목표 금액은 선택+보유 전체를 함께
     배분하는 _targets가 정한다. 같은 allocate 규칙을 쓰므로
-    유형 차이는 배수 파생 값에서만 나온다.
+    유형 차이는 배수 파생 값(base_pct/risk_cap)에서만 나온다.
+    1차 계획 금액은 확인형 분할 첫날 금액으로 목표의 절반이다.
     """
     entry = apply_ml_brake(
         [dict(item)], enabled=cfg.get("ml_brake_enabled", True))[0]
@@ -226,27 +233,69 @@ def _candidate_cost(cfg: dict, item: dict,
                      cap_pct=cfg["cap_pct"], risk_cap=cfg["risk_cap"],
                      base_pct=cfg["base_pct"])[0]
     target_krw = int(equity * alloc["weight_pct"] / 100)
-    return float(alloc["budget_used"]), (target_krw + 1) // 2
+    return float(alloc["budget_used"]), (target_krw + 1) // 2, target_krw
 
 
-def select_from_queues_detailed(
+def _item_price(item: dict, prices: dict | None) -> float | None:
+    """선택 판정용 주가: 주입 가격 > 대기열 시장 지표 > 항목 가격."""
+    raw = (prices or {}).get(item["stock_code"])
+    if raw is None:
+        raw = (item.get("market") or {}).get("price")
+    if raw is None:
+        raw = item.get("price_krw", item.get("price"))
+    try:
+        price = abs(float(str(raw).replace(",", "")))
+    except (TypeError, ValueError):
+        return None
+    return price if price > 0 else None
+
+
+def select_from_queues_with_skips(
         cfg: dict, queues: dict, positions: dict,
         banned_codes: set[str], equity: float | None = None,
         cash_krw: float | None = None,
-        held_budget_used: float = 0.0) -> tuple[list[dict], list[str]]:
+        held_budget_used: float = 0.0,
+        prices: dict | None = None) -> tuple[list[dict], list[dict]]:
     """같은 대기열을 같은 순서로 보되 유형 한도로 따로 뽑는다.
 
     고정 틀: 최대 보유 20, 하루 신규 6, 출처당 3, 중복이면 다음
     순위 탐색, 대기열 순서(queue_rank, ML 후순위 반영)는 세 유형
-    동일. 유형 차이는 남은 위험 예산(total_budget - 보유 사용량)과
-    현금뿐이다. 한도를 넘는 후보는 건너뛰고 다음 순위를 탐색하며,
-    건너뛴 종목코드를 함께 반환한다. 자금·예산이 차면 선택이
-    유형마다 달라지는 지점이 여기다.
+    동일. 유형 차이는 배수 파생 값으로 계산한 예상 금액, 남은
+    위험 예산(total_budget - 보유 사용량), 현금뿐이다. 예상
+    1차 금액(목표 절반)이 주가보다 작아 1주도 못 사는 후보(N4)와
+    예산·현금 한도를 넘는 후보는 건너뛰고 같은 출처 다음 순위를
+    탐색하며, 건너뛴 사유 기록(skipped)을 함께 반환한다.
+    주가를 모르면 1주 판정을 할 수 없어 그 사유로는 건너뛰지
+    않는다. 1차 금액이 주가와 같으면 1주를 살 수 있어 선택한다.
     """
     seats = max(0, MAX_HOLDINGS - len(positions))
     capacity = min(seats, MAX_NEW_PER_DAY)
     selected, seen = [], set(positions) | set(banned_codes)
-    skipped_budget: list[str] = []
+    skipped: list[dict] = []
+    skipped_keys: set[tuple[str, str, str]] = set()
+
+    def record_skip(item: dict, source: str, reason_code: str,
+                    reason: str, price: float | None,
+                    target_krw: int, planned: int) -> None:
+        key = (source, item["stock_code"], reason_code)
+        if key in skipped_keys:
+            return
+        skipped_keys.add(key)
+        skipped.append({
+            "stock_code": item["stock_code"],
+            "corp_name": item.get("corp_name"),
+            "candidate_source": source,
+            "queue_rank": item.get("queue_rank"),
+            "quality_score": item.get("quality_score"),
+            "price_krw": int(price) if price else None,
+            "expected_target_amount_krw": target_krw,
+            "expected_first_tranche_krw": planned,
+            "skipped": True,
+            "skip_reason_code": reason_code,
+            "skipped_reason": reason,
+            "reason": reason,
+        })
+
     sources = [s for s in ("liquidity_core", "hidden_gem")
                if (queues or {}).get(s)]
     ordered_by_source = {}
@@ -268,19 +317,49 @@ def select_from_queues_detailed(
                 code = item["stock_code"]
                 if code in seen or item.get("band") not in cfg["allowed_bands"]:
                     continue
+                price = _item_price(item, prices)
                 if equity:
-                    cost, planned = _candidate_cost(cfg, item, equity)
-                    if budget_used + cost > cfg["total_budget"] + 1e-9 \
-                            or (cash_krw is not None
-                                and planned_total + planned > cash_krw):
-                        if code not in skipped_budget:
-                            skipped_budget.append(code)
+                    cost, planned, target_krw = _candidate_cost(
+                        cfg, item, equity)
+                    if price is not None and planned < price:
+                        record_skip(
+                            item, source,
+                            "first_tranche_below_one_share",
+                            f"예상 1차 금액 {planned:,}원이 주가 "
+                            f"{int(price):,}원보다 작아 1주도 살 수 없어 "
+                            f"건너뜀 (예상 목표 {target_krw:,}원, "
+                            f"품질 {item.get('quality_score')}, "
+                            f"{cfg.get('label', '')} 배수 "
+                            f"{cfg.get('budget_multiplier')})",
+                            price, target_krw, planned)
+                        continue
+                    if budget_used + cost > cfg["total_budget"] + 1e-9:
+                        record_skip(
+                            item, source, "skipped_budget",
+                            f"남은 위험 예산으로 감당할 수 없어 건너뜀 "
+                            f"(사용 예정 {budget_used + cost:.2f} > "
+                            f"총예산 {cfg['total_budget']})",
+                            price, target_krw, planned)
+                        continue
+                    if cash_krw is not None \
+                            and planned_total + planned > cash_krw:
+                        record_skip(
+                            item, source, "skipped_cash",
+                            f"남은 현금으로 1차 금액을 감당할 수 없어 "
+                            f"건너뜀 (계획 합계 "
+                            f"{planned_total + planned:,}원 > 현금 "
+                            f"{int(cash_krw):,}원)",
+                            price, target_krw, planned)
                         continue
                 else:
-                    cost, planned = 0.0, 0
+                    cost, planned, target_krw = 0.0, 0, 0
                 chosen = dict(item)
                 chosen["candidate_source"] = source
                 chosen["shadow_selected"] = True
+                if equity:
+                    chosen["expected_target_amount_krw"] = target_krw
+                    chosen["expected_first_tranche_krw"] = planned
+                    chosen["price_krw"] = int(price) if price else None
                 selected.append(chosen)
                 seen.add(code)
                 taken_by_source[source] += 1
@@ -290,6 +369,22 @@ def select_from_queues_detailed(
                 break
         if not progressed:
             break
+    return selected, skipped
+
+
+def select_from_queues_detailed(
+        cfg: dict, queues: dict, positions: dict,
+        banned_codes: set[str], **kwargs) -> tuple[list[dict], list[str]]:
+    """선택 목록과 예산·현금 사유로 건너뛴 종목코드 목록을 반환한다.
+
+    1주 미만 사유는 예산 사유가 아니므로 이 목록에 넣지 않는다.
+    사유 기록 전체는 select_from_queues_with_skips가 반환한다.
+    """
+    selected, skipped = select_from_queues_with_skips(
+        cfg, queues, positions, banned_codes, **kwargs)
+    skipped_budget = list(dict.fromkeys(
+        r["stock_code"] for r in skipped
+        if r["skip_reason_code"] in ("skipped_budget", "skipped_cash")))
     return selected, skipped_budget
 
 
@@ -371,7 +466,8 @@ def _run_profile(name: str, cfg: dict, profile: dict,
                  prices: dict, banned_codes: set[str],
                  run_date: str, run_at: str,
                  selected: list[dict] | None = None,
-                 skipped_budget_codes: list[str] | None = None) -> dict:
+                 skipped_budget_codes: list[str] | None = None,
+                 skipped_records: list[dict] | None = None) -> dict:
     positions = profile.setdefault("positions", {})
     initial = float(profile.get("initial_capital_krw") or 0)
     last_equity = float(profile.get("last_equity_krw") or initial)
@@ -407,6 +503,11 @@ def _run_profile(name: str, cfg: dict, profile: dict,
                   if s.get("candidate_source") == src]
             for src in ("liquidity_core", "hidden_gem")},
         "skipped_budget_codes": list(skipped_budget_codes or []),
+        "skipped": list(skipped_records or []),
+        "skipped_one_share_codes": [
+            r["stock_code"] for r in (skipped_records or [])
+            if r.get("skip_reason_code")
+            == "first_tranche_below_one_share"],
         "initial_capital_krw": int(initial),
     }
 
@@ -561,6 +662,9 @@ def build_shadow_plan(record: dict, selected: list[dict] | None,
         "selected_codes": record.get("selected_codes") or [],
         "selected_by_source": record.get("selected_by_source") or {},
         "skipped_budget_codes": record.get("skipped_budget_codes") or [],
+        "skipped": record.get("skipped") or [],
+        "skipped_one_share_codes":
+            record.get("skipped_one_share_codes") or [],
         "items": items,
         "held_items": held_items,
         "target_total_krw": sum(i["target_amount_krw"] or 0 for i in items),
@@ -629,20 +733,27 @@ def run_shadow(pass_items: list[dict],
                     total_budget=1e18, cap_pct=cfg["cap_pct"],
                     risk_cap=cfg["risk_cap"],
                     base_pct=cfg["base_pct"])) if held_eligible else 0.0
-            selected, skipped = select_from_queues_detailed(
+            selected, skipped_records = select_from_queues_with_skips(
                 cfg, queues, positions, banned,
                 equity=equity_before,
                 cash_krw=float(profile_state.get("cash_krw") or 0),
-                held_budget_used=held_budget_used)
+                held_budget_used=held_budget_used,
+                prices=clean)
+            skipped = list(dict.fromkeys(
+                r["stock_code"] for r in skipped_records
+                if r["skip_reason_code"]
+                in ("skipped_budget", "skipped_cash")))
             pool = selected + [p for p in held_items
                                if p["stock_code"] not in
                                {s["stock_code"] for s in selected}]
         else:
-            selected, skipped, pool = None, [], pass_items
+            selected, skipped, skipped_records, pool = \
+                None, [], [], pass_items
         record = _run_profile(
             name, cfg, profile_state, pool, short_term_results or {},
             clean, banned, run_date, run_at, selected=selected,
-            skipped_budget_codes=skipped)
+            skipped_budget_codes=skipped,
+            skipped_records=skipped_records)
         # 계획은 유형마다 따로 남긴다. 중복 실행이면 기존 계획을
         # 덮지 않고 파일 이름만 기록에 붙인다.
         plan_name = shadow_plan_filename(name, run_date)

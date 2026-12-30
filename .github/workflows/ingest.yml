@@ -29,7 +29,12 @@ jobs:
         run: |
           python scripts/apply_migration.py
           python scripts/score_companies.py
-      - name: Train ML brake scores
+      # 클로드 재검수 N3: 실험 기간 모델 고정. 매일 재학습하지 않고
+      # 고정 산출물(agent/models/ml_brake_frozen.pkl)로 채점만 한다.
+      # 재학습은 사람이 --retrain을 명시해 실행할 때만 일어난다.
+      # 고정 파일이 없으면 스크립트가 재학습으로 대체하지 않고
+      # frozen_model_missing 상태만 남기고 끝난다(브레이크 없음).
+      - name: Score ML brake (frozen model, no retrain)
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
-        run: python scripts/train_ml_brake.py
+        run: python scripts/train_ml_brake.py --score-frozen

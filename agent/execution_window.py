@@ -27,13 +27,24 @@ daily_run은 판단만 내려 계획 파일(logs/plan-YYYYMMDD.json)로 남기�
   계획 파일에 먼저 저장한다. 주문 후 저장 전에 중단돼도 파일에는
   ordering이 남아 다시 주문하지 않는다. 주문 결과가 불확실하면
   (예외/거부) ordering으로 남겨 중복 주문보다 미실행을 택한다.
+  ordering 선저장은 순차 실행에서만 유효하므로, 실행 구간 전체를
+  계획 파일 단위 프로세스 간 잠금(plan-YYYYMMDD.json.lock)으로
+  감싼다. 장중 작업과 마감 작업이 겹치면 먼저 잠근 쪽만 실행하고,
+  잠금을 못 얻은 쪽은 주문하지 않고 사유 기록만 남긴다
+  (fail-closed). 잠금 안에서 계획 파일을 다시 읽으므로, 잠금 전에
+  읽은 낡은 pending 사본으로 중복 주문하지 않는다. 최종 상태
+  저장도 잠금 해제 전에 끝낸다.
 
 장중 실행 조건(사전 고정, 운영 중 바꾸지 않는다):
 - 10:00 전: 대기(WAIT). 장 초반 변동성 구간을 피한다.
 - 안전 게이트: 당일 등락 -5% 이하 급락 또는 +7% 이상 급등,
   아침 이후 새 공시로 인한 긴급 차단(critical/distress 전환,
   severity 3 신규 공시), 현재가/등락률 조회 실패 중 하나라도
-  있으면 실행하지 않는다.
+  있으면 실행하지 않는다. 당일 공시는 credit_events(매일 06:00
+  KST 1회 갱신)가 아니라 장중 OpenDART list.json 직접 조회로
+  확인한다(disclosure_check.check_intraday_disclosures). 키가
+  없거나 조회에 실패해 당일 공시를 확인하지 못하면 대기하고,
+  15:00 강제 실행 시각에도 미확인이면 건너뛴다(fail-closed).
 - 10:00~15:00: 안전 게이트를 통과하면 실행. 게이트에 걸리면
   대기한다(회복하면 같은 날 실행 가능).
 - 15:00~15:20: 미실행 계획을 강제 실행하되, 안전 게이트는
@@ -47,6 +58,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
+import time as _time
+from contextlib import contextmanager
 from datetime import datetime, time
 
 from kiwoom_client import allocatable_cash_from_detail  # noqa: E402
@@ -104,8 +118,41 @@ _INELIGIBLE_STATUSES = {
 }
 
 
-def _checksum(plan_date: str, items: list[dict]) -> str:
-    """계획 핵심 필드 체크섬. 상태(status) 변경은 포함하지 않는다."""
+_CHECKSUM_ITEM_FIELDS = (
+    "stock_code", "corp_name", "band", "weight_pct",
+    "target_amount_krw", "planned_amount_krw", "remaining_after_krw",
+    "tranche", "first_date", "known_sev3_rcept_nos",
+    "known_disclosure_rcept_nos", "staged_cancelled_krw",
+    "staged_limit_reason", "cash_capped",
+)
+
+
+def _checksum(plan_date: str, items: list[dict],
+              cancelled_staged: list[dict] | None = None,
+              window: dict | None = None,
+              created_at: str | None = None) -> str:
+    """계획 핵심 필드 체크섬(v2). 상태(status) 변경은 포함하지 않는다.
+
+    금액·종목만이 아니라 분할 나머지(remaining_after_krw), 아침에
+    이미 알던 공시 목록(장중 긴급 차단을 우회할 수 있는 필드),
+    취소된 분할, 실행 창, 생성 시각(계정 초기화 판정 입력)까지
+    덮는다. ordering/accepted 같은 실행 상태 필드는 제외한다.
+    """
+    canonical = json.dumps(
+        {"version": 2, "plan_date": plan_date, "created_at": created_at,
+         "window": window,
+         "items": [{k: item.get(k) for k in _CHECKSUM_ITEM_FIELDS}
+                   for item in items],
+         "cancelled_staged": [
+             {k: c.get(k) for k in (
+                 "stock_code", "remaining_amount_krw", "reason")}
+             for c in (cancelled_staged or [])]},
+        ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _checksum_v1(plan_date: str, items: list[dict]) -> str:
+    """2026-12-30 이전 계획 파일의 옛 체크섬(전이 기간 읽기 전용)."""
     canonical = json.dumps(
         {"plan_date": plan_date,
          "items": [{k: item.get(k) for k in (
@@ -116,11 +163,22 @@ def _checksum(plan_date: str, items: list[dict]) -> str:
 
 
 def verify_plan(plan: dict) -> bool:
-    """계획 파일 무결성. 금액 수정/종목 추가 시 False."""
+    """계획 파일 무결성. 금액 수정/종목 추가/공시 목록 수정 시 False.
+
+    새 계획은 v2 체크섬만 맞고, 옛 계획 파일은 v1으로도 통과한다
+    (전이 기간: 오늘 만든 계획의 분할 나머지가 내일 살아남아야
+    한다). v2로 만든 계획을 고치면 v1 값과도 어긋나 거부된다.
+    """
     if not isinstance(plan, dict) or not plan.get("checksum"):
         return False
-    return plan["checksum"] == _checksum(plan.get("plan_date"),
-                                          plan.get("items") or [])
+    items = plan.get("items") or []
+    if plan["checksum"] == _checksum(
+            plan.get("plan_date"), items,
+            cancelled_staged=plan.get("cancelled_staged"),
+            window=plan.get("window"),
+            created_at=plan.get("created_at")):
+        return True
+    return plan["checksum"] == _checksum_v1(plan.get("plan_date"), items)
 
 
 def _known_sev3(record: dict) -> list[str]:
@@ -274,7 +332,9 @@ def build_plan(decision_records: list[dict], plan_date: str,
         "items": items,
         "cancelled_staged": cancelled,
     }
-    plan["checksum"] = _checksum(plan_date, items)
+    plan["checksum"] = _checksum(
+        plan_date, items, cancelled_staged=cancelled,
+        window=plan["window"], created_at=plan["created_at"])
     return plan
 
 
@@ -307,6 +367,96 @@ def load_plan(log_dir: str | None, plan_date: str) -> dict | None:
         return None
 
 
+class PlanLockUnavailable(RuntimeError):
+    """계획 잠금을 얻지 못함. 주문하지 않고 기록만 남긴다(fail-closed)."""
+
+
+def plan_lock_path(log_dir: str, plan_date: str) -> str:
+    """계획 파일 단위 잠금 파일 경로. 같은 계획이면 작업 종류와
+    무관하게 같은 잠금을 공유한다(장중/마감 작업 겹침 방지)."""
+    return plan_path(log_dir, plan_date) + ".lock"
+
+
+@contextmanager
+def _file_lock(path: str, timeout: float = 0.0):
+    """프로세스 간 배타 잠금. Windows는 msvcrt, 그 외는 fcntl.
+
+    O_CREAT|O_EXCL 잠금 파일과 달리 OS 잠금은 프로세스가 죽으면
+    자동 해제돼 stale 잠금 파일 처리가 필요 없다. 잠금 파일 자체는
+    지우지 않는다. 지우면 지운 쪽과 새로 만든 쪽이 서로 다른
+    파일에 잠금을 걸어 배제가 깨진다. timeout=0이면 한 번만
+    시도하고 실패 시 PlanLockUnavailable을 던진다. 재진입 불가:
+    같은 프로세스에서 같은 잠금을 다시 잡으려 해도 실패한다.
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR
+                 | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    deadline = _time.monotonic() + max(0.0, timeout)
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    if os.fstat(fd).st_size == 0:
+                        os.write(fd, b"\0")  # 잠글 바이트를 만든다
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                remaining = deadline - _time.monotonic()
+                if remaining <= 0:
+                    raise PlanLockUnavailable(
+                        f"계획 잠금 획득 실패({path}): {e}") from e
+                _time.sleep(min(0.05, remaining))
+        try:
+            yield path
+        finally:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass  # fd를 닫으면 OS가 해제한다
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def plan_file_lock(log_dir: str, plan_date: str, timeout: float = 0.0):
+    """계획 파일(plan-YYYYMMDD.json) 단위 프로세스 간 잠금."""
+    with _file_lock(plan_lock_path(log_dir, plan_date),
+                    timeout=timeout) as path:
+        yield path
+
+
+def _memory_plan_lock_path(plan: dict) -> str:
+    """계획 파일 없이 메모리로만 호출될 때의 잠금 경로.
+
+    실제 운영 호출부(intraday_check)는 log_dir를 넘겨 계획 파일
+    단위 잠금을 쓴다. 파일이 없는 호출(테스트 등)도 같은 계획
+    내용이면 같은 잠금을 공유하게 체크섬으로 키를 만든다. 다만
+    공유 파일 상태가 없어 순차 실행의 낡은 사본까지는 막지
+    못하므로, 실제 주문 경로는 반드시 log_dir를 넘겨야 한다.
+    """
+    key = json.dumps(
+        {"plan_date": plan.get("plan_date"),
+         "checksum": plan.get("checksum"),
+         "items": [{k: i.get(k) for k in (
+             "stock_code", "planned_amount_krw", "tranche")}
+             for i in plan.get("items") or []]},
+        ensure_ascii=False, sort_keys=True)
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return os.path.join(tempfile.gettempdir(),
+                        f"opendart-plan-{digest}.lock")
+
+
 def load_staged_state(log_dir: str | None, before_date: str) -> dict:
     """과거 계획 파일에서 분할 나머지가 남은 종목을 읽는다.
 
@@ -328,6 +478,8 @@ def load_staged_state(log_dir: str | None, before_date: str) -> dict:
             continue
         if str(plan.get("plan_date") or "") >= before_date:
             continue
+        if not verify_plan(plan):
+            continue  # 체크섬이 어긋난 계획은 나머지를 만들지 않는다
         if not after_account_epoch(plan.get("created_at"),
                                    plan.get("plan_date")):
             continue  # 초기화 전 옛 계좌 계획은 나머지를 만들지 않는다
@@ -367,7 +519,8 @@ def _parse_time(value) -> time:
 def evaluate_item(item: dict, now, quote: dict | None = None,
                   urgent_block_reason: str | None = None,
                   down_pct: float = SAFETY_GATE_DOWN_PCT,
-                  up_pct: float = SAFETY_GATE_UP_PCT) -> dict:
+                  up_pct: float = SAFETY_GATE_UP_PCT,
+                  disclosure_unverified_reason: str | None = None) -> dict:
     """계획 항목 하나의 장중 판정: EXECUTE / WAIT / SKIP만 낸다.
 
     quote: {price, change_pct} 현재가와 전일 대비 등락률(%).
@@ -378,6 +531,10 @@ def evaluate_item(item: dict, now, quote: dict | None = None,
     down_pct/up_pct는 그림자 실험이 같은 판정 로직으로 다른
     임계값을 재생하기 위한 인자다. 기본값이 실주문 규칙이며,
     실주문 경로는 이 인자를 넘기지 않는다.
+    disclosure_unverified_reason: 장중 OpenDART 직접 조회로 당일
+    공시를 확인하지 못한 사유. 있으면 실행하지 않는다. 강제
+    실행 시각 전에는 다음 장중 점검에서 다시 확인할 수 있게
+    대기하고, 강제 실행 시각 이후에도 미확인이면 건너뛴다.
     """
     now_t = _parse_time(now)
     if item.get("status") != "pending":
@@ -386,6 +543,19 @@ def evaluate_item(item: dict, now, quote: dict | None = None,
     if urgent_block_reason:
         return {"action": "SKIP", "reason_code": "urgent_block",
                 "reasons": [f"장중 긴급 차단으로 건너뜀: {urgent_block_reason}"]}
+    if disclosure_unverified_reason:
+        if now_t > WINDOW_END:
+            return {"action": "SKIP", "reason_code": "window_expired",
+                    "reasons": [f"실행 창 종료({WINDOW_END:%H:%M}) 후라 계획 만료"]}
+        if now_t >= FORCE_AT:
+            return {"action": "SKIP",
+                    "reason_code": "disclosure_unverified_at_force",
+                    "reasons": [f"당일 공시 미확인으로 강제 실행에서도 건너뜀"
+                                f"(fail-closed): {disclosure_unverified_reason}"]}
+        return {"action": "WAIT", "reason_code": "disclosure_unverified",
+                "reasons": [f"당일 공시 미확인으로 매수 차단, 다음 장중 점검에서 "
+                            f"재확인 대기(fail-closed): "
+                            f"{disclosure_unverified_reason}"]}
     if now_t < WINDOW_START:
         return {"action": "WAIT", "reason_code": "before_window",
                 "reasons": [f"실행 창({WINDOW_START:%H:%M}~{WINDOW_END:%H:%M}) "
@@ -428,7 +598,8 @@ def evaluate_item(item: dict, now, quote: dict | None = None,
 
 
 def gate_shadow_verdicts(item: dict, now, quote: dict | None = None,
-                         urgent_block_reason: str | None = None) -> dict:
+                         urgent_block_reason: str | None = None,
+                         disclosure_unverified_reason: str | None = None) -> dict:
     """그림자 조합 9개의 가상 판정(기록 전용, 주문에 영향 없음).
 
     실제 항목이 이미 실행/건너뜀 상태여도 pending으로 놓고
@@ -444,7 +615,9 @@ def gate_shadow_verdicts(item: dict, now, quote: dict | None = None,
     for down in GATE_SHADOW_DOWN_PCTS:
         for up in GATE_SHADOW_UP_PCTS:
             v = evaluate_item(probe, now, quote, urgent_block_reason,
-                              down_pct=down, up_pct=up)
+                              down_pct=down, up_pct=up,
+                              disclosure_unverified_reason=(
+                                  disclosure_unverified_reason))
             combos.append({
                 "down_pct": down,
                 "up_pct": up,
@@ -458,24 +631,29 @@ def gate_shadow_verdicts(item: dict, now, quote: dict | None = None,
     return {"version": GATE_SHADOW_VERSION, "combos": combos}
 
 
-def execute_plan(plan: dict, now, quotes: dict | None = None,
-                 execute: bool = False, client=None,
-                 urgent_blocks: dict | None = None,
-                 run_date: str | None = None,
-                 run_at: str | None = None,
-                 available_cash_krw: int | None = None,
-                 persist_plan=None) -> list[dict]:
-    """계획을 장중 판정해 실행/대기/건너뛰기 기록을 반환한다.
+def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
+                         execute: bool = False, client=None,
+                         urgent_blocks: dict | None = None,
+                         run_date: str | None = None,
+                         run_at: str | None = None,
+                         available_cash_krw: int | None = None,
+                         persist_plan=None,
+                         disclosure_unverified: dict | None = None
+                         ) -> list[dict]:
+    """잠금을 잡은 상태에서만 부르는 실행 본체(execute_plan 참조).
 
-    plan 항목 상태는 제자리에서 갱신된다(executed/skipped).
+    plan 항목 상태는 제자리에서 갱신된다(accepted/skipped 등).
     금액은 계획 금액을 넘기지 않고, 계획에 없는 종목은 만들지
     않으며, 체크섬이 어긋나면 전체를 거부한다. dry-run에서는
     주문하지 않고 상태도 바꾸지 않아 이후 실제 실행이 가능하다.
     persist_plan(plan) 콜백이 있으면 주문 전에 ordering 상태를
     먼저 저장한다. 저장에 실패하면 주문하지 않는다(fail-closed).
+    disclosure_unverified: {종목코드: 사유} 당일 공시를 장중 직접
+    조회로 확인하지 못한 종목. 해당 계획은 실행하지 않는다.
     """
     quotes = quotes or {}
     urgent_blocks = urgent_blocks or {}
+    disclosure_unverified = disclosure_unverified or {}
     run_date = run_date or plan.get("plan_date")
     run_at = run_at or datetime.now().astimezone().isoformat(timespec="seconds")
     if execute:
@@ -526,6 +704,7 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
             "order_status": None,
             "order_error": None,
             "ord_no": None,
+            "disclosure_unverified_reason": disclosure_unverified.get(code),
         }
         if not plan_ok:
             verdict = {"action": "SKIP", "reason_code": "plan_tampered",
@@ -539,8 +718,9 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
                        "reasons": [f"계획 날짜({plan.get('plan_date')})와 "
                                    f"실행 날짜({run_date})가 달라 만료"]}
         else:
-            verdict = evaluate_item(item, now, quotes.get(code),
-                                    urgent_blocks.get(code))
+            verdict = evaluate_item(
+                item, now, quotes.get(code), urgent_blocks.get(code),
+                disclosure_unverified_reason=disclosure_unverified.get(code))
         record.update(action=verdict["action"],
                       reason_code=verdict["reason_code"],
                       reasons=verdict["reasons"],
@@ -550,7 +730,8 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
         # 계획 무결성/날짜/초기화 검사를 통과한 경우에만 남긴다.
         if plan_ok and date_ok and epoch_ok:
             record["gate_shadow"] = gate_shadow_verdicts(
-                item, now, quotes.get(code), urgent_blocks.get(code))
+                item, now, quotes.get(code), urgent_blocks.get(code),
+                disclosure_unverified_reason=disclosure_unverified.get(code))
 
         if verdict["action"] == "WAIT":
             record["order_status"] = "waiting"
@@ -644,3 +825,150 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
                     record["order_error"] = str(e)
         records.append(record)
     return records
+
+
+def _blocked_records(plan: dict, quotes: dict, run_date, run_at,
+                     reason_code: str, reason: str,
+                     disclosure_unverified: dict | None = None
+                     ) -> list[dict]:
+    """잠금/계획 파일 문제로 실행 자체를 막을 때의 항목별 기록.
+
+    주문하지 않고 항목 상태도 바꾸지 않는다. pending은 그대로
+    남아 다음 작업이 다시 시도할 수 있다(fail-closed).
+    """
+    disclosure_unverified = disclosure_unverified or {}
+    records = []
+    for item in plan.get("items") or []:
+        code = item.get("stock_code")
+        records.append({
+            "record_type": "execution",
+            "date": run_date,
+            "run_at": run_at,
+            "plan_date": plan.get("plan_date"),
+            "stock_code": code,
+            "corp_name": item.get("corp_name"),
+            "band": item.get("band"),
+            "tranche": item.get("tranche"),
+            "target_amount_krw": item.get("target_amount_krw"),
+            "planned_amount_krw": item.get("planned_amount_krw"),
+            "remaining_after_krw": item.get("remaining_after_krw"),
+            "action": "SKIP",
+            "reason_code": reason_code,
+            "reasons": [reason],
+            "reason": reason,
+            "current_price": (quotes.get(code) or {}).get("price"),
+            "change_pct": (quotes.get(code) or {}).get("change_pct"),
+            "order_qty": None,
+            "ordered": False,
+            **not_submitted_fields("buy"),
+            "order_status": reason_code,
+            "order_error": reason,
+            "ord_no": None,
+            "disclosure_unverified_reason":
+                disclosure_unverified.get(code),
+        })
+    return records
+
+
+def execute_plan(plan: dict, now, quotes: dict | None = None,
+                 execute: bool = False, client=None,
+                 urgent_blocks: dict | None = None,
+                 run_date: str | None = None,
+                 run_at: str | None = None,
+                 available_cash_krw: int | None = None,
+                 persist_plan=None,
+                 disclosure_unverified: dict | None = None,
+                 log_dir: str | None = None) -> list[dict]:
+    """계획을 장중 판정해 실행/대기/건너뛰기 기록을 반환한다.
+
+    실행 구간 전체(판정, ordering 선저장, 주문, 최종 상태 저장)를
+    계획 파일 단위 프로세스 간 잠금으로 감싼다. 장중 작업과 마감
+    작업이 겹쳐도 먼저 잠근 쪽만 실행하고, 잠금을 못 얻은 쪽은
+    주문하지 않고 plan_lock_unavailable 기록만 남긴다(fail-closed,
+    항목은 pending으로 남아 다음 작업이 재시도한다).
+
+    log_dir를 주면 잠금은 logs/plan-YYYYMMDD.json.lock이고, 잠금
+    안에서 계획 파일을 다시 읽어 그 상태로 실행한다. 잠금 전에
+    읽은 낡은 pending 사본이 있어도 이미 ordering/accepted인
+    항목을 다시 주문하지 않는다. 최종 상태도 잠금 해제 전에
+    저장하므로 호출부가 잠금 밖에서 사후 저장해 accepted를 낡은
+    pending으로 되돌리는 일이 없다. 계획 파일이 없거나 깨졌으면
+    메모리 사본으로 되살리지 않고 plan_file_unavailable로 막는다.
+    실제 주문 경로는 반드시 log_dir를 넘겨야 한다. log_dir가
+    없으면(테스트 등 메모리 호출) 같은 계획 내용끼리만 잠금을
+    공유하고 파일 상태 재읽기는 없다.
+    """
+    quotes = quotes or {}
+    run_date = run_date or plan.get("plan_date")
+    run_at = run_at or datetime.now().astimezone() \
+        .isoformat(timespec="seconds")
+    if execute:
+        if client is None:
+            raise RuntimeError("--execute에는 키움 클라이언트가 필요합니다.")
+        if not getattr(client, "mock", False):
+            raise RuntimeError(
+                "실계좌 주문은 비활성화되어 있습니다(모의투자만 허용).")
+
+    def run_locked(persist):
+        return _execute_plan_locked(
+            plan, now, quotes=quotes, execute=execute, client=client,
+            urgent_blocks=urgent_blocks, run_date=run_date,
+            run_at=run_at, available_cash_krw=available_cash_krw,
+            persist_plan=persist,
+            disclosure_unverified=disclosure_unverified)
+
+    if not log_dir:
+        try:
+            with _file_lock(_memory_plan_lock_path(plan)):
+                return run_locked(persist_plan)
+        except PlanLockUnavailable as e:
+            return _blocked_records(
+                plan, quotes, run_date, run_at, "plan_lock_unavailable",
+                "다른 작업이 같은 계획을 실행 중이라 주문하지 않음"
+                f"(fail-closed): {e}", disclosure_unverified)
+
+    try:
+        with plan_file_lock(log_dir, plan.get("plan_date") or run_date):
+            fresh = load_plan(log_dir, plan.get("plan_date")) \
+                if plan.get("plan_date") else None
+            if fresh is None:
+                return _blocked_records(
+                    plan, quotes, run_date, run_at,
+                    "plan_file_unavailable",
+                    "계획 파일을 잠금 안에서 다시 읽지 못해 주문하지 "
+                    "않음(fail-closed, 메모리 사본으로 되살리지 않음)",
+                    disclosure_unverified)
+            if fresh.get("checksum") != plan.get("checksum"):
+                # 호출부가 시세/긴급 차단을 계산한 뒤 계획이 다시
+                # 쓰였다. 평가하지 않은 새 항목을 실행하지 않고
+                # 다음 작업이 새 계획으로 재평가하게 막는다.
+                # 상태(status)만 바뀐 경우 체크섬은 같아 통과한다.
+                plan.clear()
+                plan.update(fresh)
+                return _blocked_records(
+                    plan, quotes, run_date, run_at, "plan_changed",
+                    "평가한 계획과 파일 계획이 달라(재작성됨) 주문하지 "
+                    "않음(fail-closed, 다음 작업에서 재평가)",
+                    disclosure_unverified)
+            # 호출부가 들고 있는 dict를 파일 최신 상태로 교체한다.
+            plan.clear()
+            plan.update(fresh)
+            persist = persist_plan or (lambda p: save_plan(log_dir, p))
+            records = run_locked(persist)
+            try:
+                persist(plan)  # 최종 상태 저장까지 잠금 안에서 끝낸다
+            except Exception as e:
+                # ordering 선저장이 이미 중복 주문을 막고 있다.
+                # 기록을 잃지 않게 사유만 붙여 반환한다.
+                for r in records:
+                    r["plan_persist_error"] = str(e)
+                    r["reasons"] = (r.get("reasons") or []) + [
+                        "계획 최종 상태 저장 실패로 파일 상태가 이전 "
+                        f"상태로 남음: {e}"]
+                    r["reason"] = " / ".join(r["reasons"])
+            return records
+    except PlanLockUnavailable as e:
+        return _blocked_records(
+            plan, quotes, run_date, run_at, "plan_lock_unavailable",
+            "다른 작업이 같은 계획을 실행 중이라 주문하지 않음"
+            f"(fail-closed): {e}", disclosure_unverified)

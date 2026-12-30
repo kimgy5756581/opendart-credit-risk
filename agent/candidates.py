@@ -33,6 +33,18 @@ risk_budget의 위험 예산이 정한다. 결측 백분위는 50으로 둔다.
 않는다(오래된 점수로 사지 않는다).
 자리가 1개뿐이면 날짜 홀짝으로 출처 우선순위를 번갈아 적용해
 한 출처가 자리를 독점하지 않게 한다.
+1주 미만 건너뛰기(클로드 재검수 N4): 품질 배수 (품질/50)² 때문에
+품질 20 종목은 중립형(배수 1) 목표가 0.8%(80,000원), 확인형
+분할 1차는 절반인 40,000원이라 주가 50,000원이면 1주도 못 산다.
+그런 후보를 선택하면 출처 쿼터만 쓰고 다음 날 같은 종목이 다시
+뽑힌다. 그래서 선택 단계에서 예상 목표 금액(단일 종목 allocate
+추정치)의 절반인 1차 금액이 주가보다 작은 후보는 건너뛰고 같은
+출처 다음 순위를 탐색하며, 건너뛴 사유를 skipped 기록에 남긴다.
+본체 선택은 중립형 기준이고, 공격형(2배)/보수형(절반)은
+shadow.select_from_queues_with_skips가 각자 배수 파생 값으로
+같은 판정을 따로 한다. 대기열 자체에서는 빼지 않으므로 공격형은
+중립형이 건너뛴 종목을 자기 금액으로 다시 뽑을 수 있다.
+상한 5%는 목표가 아니라는 원칙과 하루 신규 6/출처당 3은 그대로다.
 """
 from __future__ import annotations
 
@@ -43,18 +55,20 @@ import urllib.parse
 from collections import Counter
 from datetime import date
 
-from config import (MAX_HOLDINGS, MAX_NEW_PER_DAY,
+from config import (CAPITAL_KRW, MAIN_BASE_PCT, MAIN_CAP_PCT,
+                    MAIN_RISK_CAP_PCT, MAX_HOLDINGS, MAX_NEW_PER_DAY,
                     MAX_NEW_PER_SOURCE, MAX_PRICE_KRW,
                     MIN_AVG_TRADING_VALUE_20D_KRW)
 from guardrail import DEFAULT_SUPABASE_URL, _get
-from ml_brake import annotate_ml_brake
+from ml_brake import annotate_ml_brake, apply_ml_brake
+from risk_budget import allocate
 from short_term import evaluate as evaluate_short_term
 from short_term import indicators as short_term_indicators
 
 RULE_VERSION = "candidate-funnel-v4-20261230-new6"
 # 하루 신규 6종목(출처별 3종목)은 config.py가 단일 출처다.
 # 옛 2종목은 "점진적으로 계획하고 사라"는 지시를 천천히 사라는
-# 뜻으로 잘못 바꾼 값이라 폐기했다. 20일 실험에서는 자리 충전이
+# 뜻으로 잘못 바꾼 값이라 폐기했다. 자체 사전 운영 약 20일 실험에서는 자리 충전이
 # 11일 걸리면 절반 기간이 현금이라 측정이 흐려진다(클로드 상담).
 # 대기열/씨앗/감시/배치 크기는 계산량 상한용 고정값이라
 # 근거가 없다. 대기열이 하루 선택(출처별 3종목)보다 충분히
@@ -331,6 +345,56 @@ def _source_priority(run_date: str | date | None) -> tuple[str, str]:
     return tuple(reversed(BUY_SOURCES))
 
 
+def expected_amounts(item: dict, capital_krw: float) -> tuple[int, int]:
+    """중립형(배수 1) 예상 목표 금액과 확인형 분할 1차 금액(절반).
+
+    선택 단계 추정치다. 실제 목표는 선택+보유 전체를 함께 배분하는
+    daily_run allocate가 정하지만, 같은 allocate 규칙(품질 배수,
+    구간 위험량, ML 브레이크 경고, 상한 5%)을 단일 종목에 적용하므로
+    품질 20·safe·Z″ 2.6 이상이면 목표 0.8%·1차 0.4%가 나온다.
+    """
+    entry = apply_ml_brake([dict(item)])[0]
+    alloc = allocate([entry], total_budget=1e18,
+                     cap_pct=MAIN_CAP_PCT, risk_cap=MAIN_RISK_CAP_PCT,
+                     base_pct=MAIN_BASE_PCT)[0]
+    target_krw = int(capital_krw * alloc["weight_pct"] / 100)
+    return target_krw, (target_krw + 1) // 2
+
+
+def one_share_skip_record(item: dict, source: str,
+                          capital_krw: float) -> dict | None:
+    """1차 금액으로 1주도 못 사면 건너뛴 사유 기록, 살 수 있으면 None.
+
+    주가를 모르면 판정할 수 없어 건너뛰지 않는다(대기열 종목은
+    시장 지표가 있어야 들어오므로 실제로는 주가가 있다).
+    1차 금액이 주가와 같으면 1주를 살 수 있어 선택한다.
+    """
+    price = _num((item.get("market") or {}).get("price"))
+    if not price or price <= 0 or not capital_krw:
+        return None
+    target_krw, first_tranche_krw = expected_amounts(item, capital_krw)
+    if first_tranche_krw >= price:
+        return None
+    reason = (
+        f"예상 1차 금액 {first_tranche_krw:,}원이 주가 {int(price):,}원보다 "
+        f"작아 1주도 살 수 없어 건너뜀 "
+        f"(예상 목표 {target_krw:,}원, 품질 {item.get('quality_score')})")
+    return {
+        "stock_code": item["stock_code"],
+        "corp_name": item.get("corp_name"),
+        "candidate_source": source,
+        "queue_rank": item.get("queue_rank"),
+        "quality_score": item.get("quality_score"),
+        "price_krw": int(price),
+        "expected_target_amount_krw": target_krw,
+        "expected_first_tranche_krw": first_tranche_krw,
+        "skipped": True,
+        "skip_reason_code": "first_tranche_below_one_share",
+        "skipped_reason": reason,
+        "reason": reason,
+    }
+
+
 def build_candidates(rows: dict[str, dict] | list[dict],
                      market: dict | None = None,
                      disclosures: dict | None = None,
@@ -341,7 +405,8 @@ def build_candidates(rows: dict[str, dict] | list[dict],
                      run_date: str | None = None,
                      max_holdings: int = MAX_HOLDINGS,
                      liquidity_ranking_failed: bool = False,
-                     ml_scores: dict | None = None) -> dict:
+                     ml_scores: dict | None = None,
+                     capital_krw: float = CAPITAL_KRW) -> dict:
     """순수 깔때기. 네트워크 없이 단계별 개수와 선택 결과를 낸다.
 
     rows는 전 종목 candidate_inputs 행, market은 종목별 시장 지표,
@@ -460,8 +525,11 @@ def build_candidates(rows: dict[str, dict] | list[dict],
     priority = _source_priority(run_date)
     selected: list[dict] = []
     selected_codes: set[str] = set()
+    skipped: list[dict] = []
+    skipped_keys: set[tuple[str, str]] = set()
     # 출처를 번갈아 뽑는다: 자리가 적어도 한 출처가 독점하지 않고,
-    # 중복 종목은 건너뛰고 다음 순위를 탐색한다.
+    # 중복 종목과 1주도 못 사는 종목(N4)은 건너뛰고 같은 출처
+    # 다음 순위를 탐색한다. 건너뛴 종목은 출처 쿼터를 쓰지 않는다.
     taken_by_source = {source: 0 for source in priority}
     while len(selected) < capacity:
         progressed = False
@@ -472,7 +540,18 @@ def build_candidates(rows: dict[str, dict] | list[dict],
             for item in queues[source]:
                 if item["stock_code"] in selected_codes:
                     continue
+                skip = one_share_skip_record(item, source, capital_krw)
+                if skip is not None:
+                    key = (source, item["stock_code"])
+                    if key not in skipped_keys:
+                        skipped_keys.add(key)
+                        skipped.append(skip)
+                    continue
                 chosen = dict(item)
+                target_krw, first_tranche_krw = expected_amounts(
+                    item, capital_krw)
+                chosen["expected_target_amount_krw"] = target_krw
+                chosen["expected_first_tranche_krw"] = first_tranche_krw
                 chosen["candidate_sources"] = [source] + (
                     [SOURCE_INTEREST_SURGE]
                     if item["stock_code"] in surge_codes else [])
@@ -534,6 +613,8 @@ def build_candidates(rows: dict[str, dict] | list[dict],
         "selected_by_source": dict(Counter(
             r["candidate_source"] for r in selected)),
         "selected": len(selected),
+        "skipped_one_share_count": len(skipped),
+        "skipped_one_share_codes": [r["stock_code"] for r in skipped],
         "ml_brake": {
             "scores_available": bool(ml_scores),
             "rule_pass_scored": sum(
@@ -558,6 +639,7 @@ def build_candidates(rows: dict[str, dict] | list[dict],
     return {
         "rule_version": RULE_VERSION,
         "selected": selected,
+        "skipped": skipped,
         "queues": queues,
         "surge_watch": surge,
         "watch_panel": panel,
@@ -751,6 +833,7 @@ def main() -> None:
                 "quality_score", "queue_rank", "band", "z2",
                 "ml_percentile", "ml_brake")}
             for r in result["selected"]],
+        "skipped": result["skipped"],
         "queues": {
             source: [
                 {k: r.get(k) for k in (

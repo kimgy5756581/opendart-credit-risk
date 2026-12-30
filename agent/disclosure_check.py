@@ -24,6 +24,19 @@ daily_run/intraday_check가 그 파일을 읽어 경고 단계를 올린다.
 내릴 수 없고, 근거 접수번호가 실제 이벤트 목록에 있을 때만,
 규칙 단계에서 최대 +1단계까지만 인정된다.
 
+장중 당일 공시 직접 조회(N1 수정, 2026-12-30 클로드 재검수):
+credit_events는 매일 06:00 KST 수집(daily_ingest)에서만 갱신되므로
+06:00 이후 공시는 다음 날까지 credit_events에 없다. 그래서 장중
+감시(intraday_check)는 보유·계획 종목에 대해 OpenDART list.json을
+당일·corp_code 기준으로 직접 조회해(check_intraday_disclosures)
+같은 분류 규칙으로 severity를 매기고, severity 3이면 장중 긴급
+매도/매수 차단에, severity 1 이상 새 공시면 실행 창 안전 게이트에
+반영한다. API 키는 환경변수 DART_API_KEY에서만 읽고 값은 기록·
+예외 메시지에 남기지 않는다. 키가 없거나 corp_code를 모르거나
+조회에 실패하면 "당일 공시 미확인"(unverified)으로 기록하고,
+계획 매수는 fail-closed로 막는다(15:00 강제 실행도 풀지 못함).
+보유 종목은 미확인만으로 팔지 않되 기록에 상태를 남긴다.
+
 파일 형식(셋 중 하나):
   {"date": "2026-12-30",
    "warnings": {"005930": {"warning": 2, "reason": "한 줄 이유",
@@ -75,6 +88,289 @@ DEFAULT_LLM_WARNINGS_PATH = os.path.join(
 
 def dart_url(rcept_no: str) -> str:
     return f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={rcept_no}"
+
+
+# --- 장중 당일 공시 직접 조회 -------------------------------------------
+# 분류 규칙의 정본은 DB event_rules 테이블(migrations/003 + 009)이다.
+# 아래 표는 장중 list.json 응답을 같은 규칙으로 분류하기 위한 사본이며,
+# 규칙을 바꾸면 DB와 이 표를 함께 바꾼다. 한 공시에 여러 규칙이 걸리면
+# rebuild_credit_events()의 DISTINCT ON ... ORDER BY severity DESC,
+# rule_id와 같은 순서로 하나만 고른다.
+# (rule_id, pattern, exclude, event_type, severity)
+EVENT_RULES = (
+    ("delisting", r"상장폐지",
+     r"해제|취소|철회|이의신청|관련|우려|정리매매|여부|안내|기간변경|이전상장|합병|자진",
+     "delisting", 3),
+    ("rehab", r"회생절차",
+     r"해제|취소|철회|종결|폐지|자회사|종속회사|타법인", "rehab", 3),
+    ("bankruptcy", r"부도",
+     r"해제|취소|자회사|종속회사|타법인|출자법인|피보증|계약상대방|부도설",
+     "bankruptcy", 3),
+    ("dissolution", r"해산", r"취소|철회|종속회사|자회사",
+     "dissolution", 3),
+    ("admin_issue", r"관리종목\s*지정", r"해제|취소|철회|우려",
+     "admin_issue", 2),
+    ("audit_opinion", r"감사의견",
+     r"(?<![부비])적정|해소|미진행|조회공시", "audit_opinion", 2),
+    ("delisting_cause", r"상장폐지\s*사유", r"해제|취소|철회|개선기간",
+     "delisting_cause", 2),
+    ("substantive_review", r"상장적격성\s*실질심사",
+     r"해제|취소|철회|대상 제외|대상제외", "substantive_review", 2),
+    ("trading_halt", r"거래정지",
+     r"해제|취소|무상증자|병합|분할|액면|감자|전자등록|풍문|기간변경",
+     "trading_halt", 1),
+)
+_COMPILED_EVENT_RULES = tuple(
+    (rule_id, re.compile(pattern),
+     re.compile(exclude) if exclude else None, event_type, severity)
+    for rule_id, pattern, exclude, event_type, severity in EVENT_RULES)
+OPENDART_LIST_URL = "https://opendart.fss.or.kr/api/list.json"
+
+
+def classify_report_name(report_nm: str | None) -> dict | None:
+    """보고서명 -> {rule_id, event_type, severity} 또는 None.
+
+    DB event_rules와 같은 판정이다. 걸리는 규칙이 여럿이면
+    severity가 높은 쪽, 같으면 rule_id 사전순으로 하나만 고른다.
+    """
+    name = str(report_nm or "")
+    if not name:
+        return None
+    matched = [
+        {"rule_id": rule_id, "event_type": event_type, "severity": severity}
+        for rule_id, pattern, exclude, event_type, severity
+        in _COMPILED_EVENT_RULES
+        if pattern.search(name)
+        and not (exclude is not None and exclude.search(name))]
+    if not matched:
+        return None
+    matched.sort(key=lambda r: (-r["severity"], r["rule_id"]))
+    return matched[0]
+
+
+def classify_disclosure_rows(rows: list[dict],
+                             stock_code: str | None = None) -> list[dict]:
+    """list.json 행 목록 -> credit_events와 같은 모양의 이벤트 목록.
+
+    분류 규칙에 걸린 공시만 남긴다. 걸리지 않은 당일 공시는
+    raw_count로만 세고 이벤트로 만들지 않는다.
+    """
+    events = []
+    for row in rows or []:
+        classified = classify_report_name(row.get("report_nm"))
+        if classified is None:
+            continue
+        raw_dt = str(row.get("rcept_dt") or "")
+        if len(raw_dt) == 8 and raw_dt.isdigit():
+            event_dt = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:]}"
+        else:
+            event_dt = raw_dt[:10]
+        rcept_no = str(row["rcept_no"]) if row.get("rcept_no") else None
+        events.append({
+            **classified,
+            "event_type_ko": EVENT_TYPE_KO.get(classified["event_type"],
+                                               classified["event_type"]),
+            "event_dt": event_dt,
+            "rcept_no": rcept_no,
+            "report_nm": row.get("report_nm"),
+            "corp_code": row.get("corp_code"),
+            "stock_code": row.get("stock_code") or stock_code,
+            "source": "opendart_intraday",
+            "url": dart_url(rcept_no) if rcept_no else None,
+        })
+    return events
+
+
+def fetch_corp_code_map(stock_codes: list[str]) -> dict[str, str]:
+    """종목코드 -> corp_code. Supabase companies 테이블 조회."""
+    if not stock_codes:
+        return {}
+    base_url = os.environ.get("SUPABASE_URL", DEFAULT_SUPABASE_URL)
+    anon_key = os.environ.get("SUPABASE_ANON_KEY")
+    if not anon_key:
+        raise RuntimeError("SUPABASE_ANON_KEY 환경변수가 없습니다.")
+    codes = ",".join(stock_codes)
+    path = ("companies?select=corp_code,stock_code"
+            f"&stock_code=in.({urllib.parse.quote(codes, safe=',\"')})")
+    rows = _get(path, base_url, anon_key)
+    return {r["stock_code"]: r["corp_code"] for r in rows
+            if r.get("stock_code") and r.get("corp_code")}
+
+
+def _sanitize_error(error: Exception, api_key: str | None = None) -> str:
+    """예외 문자열에서 API 키가 새지 않게 지운다."""
+    text = str(error)
+    if api_key:
+        text = text.replace(api_key, "***")
+    return text
+
+
+def fetch_today_disclosure_rows(corp_code: str, today: date | None = None,
+                                api_key: str | None = None,
+                                opener=None, timeout: int = 30) -> list[dict]:
+    """OpenDART list.json 당일 공시 행 목록(corp_code 기준, 전 페이지).
+
+    키는 인자나 환경변수 DART_API_KEY에서만 읽는다. 요청 URL에 키가
+    들어가므로 네트워크 예외는 종류만 남기고 문자열을 그대로
+    올리지 않는다. status 013(조회된 데이터 없음)은 빈 목록이다.
+    """
+    today = today or date.today()
+    key = api_key if api_key is not None else os.environ.get("DART_API_KEY")
+    if not key:
+        raise RuntimeError("DART_API_KEY 환경변수가 없습니다.")
+    if opener is None:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler())
+    rows: list[dict] = []
+    page = 1
+    while True:
+        query = urllib.parse.urlencode({
+            "crtfc_key": key,
+            "corp_code": corp_code,
+            "bgn_de": today.strftime("%Y%m%d"),
+            "end_de": today.strftime("%Y%m%d"),
+            "page_no": str(page),
+            "page_count": "100",
+        })
+        req = urllib.request.Request(
+            f"{OPENDART_LIST_URL}?{query}",
+            headers={"User-Agent": "opendart-credit-risk"})
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception as e:  # URL(키 포함)이 예외에 섞일 수 있어 종류만
+            raise RuntimeError(
+                f"OpenDART list.json 조회 실패(corp_code={corp_code}): "
+                f"{type(e).__name__}") from None
+        status = str(data.get("status") or "")
+        if status == "013":  # 조회된 데이터가 없습니다
+            break
+        if status != "000":
+            message = _sanitize_error(
+                RuntimeError(str(data.get("message") or "")), key)
+            raise RuntimeError(
+                f"OpenDART list.json status={status} {message}".strip())
+        rows.extend(data.get("list") or [])
+        try:
+            total_page = int(data.get("total_page") or 1)
+        except (TypeError, ValueError):
+            total_page = 1
+        if page >= total_page:
+            break
+        page += 1
+    return rows
+
+
+def check_intraday_disclosures(stock_codes: list[str],
+                               corp_code_map: dict | None = None,
+                               today: date | None = None,
+                               api_key: str | None = None,
+                               fetch_rows=None) -> dict[str, dict]:
+    """보유·계획 종목의 당일 공시를 OpenDART에서 직접 조회한다.
+
+    반환: 종목코드 -> {status: "checked"|"unverified", checked: bool,
+    corp_code, raw_count(당일 공시 전체 건수), events(분류된 신용
+    이벤트), error}. 키 없음/corp_code 없음/조회 실패는 예외를
+    올리지 않고 unverified로 남긴다. 호출자(intraday_check)가
+    계획 매수를 fail-closed로 막고 기록에 상태를 남긴다.
+    fetch_rows(corp_code, today) -> 행 목록을 주입하면 네트워크
+    없이 테스트할 수 있고, 그때는 키가 없어도 된다(목 전용).
+    """
+    today = today or date.today()
+    codes = list(dict.fromkeys(stock_codes or []))
+    result = {code: {"status": "unverified", "checked": False,
+                     "corp_code": None, "raw_count": None,
+                     "events": [], "error": None, "date": today.isoformat()}
+              for code in codes}
+    if not codes:
+        return result
+    key = api_key if api_key is not None else os.environ.get("DART_API_KEY")
+    if fetch_rows is None and not key:
+        for entry in result.values():
+            entry["error"] = ("DART_API_KEY 환경변수 없음: "
+                              "당일 공시 미확인")
+        return result
+    if corp_code_map is None:
+        try:
+            corp_code_map = fetch_corp_code_map(codes)
+        except Exception as e:
+            for entry in result.values():
+                entry["error"] = (f"corp_code 조회 실패: "
+                                  f"{_sanitize_error(e, key)}")
+            return result
+    for code in codes:
+        entry = result[code]
+        corp_code = (corp_code_map or {}).get(code)
+        entry["corp_code"] = corp_code
+        if not corp_code:
+            entry["error"] = "corp_code 없음: 당일 공시 미확인"
+            continue
+        try:
+            if fetch_rows is not None:
+                rows = fetch_rows(corp_code, today)
+            else:
+                rows = fetch_today_disclosure_rows(
+                    corp_code, today=today, api_key=key)
+        except Exception as e:
+            entry["error"] = _sanitize_error(e, key)
+            continue
+        entry.update(status="checked", checked=True,
+                     raw_count=len(rows or []),
+                     events=classify_disclosure_rows(rows, stock_code=code),
+                     error=None)
+    return result
+
+
+def merge_intraday_disclosures(disclosures: dict | None,
+                               intraday: dict | None,
+                               today: date | None = None) -> dict:
+    """credit_events 평가에 장중 직접 조회 결과를 합친 새 dict.
+
+    같은 접수번호는 한 번만 센다. 경고 단계는 기존 단계와 합친
+    이벤트 기준 규칙 단계 중 높은 쪽이라, 장중 공시로 단계가
+    내려가지 않는다. 미확인 종목은 상태·사유를 평가에 남긴다.
+    """
+    today = today or date.today()
+    out = {code: dict(assessment)
+           for code, assessment in (disclosures or {}).items()}
+    for code, check in (intraday or {}).items():
+        base = dict(out.get(code) or {"warning": 0, "rule_warning": 0,
+                                      "reason": "최근 90일 신용 이벤트 없음",
+                                      "events": [], "source": "rule"})
+        existing = list(base.get("events") or [])
+        known = {str(ev.get("rcept_no")) for ev in existing
+                 if ev.get("rcept_no")}
+        new_events = [ev for ev in check.get("events") or []
+                      if str(ev.get("rcept_no")) not in known]
+        merged = sorted(new_events + existing,
+                        key=lambda e: str(e.get("event_dt")), reverse=True)
+        for ev in merged:
+            ev.setdefault("event_type_ko",
+                          EVENT_TYPE_KO.get(ev.get("event_type"),
+                                            ev.get("event_type")))
+            if ev.get("rcept_no") and not ev.get("url"):
+                ev["url"] = dart_url(str(ev["rcept_no"]))
+        rule_level = warning_level(merged, today)
+        base["warning"] = max(int(base.get("warning") or 0), rule_level)
+        base["rule_warning"] = max(int(base.get("rule_warning") or 0),
+                                   rule_level)
+        base["events"] = merged
+        base["intraday_disclosure_status"] = check.get("status")
+        base["intraday_disclosure_error"] = check.get("error")
+        base["intraday_disclosure_raw_count"] = check.get("raw_count")
+        base["intraday_disclosure_events"] = check.get("events") or []
+        base["corp_code"] = check.get("corp_code")
+        reason = str(base.get("reason") or "")
+        if new_events:
+            top = max(int(ev.get("severity") or 0) for ev in new_events)
+            reason += (f" / 장중 직접 조회 새 공시 {len(new_events)}건"
+                       f"(최대 심각도 {top})")
+            if base.get("source") in (None, "rule"):
+                base["source"] = "rule+opendart_intraday"
+        elif check.get("status") != "checked":
+            reason += f" / 당일 공시 미확인({check.get('error')})"
+        base["reason"] = reason
+        out[code] = base
+    return out
 
 
 def fetch_events(stock_codes: list[str], days: int = WINDOW_DAYS,

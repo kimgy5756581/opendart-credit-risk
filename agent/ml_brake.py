@@ -1,9 +1,12 @@
 """머신러닝 보조 점수 브레이크.
 
 규칙 엔진이 통과시킨 safe/grey 종목 안에서만 작동한다. 점수는
-scripts/train_ml_brake.py가 로지스틱+랜덤포레스트 앙상블로 학습해
+scripts/train_ml_brake.py가 고정 모델(로지스틱+랜덤포레스트
+앙상블, 클로드 재검수 N3로 실험 기간 재학습 금지)로 채점해
 Supabase ml_brake_scores에 저장하고, 이 모듈은 그 결과를 읽어
-위험 상위 10%에 브레이크 표시를 붙인다.
+위험 상위 10%에 브레이크 표시를 붙인다. 채점 레코드의 모델
+버전과 해시(ml_model_version/ml_model_hash)를 판단 기록까지
+그대로 실어, 어떤 고정 모델의 판단인지 재현할 수 있게 한다.
 
 브레이크는 차단이 아니다.
 - 대기열에서는 같은 출처의 비브레이크 종목 뒤로 보낸다.
@@ -66,6 +69,7 @@ def normalize_score_entry(raw: dict | None) -> dict | None:
         "ml_top_decile": bool(raw.get("ml_top_decile")),
         "ml_model_version": raw.get("ml_model_version")
         or ML_BRAKE_MODEL_VERSION,
+        "ml_model_hash": raw.get("ml_model_hash"),
         "ml_train_years": raw.get("ml_train_years"),
         "ml_generated_at": raw.get("generated_at"),
     }
@@ -82,26 +86,39 @@ def fetch_ml_scores(page_size: int = 1000) -> dict[str, dict]:
     anon_key = os.environ.get("SUPABASE_ANON_KEY")
     if not anon_key:
         raise RuntimeError("SUPABASE_ANON_KEY 환경변수가 없습니다.")
-    select = (
+    # 마이그레이션 016 전이면 ml_model_hash 컬럼이 없어 조회가
+    # 실패한다. 그때만 옛 컬럼 목록으로 다시 조회한다(해시는 None).
+    base_select = (
         "stock_code,corp_code,snapshot_date,bsns_year,band,ml_score,"
         "ml_percentile,ml_rank,ml_pass_count,ml_top_decile,"
         "ml_model_version,ml_train_years,generated_at"
     )
-    rows: dict[str, dict] = {}
-    offset = 0
-    while True:
-        path = (
-            f"ml_brake_scores?select={urllib.parse.quote(select, safe=',')}"
-            f"&order=stock_code.asc&limit={page_size}&offset={offset}"
-        )
-        page = _get(path, base_url, anon_key)
-        for raw in page:
-            entry = normalize_score_entry(raw)
-            if entry:
-                rows[entry["stock_code"]] = entry
-        if len(page) < page_size:
-            return rows
-        offset += page_size
+    selects = (base_select + ",ml_model_hash", base_select)
+    last_error = None
+    for select in selects:
+        rows: dict[str, dict] = {}
+        offset = 0
+        try:
+            while True:
+                path = (
+                    "ml_brake_scores?select="
+                    f"{urllib.parse.quote(select, safe=',')}"
+                    f"&order=stock_code.asc&limit={page_size}"
+                    f"&offset={offset}"
+                )
+                page = _get(path, base_url, anon_key)
+                for raw in page:
+                    entry = normalize_score_entry(raw)
+                    if entry:
+                        rows[entry["stock_code"]] = entry
+                if len(page) < page_size:
+                    return rows
+                offset += page_size
+        except Exception as exc:  # noqa: BLE001 - 옛 컬럼 목록으로 재시도
+            if rows:
+                raise
+            last_error = exc
+    raise last_error
 
 
 def annotate_ml_brake(item: dict, ml_scores: dict | None,
@@ -127,6 +144,7 @@ def annotate_ml_brake(item: dict, ml_scores: dict | None,
     out["ml_pass_count"] = entry.get("ml_pass_count") if entry else None
     out["ml_top_decile"] = bool(entry.get("ml_top_decile")) if entry else False
     out["ml_model_version"] = entry.get("ml_model_version") if entry else None
+    out["ml_model_hash"] = entry.get("ml_model_hash") if entry else None
     out["ml_snapshot_date"] = entry.get("snapshot_date") if entry else None
     out["ml_brake_enabled"] = bool(enabled)
 
@@ -187,6 +205,7 @@ def ml_fields(item: dict | None) -> dict:
         "ml_brake": bool(item.get("ml_brake")),
         "ml_score_status": item.get("ml_score_status"),
         "ml_model_version": item.get("ml_model_version"),
+        "ml_model_hash": item.get("ml_model_hash"),
         "ml_warning_uplift": item.get("ml_warning_uplift", 0),
         "warning_before_ml": item.get("warning_before_ml"),
         "warning_after_ml": item.get("warning_after_ml"),

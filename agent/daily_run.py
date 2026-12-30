@@ -62,8 +62,8 @@ from candidates import (  # noqa: E402
 from disclosure_check import (  # noqa: E402
     apply_llm_warnings_file, attach_warnings, check_disclosures)
 from execution_window import (  # noqa: E402
-    _checksum, after_account_epoch, build_plan, load_plan,
-    load_staged_state, save_plan)
+    PlanLockUnavailable, _checksum, after_account_epoch, build_plan,
+    load_plan, load_staged_state, plan_file_lock, save_plan)
 from kiwoom_client import allocatable_cash_from_detail  # noqa: E402
 from guardrail import decide, fetch_scores  # noqa: E402
 from ml_brake import apply_ml_brake, fetch_ml_scores, ml_fields  # noqa: E402
@@ -577,7 +577,9 @@ def run_daily(candidates: list[str] | None = None,
             liquidity_seed_codes=liquidity_seed_codes,
             liquidity_ranking_failed=liquidity_ranking_failed,
             run_date=run_date,
-            ml_scores=ml_scores if ml_brake_enabled else {})
+            ml_scores=ml_scores if ml_brake_enabled else {},
+            # 1주 미만 건너뛰기(N4) 예상 금액은 실제 자본금 기준이다.
+            capital_krw=capital)
         selected_by_code = {r["stock_code"]: r
                             for r in candidate_result["selected"]}
         staged_codes = {c for c, s in (staged_state or {}).items()
@@ -1004,11 +1006,18 @@ def run_daily(candidates: list[str] | None = None,
                     "band", "z2", "selection_reason",
                     "ml_percentile", "ml_brake", "ml_queue_demoted")}
                 for r in candidate_result["selected"]],
+            # 1주도 못 사서 건너뛴 후보와 사유(N4)를 기록에 남긴다.
+            "skipped": candidate_result.get("skipped") or [],
             "ordered": False,
             "reason": "전 종목 후보 깔때기 단계별 통과 수",
         }]
+        skipped_by_key = {
+            (r["candidate_source"], r["stock_code"]): r
+            for r in (candidate_result.get("skipped") or [])}
         for source, queue in candidate_result["queues"].items():
             for item in queue:
+                skip = skipped_by_key.get((source, item["stock_code"]))
+                is_selected = item["stock_code"] in selected_codes
                 candidate_records.append({
                     "record_type": "candidate_queue",
                     "date": run_date,
@@ -1028,15 +1037,25 @@ def run_daily(candidates: list[str] | None = None,
                     **ml_fields(item),
                     "ml_queue_demoted": bool(item.get("ml_queue_demoted")),
                     "market": item.get("market"),
-                    "selected": item["stock_code"] in selected_codes,
+                    "selected": is_selected,
+                    "skipped": bool(skip) and not is_selected,
+                    "skip_reason_code": (skip or {}).get(
+                        "skip_reason_code"),
+                    "skipped_reason": (skip or {}).get("skipped_reason"),
+                    "expected_target_amount_krw": (skip or {}).get(
+                        "expected_target_amount_krw"),
+                    "expected_first_tranche_krw": (skip or {}).get(
+                        "expected_first_tranche_krw"),
                     "watch_only": False,
                     "ordered": False,
                     "order_status": (
-                        "selected" if item["stock_code"] in selected_codes
+                        "selected" if is_selected
+                        else "skipped_one_share" if skip
                         else "waiting_quota"),
                     "reason": (
                         "하루 신규 상한/출처별 상한으로 선택"
-                        if item["stock_code"] in selected_codes else
+                        if is_selected else
+                        skip["skipped_reason"] if skip else
                         "대기열 기록, 오늘 신규 상한으로 미선택"),
                 })
         for item in candidate_result["surge_watch"]:
@@ -1094,19 +1113,39 @@ def run_daily(candidates: list[str] | None = None,
                           capital_krw=capital)
         # 재실행이 오늘 계획을 덮어써 실행 완료 항목을 pending으로
         # 되돌리면 중복 매수가 된다. 비pending 항목은 보존하고
-        # 같은 종목의 새 항목은 버린다.
-        existing_plan = load_plan(log_dir, run_date) if log_dir else None
-        if existing_plan:
-            preserved = [i for i in existing_plan.get("items") or []
-                         if i.get("status") != "pending"]
-            if preserved:
-                preserved_codes = {i["stock_code"] for i in preserved}
-                plan["items"] = preserved + [
-                    i for i in plan["items"]
-                    if i["stock_code"] not in preserved_codes]
-                plan["checksum"] = _checksum(run_date, plan["items"])
+        # 같은 종목의 새 항목은 버린다. 읽고-합치고-저장하는 구간
+        # 전체를 장중 실행과 같은 계획 파일 잠금 안에서 한다.
+        # 실행과 겹치면 끝날 때까지 기다렸다가 accepted를 보존하고,
+        # 끝내 잠금을 못 얻으면 덮어쓰지 않는다(fail-closed).
+        plan_saved = True
+        if log_dir:
+            try:
+                with plan_file_lock(log_dir, run_date, timeout=120):
+                    existing_plan = load_plan(log_dir, run_date)
+                    if existing_plan:
+                        preserved = [
+                            i for i in existing_plan.get("items") or []
+                            if i.get("status") != "pending"]
+                        if preserved:
+                            preserved_codes = {
+                                i["stock_code"] for i in preserved}
+                            plan["items"] = preserved + [
+                                i for i in plan["items"]
+                                if i["stock_code"] not in preserved_codes]
+                            plan["checksum"] = _checksum(
+                                run_date, plan["items"],
+                                cancelled_staged=plan.get(
+                                    "cancelled_staged"),
+                                window=plan.get("window"),
+                                created_at=plan.get("created_at"))
+                    save_plan(log_dir, plan)
+            except PlanLockUnavailable:
+                plan_saved = False
         plan_items = {i["stock_code"]: i for i in plan["items"]
-                      if i.get("status") == "pending"}
+                      if i.get("status") == "pending"} \
+            if plan_saved else {}
+        pending_codes = {i["stock_code"] for i in plan["items"]
+                         if i.get("status") == "pending"}
         for r in records:
             item = plan_items.get(r["stock_code"]) \
                 if r.get("record_type") == "decision" else None
@@ -1114,8 +1153,14 @@ def run_daily(candidates: list[str] | None = None,
             r["tranche"] = item["tranche"] if item else None
             if item:
                 r["order_status"] = "planned"
-        if log_dir:
-            save_plan(log_dir, plan)
+            elif not plan_saved \
+                    and r.get("record_type") == "decision" \
+                    and r["stock_code"] in pending_codes:
+                r["order_status"] = "plan_lock_unavailable"
+                if isinstance(r.get("reasons"), list):
+                    r["reasons"] = r["reasons"] + [
+                        "계획 잠금을 얻지 못해 오늘 계획을 덮어쓰지 "
+                        "않음(fail-closed)"]
 
     if shadow:
         # 그림자 포트폴리오: 같은 대기열·경고·단기 판정을 동결해
@@ -1208,6 +1253,13 @@ def main() -> None:
     ap.add_argument("--no-ml-brake", action="store_true",
                     help="머신러닝 보조 브레이크를 끈다(진단용, 기본 켜짐)")
     args = ap.parse_args()
+    if (args.execute or args.plan_only) and (
+            args.codes or args.legacy_universe):
+        # 실제 운영의 후보 원천은 후보 깔때기 하나다. 명시 종목이나
+        # 옛 유니버스로 실행 계획을 만들면 하루 신규 상한·출처별
+        # 제한을 우회한다. 진단용 dry-run(계획·실행 없음)만 허용.
+        ap.error("명시 종목/--legacy-universe는 진단용 dry-run 전용입니다. "
+                 "--execute/--plan-only와 함께 쓸 수 없습니다.")
 
     load_env()
     client = None

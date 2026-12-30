@@ -65,6 +65,13 @@ class VariableOverwriteTest(unittest.TestCase):
             prices={"005930": 100_000},
             plan=plan,
             plan_quotes={"000660": {"price": 10_000, "change_pct": -1.0}},
+            # 당일 공시 직접 조회 완료(새 공시 없음) 주입. 없으면
+            # N1 fail-closed로 계획 매수가 막히는 것이 정상이다.
+            intraday_disclosures={
+                code: {"status": "checked", "checked": True,
+                       "corp_code": "00000000", "raw_count": 0,
+                       "events": [], "error": None, "date": DATE}
+                for code in ("005930", "000660")},
             now_time="10:30", log_dir=None, run_date=DATE)
         executions = [r for r in records
                       if r.get("record_type") == "execution"]
@@ -172,7 +179,9 @@ class EpochPlanTest(unittest.TestCase):
             plan, "10:30",
             quotes={"005930": {"price": 10_000, "change_pct": -1.0}},
             run_date=DATE)
-        self.assertEqual(records[0]["reason_code"], "plan_before_epoch")
+        # created_at이 체크섬(v2)에 포함돼, 지우면 무결성 검사에서
+        # 먼저 걸린다. 어느 쪽이든 실행은 거부된다.
+        self.assertEqual(records[0]["reason_code"], "plan_tampered")
 
 
 class CashFieldTest(unittest.TestCase):

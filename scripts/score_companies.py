@@ -9,6 +9,13 @@ safe / unknown(z2 없음) / stale(사업보고서 접수 후 456일 경과, 상�
 감사의견은 신호일과 같은 날 알려지므로 라벨에는 넣지 않고 차단
 신호로만 쓴다(마이그레이션 014). 한정 의견은 저장만 하고 구간을
 바꾸지 않는다.
+
+분기 critical(마이그레이션 010 quarterly_critical 뷰): 연간
+사업보고서보다 뒤의 사업연도 분기 재무상태표에서 자본잠식 50%
+이상/자본 음수가 확인되면 연간 Z″ 구간과 무관하게 critical로
+올린다. 같은 사업연도 분기는 연간 결산보다 앞선 시점이라 쓰지
+않는다. 분기가 critical이 아니라는 정보는 뷰에 없으므로, 분기
+회복으로 연간 critical을 내리지는 않는다(비대칭은 의도된 보수성).
 """
 
 import sys
@@ -66,15 +73,30 @@ def main():
     audit_critical = (
         "WHEN a.opinion_class IN ('disclaimer', 'adverse') "
         "THEN 'critical' " if has_audit else "")
+    # 마이그레이션 010이 아직 없으면 분기 critical 없이 기존 판정만 한다.
+    cur.execute(
+        "SELECT to_regclass('public.quarterly_critical') IS NOT NULL")
+    has_quarterly = bool(cur.fetchone()[0])
+    quarterly_join = (
+        "LEFT JOIN quarterly_critical q "
+        "ON q.corp_code = s.corp_code AND q.bsns_year > s.bsns_year"
+        if has_quarterly else "")
+    quarterly_critical = (
+        "WHEN q.corp_code IS NOT NULL THEN 'critical' "
+        if has_quarterly else "")
+    impairment_expr = (
+        "COALESCE(q.impairment_pct, s.impairment_pct)"
+        if has_quarterly else "s.impairment_pct")
     cur.execute(
         f"""
         INSERT INTO risk_scores
             (corp_code, snapshot_date, bsns_year, z2, impairment_pct,
              current_ratio_pct, debt_ratio_pct, band{audit_column})
         SELECT DISTINCT ON (s.corp_code)
-               s.corp_code, CURRENT_DATE, s.bsns_year, s.z2, s.impairment_pct,
+               s.corp_code, CURRENT_DATE, s.bsns_year, s.z2,
+               {impairment_expr},
                s.current_ratio_pct, s.debt_ratio_pct,
-               CASE {audit_critical}
+               CASE {audit_critical}{quarterly_critical}
                     WHEN s.impairment_pct >= 50 OR s.equity < 0 THEN 'critical'
                     WHEN l.signal_dt IS NULL OR l.signal_dt < CURRENT_DATE - 456 THEN 'stale'
                     WHEN s.z2 IS NULL THEN 'unknown'
@@ -85,6 +107,7 @@ def main():
         JOIN companies c USING (corp_code)
         LEFT JOIN labels l USING (corp_code, bsns_year)
         {audit_join}
+        {quarterly_join}
         WHERE c.corp_name NOT LIKE '%%스팩%%'
         ORDER BY s.corp_code, s.bsns_year DESC
         ON CONFLICT (corp_code, snapshot_date) DO UPDATE SET
