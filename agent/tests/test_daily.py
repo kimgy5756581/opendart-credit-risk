@@ -135,11 +135,12 @@ class DailyRunTest(unittest.TestCase):
                           for line in fh}
             self.assertIn("429", logged["005930"]["price_error"])
 
-    def test_held_fetch_failure_warns_only(self):
+    def test_held_fetch_failure_aborts(self):
         class Broken:
             def holdings(self):
                 raise RuntimeError("조회 실패")
-        self.assertEqual(fetch_held_codes(Broken()), set())
+        with self.assertRaises(RuntimeError):
+            fetch_held_codes(Broken())
 
 
 class HoldingsParseTest(unittest.TestCase):

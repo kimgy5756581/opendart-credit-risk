@@ -65,6 +65,18 @@ def fetch_disclosures(key: str, days: int) -> tuple[list[dict], str | None]:
     return rows, None
 
 
+def refresh_credit_events(conn) -> None:
+    """새 공시를 credit_events에 반영한다.
+
+    매일 수집이 disclosures만 넣고 credit_events를 다시 만들지
+    않으면 새 severity 공시가 경고/매도 판단에 영영 안 들어간다.
+    호출자는 같은 트랜잭션에서 commit해야 한다. 재생성 도중
+    실패하면 DELETE까지 롤백돼 옛 이벤트가 남는다.
+    """
+    with conn.cursor() as cur:
+        cur.execute("CALL rebuild_credit_events()")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="OpenDART 매일 증분 수집")
     parser.add_argument("--days", type=int, default=2, help="최근 며칠 공시를 볼지")
@@ -100,6 +112,7 @@ def main() -> int:
             upserted += upsert_disclosures(
                 conn, [disclosure_row(row) for row in known]
             )
+            refresh_credit_events(conn)
             conn.commit()
 
         annual_re = re.compile(r"^(?:\[[^\]]+\])*\s*사업보고서\s*\((\d{4})\.(\d{2})\)")

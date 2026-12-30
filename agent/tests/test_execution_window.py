@@ -480,7 +480,8 @@ class CashBasisTest(unittest.TestCase):
 
     def test_receivable_or_missing_fields_fail_closed(self):
         base = {"d2_deposit_krw": 9_000_000,
-                "no_receivable_orderable_krw": 9_000_000}
+                "no_receivable_orderable_krw": 9_000_000,
+                "cash_receivable_krw": 0}
         self.assertEqual(allocatable_cash_from_detail(
             dict(base, cash_receivable_krw=100_000)), 0)
         self.assertEqual(allocatable_cash_from_detail(

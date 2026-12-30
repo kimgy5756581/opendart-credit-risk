@@ -89,6 +89,7 @@ INTRADAY_SHOCK_UP_PCT = SAFETY_GATE_UP_PCT
 _INELIGIBLE_STATUSES = {
     "blocked", "deferred", "excluded_short_term",
     "skip_sold_today", "skip_reentry_ban", "price_error",
+    "skip_already_ordered_today", "skip_disclosure_error",
 }
 
 
@@ -449,6 +450,9 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
             cash_remaining = 0  # 현금을 모르면 사지 않는다(fail-closed)
     plan_ok = verify_plan(plan)
     date_ok = plan.get("plan_date") == run_date
+    # 계정 초기화 전 계획은 같은 날짜라도 실행하지 않는다.
+    # created_at이 없으면 초기화 이후임을 증명할 수 없어 차단한다.
+    epoch_ok = after_account_epoch(plan.get("created_at"), None)
     records: list[dict] = []
     for item in plan.get("items") or []:
         code = item["stock_code"]
@@ -479,6 +483,9 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
             verdict = {"action": "SKIP", "reason_code": "plan_tampered",
                        "reasons": ["계획 체크섬 불일치로 전체 실행 거부"
                                    "(금액 수정/종목 추가 방지)"]}
+        elif not epoch_ok:
+            verdict = {"action": "SKIP", "reason_code": "plan_before_epoch",
+                       "reasons": ["계정 초기화 이전에 만든 계획이라 실행 거부"]}
         elif not date_ok:
             verdict = {"action": "SKIP", "reason_code": "plan_date_mismatch",
                        "reasons": [f"계획 날짜({plan.get('plan_date')})와 "
@@ -498,6 +505,18 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
             if verdict["reason_code"] != "already_done":
                 item["status"] = "skipped"
                 item["skip_reason_code"] = verdict["reason_code"]
+        elif (not isinstance(item.get("planned_amount_krw"), int)
+              or item["planned_amount_krw"] <= 0
+              or item["planned_amount_krw"] > 10_000_000
+              or item.get("tranche") not in (1, 2)):
+            record["action"] = "SKIP"
+            record["reason_code"] = "order_boundary"
+            record["reasons"] = record["reasons"] + [
+                "계획 금액/차수가 주문 경계 밖이라 건너뜀"]
+            record["reason"] = " / ".join(record["reasons"])
+            record["order_status"] = "order_boundary"
+            item["status"] = "skipped"
+            item["skip_reason_code"] = "order_boundary"
         else:  # EXECUTE
             price = int(quotes[code]["price"])
             budget = int(item["planned_amount_krw"])

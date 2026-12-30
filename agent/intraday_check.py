@@ -119,7 +119,8 @@ def load_sold_trigger_keys(log_dir: str | None) -> set[str]:
                 r = json.loads(line)
             except ValueError:
                 continue
-            if r.get("sold") and after_account_epoch(
+            if (r.get("sold") or r.get("sell_status") == "sell_error") \
+                    and after_account_epoch(
                     r.get("run_at"), r.get("date")):
                 key = _trigger_key(r)
                 if key:
@@ -197,9 +198,10 @@ def run_intraday(holdings: list[dict] | None = None,
             return records
     holdings = holdings or []
     codes = [h["stock_code"] for h in holdings]
-    if plan is None:
-        plan = load_plan(log_dir, run_date)
-    plan_codes = [i["stock_code"] for i in (plan or {}).get("items") or []
+    execution_plan = plan
+    if execution_plan is None:
+        execution_plan = load_plan(log_dir, run_date)
+    plan_codes = [i["stock_code"] for i in (execution_plan or {}).get("items") or []
                   if i.get("status") == "pending"]
     watch_codes = list(dict.fromkeys(codes + plan_codes))
 
@@ -263,43 +265,43 @@ def run_intraday(holdings: list[dict] | None = None,
         if price_error and not data_error:
             data_error = f"현재가 조회 실패: {price_error}"
 
-        plan = evaluate_holding(
+        sell_plan = evaluate_holding(
             h, score, disclosure, data_error=data_error, today=today)
-        trigger = (plan["reason_code"]
-                   if plan["reason_code"] in INTRADAY_TRIGGER_REASONS
-                   and plan["sell_qty"] > 0 else None)
+        trigger = (sell_plan["reason_code"]
+                   if sell_plan["reason_code"] in INTRADAY_TRIGGER_REASONS
+                   and sell_plan["sell_qty"] > 0 else None)
         record = {
             "record_type": "intraday",
             "date": run_date,
             "run_at": run_at,
             "stock_code": code,
-            "corp_name": plan.get("corp_name") or h.get("corp_name")
+            "corp_name": sell_plan.get("corp_name") or h.get("corp_name")
                          or NAMES.get(code),
-            "band": plan.get("band"),
+            "band": sell_plan.get("band"),
             "z2": (score or {}).get("z2"),
             "impairment_pct": (score or {}).get("impairment_pct"),
-            "warning": plan.get("warning"),
+            "warning": sell_plan.get("warning"),
             "disclosure_source": (disclosure or {}).get("source", "rule"),
-            "alert": plan.get("alert", False),
-            "alert_reasons": plan.get("alert_reasons", []),
+            "alert": sell_plan.get("alert", False),
+            "alert_reasons": sell_plan.get("alert_reasons", []),
             "disclosure_events": (disclosure or {}).get("events", []),
-            "held_qty": plan.get("held_qty"),
+            "held_qty": sell_plan.get("held_qty"),
             "current_price": current_price,
             "price_error": price_error,
             "data_error": data_error,
             "trigger": trigger,
             "trigger_rcept_no": (_sev3_rcept_no(disclosure)
                                  if trigger == "sell_severity3" else None),
-            "decision": plan["decision"] if trigger else "HOLD",
-            "daily_decision": plan["decision"],
-            "reason_code": plan["reason_code"],
-            "reasons": plan["reasons"],
-            "reason": " / ".join(plan["reasons"]),
-            "purchase_date": plan.get("purchase_date"),
-            "reentry_ban_until": plan.get("reentry_ban_until"),
-            "review_required": plan.get("review_required", False),
+            "decision": sell_plan["decision"] if trigger else "HOLD",
+            "daily_decision": sell_plan["decision"],
+            "reason_code": sell_plan["reason_code"],
+            "reasons": sell_plan["reasons"],
+            "reason": " / ".join(sell_plan["reasons"]),
+            "purchase_date": sell_plan.get("purchase_date"),
+            "reentry_ban_until": sell_plan.get("reentry_ban_until"),
+            "review_required": sell_plan.get("review_required", False),
             "sell_qty": 0,
-            "planned_sell_qty": plan["sell_qty"] if trigger else 0,
+            "planned_sell_qty": sell_plan["sell_qty"] if trigger else 0,
             "sold": False,
             "sell_status": "hold",
             "sell_error": None,
@@ -308,7 +310,7 @@ def run_intraday(holdings: list[dict] | None = None,
         if trigger:
             # 매도 가능 수량을 넘기지 않는다(미체결/결제 전 수량 보호).
             tradeable = h.get("tradeable_qty")
-            qty = plan["sell_qty"]
+            qty = sell_plan["sell_qty"]
             if tradeable is not None:
                 qty = min(qty, int(tradeable))
             record["sell_qty"] = qty
@@ -335,7 +337,7 @@ def run_intraday(holdings: list[dict] | None = None,
                     record["sell_error"] = str(e)
             else:
                 record["sell_status"] = "dry_run"
-        elif plan["sell_qty"] > 0:
+        elif sell_plan["sell_qty"] > 0:
             # distress/축소 등 긴급 트리거가 아닌 매도 계획은
             # 장중에는 실행하지 않고 다음 daily_run 판단으로 넘긴다.
             record["sell_status"] = "deferred_to_daily"
@@ -346,14 +348,14 @@ def run_intraday(holdings: list[dict] | None = None,
         records.append(record)
 
     # --- 실행 창 매수: 아침 계획 파일을 실행/대기/건너뛰기만 한다 ---
-    if plan and plan.get("items"):
+    if execution_plan and execution_plan.get("items"):
         urgent_blocks: dict[str, str] = {}
         for code in plan_codes:
             band = (scores.get(code) or {}).get("band")
             if band in ("critical", "distress"):
                 urgent_blocks[code] = f"{band} 구간 전환"
                 continue
-            item = next(i for i in plan["items"]
+            item = next(i for i in execution_plan["items"]
                         if i["stock_code"] == code)
             # 안전 게이트: 아침 이후 새 공시(신용 이벤트)는 강제
             # 실행에서도 통과시키지 않는다. 아침에 이미 알고 있던
@@ -393,7 +395,7 @@ def run_intraday(holdings: list[dict] | None = None,
                 except Exception:
                     quotes[code] = {"price": None, "change_pct": None}
         records.extend(execute_plan(
-            plan, now_time if now_time is not None
+            execution_plan, now_time if now_time is not None
             else datetime.now().time(), quotes=quotes,
             execute=execute, client=client,
             urgent_blocks=urgent_blocks,
@@ -401,7 +403,7 @@ def run_intraday(holdings: list[dict] | None = None,
             persist_plan=(lambda p: save_plan(log_dir, p))
             if log_dir else None))
         if log_dir:
-            save_plan(log_dir, plan)
+            save_plan(log_dir, execution_plan)
 
     _append_log(log_dir, run_date, records)
     return records

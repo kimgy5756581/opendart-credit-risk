@@ -53,7 +53,7 @@ class ShadowProfileTest(unittest.TestCase):
         self.assertNotIn("000660", cautious_codes)  # safe만
         self.assertNotIn("328130", bold_codes)      # distress는 둘 다 차단
         self.assertNotIn("328130", cautious_codes)
-        # 소극적인 놈은 예산 절반 + 상한 2.5%라 현금이 훨씬 많이 남는다
+        # 소극형은 예산 절반 + 상한 2.5%라 현금이 훨씬 많이 남는다
         self.assertGreater(bold["invested_pct"], cautious["invested_pct"])
         self.assertGreater(cautious["cash_pct"], 50.0)
         self.assertFalse(any(r["ordered"] for r in records))
@@ -82,7 +82,7 @@ class ShadowProfileTest(unittest.TestCase):
                 self.assertGreater(r["return_pct"], 0)
                 self.assertGreater(r["daily_return_pct"], 0)
                 self.assertGreater(r["equity_krw"], 10_000_000)
-            # 대담한 놈이 더 많이 투자했으니 상승장에서 수익률도 크다
+            # 대담형이 더 많이 투자했으니 상승장에서 수익률도 크다
             self.assertGreater(by_profile["bold"]["return_pct"],
                                by_profile["cautious"]["return_pct"])
             state = load_state(d, 10_000_000)

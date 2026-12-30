@@ -32,14 +32,16 @@ def allocatable_cash_from_detail(cash: dict | None) -> int:
     """
     if not cash:
         return 0
-    if (cash.get("cash_receivable_krw") or 0) > 0:
+    # 기준 필드는 전부 있어야 한다. 하나라도 없으면 남은 값으로
+    # 추정하지 않고 0으로 막는다(fail-closed).
+    required = ("d2_deposit_krw", "no_receivable_orderable_krw",
+                "cash_receivable_krw")
+    if any(cash.get(k) is None for k in required):
         return 0
-    values = [cash[k] for k in
-              ("d2_deposit_krw", "no_receivable_orderable_krw")
-              if cash.get(k) is not None]
-    if not values:
+    if int(cash["cash_receivable_krw"]) > 0:
         return 0
-    return max(0, int(min(values)))
+    return max(0, int(min(cash["d2_deposit_krw"],
+                          cash["no_receivable_orderable_krw"])))
 
 
 class KiwoomClient:
@@ -236,7 +238,8 @@ class KiwoomClient:
                 "no_receivable_orderable_krw":
                 num("100stk_ord_alow_amt")
                 if "100stk_ord_alow_amt" in data else None,
-                "cash_receivable_krw": num("ch_uncla")}
+                "cash_receivable_krw": num("ch_uncla")
+                if "ch_uncla" in data else None}
 
     def holdings(self) -> set[str]:
         """보유 종목코드 집합 (계좌평가잔고내역 kt00018)."""
@@ -244,7 +247,21 @@ class KiwoomClient:
 
     def order(self, stock_code: str, qty: int, price: int = 0,
               side: str = "buy", dry_run: bool = True) -> dict:
-        """모의 주문. dry_run=True(기본)면 전송하지 않고 계획만 반환한다."""
+        """모의 주문. dry_run=True(기본)면 전송하지 않고 계획만 반환한다.
+
+        주문 경계 가드: 종목코드/수량/가격/방향이 경계 밖이면
+        dry-run이어도 거부한다. 잘못된 방향이 매도로 해석되거나
+        0/음수 수량이 전송되는 일을 막는다.
+        """
+        if not (isinstance(stock_code, str) and len(stock_code) == 6
+                and stock_code.isdigit()):
+            raise ValueError(f"종목코드 형식이 아닙니다: {stock_code!r}")
+        if isinstance(qty, bool) or not isinstance(qty, int) or qty <= 0:
+            raise ValueError(f"주문 수량은 양의 정수여야 합니다: {qty!r}")
+        if isinstance(price, bool) or not isinstance(price, int) or price < 0:
+            raise ValueError(f"주문 가격은 0 이상 정수여야 합니다: {price!r}")
+        if side not in ("buy", "sell"):
+            raise ValueError(f"주문 방향은 buy/sell만 허용합니다: {side!r}")
         plan = {"stock_code": stock_code, "qty": qty, "price": price,
                 "side": side, "mock": self.mock, "dry_run": dry_run}
         if dry_run:

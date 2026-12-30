@@ -21,7 +21,7 @@
 (execution_window 참조). 매도 판단은 계획 모드에서도 아침에
 실행된다(의무 매도를 장중까지 미루지 않는다).
 
-같은 판단으로 그림자 포트폴리오 2종(대담한 놈/소극적인 놈)도
+같은 판단으로 그림자 포트폴리오 2종(대담형/소극형)도
 기록으로만 굴린다(shadow 참조). 실제 주문은 나가지 않고, 매일
 판단 로그에 record_type="shadow" 기록으로 가상 평가액과 수익률이
 남는다. --no-shadow로 끌 수 있다.
@@ -52,7 +52,8 @@ from candidates import (  # noqa: E402
 from disclosure_check import (  # noqa: E402
     apply_llm_warnings_file, attach_warnings, check_disclosures)
 from execution_window import (  # noqa: E402
-    after_account_epoch, build_plan, load_staged_state, save_plan)
+    _checksum, after_account_epoch, build_plan, load_plan,
+    load_staged_state, save_plan)
 from kiwoom_client import allocatable_cash_from_detail  # noqa: E402
 from guardrail import decide, fetch_scores  # noqa: E402
 from risk_budget import allocate  # noqa: E402
@@ -164,12 +165,53 @@ def load_env() -> None:
 
 
 def fetch_held_codes(client) -> set[str]:
-    """잔고(kt00018)에서 보유 종목코드 집합. 실패하면 경고만 하고 빈 집합."""
+    """잔고(kt00018)에서 보유 종목코드 집합.
+
+    실패하면 빈 집합으로 속이지 않고 중단한다. 보유를 모른 채
+    진행하면 이미 가진 종목을 다시 사거나 의무 매도를 놓친다.
+    """
     try:
         return client.holdings()
-    except Exception as e:  # 잔고 조회 실패가 운영 기록을 막으면 안 된다
-        print(f"경고: 잔고 조회 실패, 보유 종목 없이 진행: {e}", file=sys.stderr)
-        return set()
+    except Exception as e:
+        raise RuntimeError(f"잔고 조회 실패로 중단: {e}") from e
+
+
+def today_traded_codes(log_dir: str | None, run_date: str):
+    """오늘 이미 주문/매도한 종목 집합(재실행 중복 방지).
+
+    매수 ordered, 매도 sold, 그리고 응답을 못 받은 매도
+    (sell_error, 체결 여부 불확실)를 포함한다. 계정 초기화 전
+    기록은 제외한다.
+    """
+    bought: set[str] = set()
+    sold: set[str] = set()
+    if not log_dir:
+        return bought, sold
+    stamp = run_date.replace("-", "")
+    for name in (f"decisions-{stamp}.jsonl", f"intraday-{stamp}.jsonl"):
+        path = os.path.join(log_dir, name)
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as fh:
+                lines = fh.readlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            code = r.get("stock_code")
+            if not code or not after_account_epoch(
+                    r.get("run_at"), r.get("date")):
+                continue
+            if r.get("record_type") == "sell" or r.get("record_type") == "intraday":
+                if r.get("sold") or r.get("sell_status") == "sell_error":
+                    sold.add(code)
+            elif r.get("ordered"):
+                bought.add(code)
+    return bought, sold
 
 
 def _price(client, code: str) -> int:
@@ -360,15 +402,15 @@ def run_daily(candidates: list[str] | None = None,
         if not getattr(client, "mock", False):
             raise RuntimeError("실계좌 주문은 비활성화되어 있습니다(모의투자만 허용).")
 
-    # 보유 종목: 실제 실행이면 잔고에서 조회. 실패하면 매도 없이 진행
-    # (fail-safe: 잔고를 모르면 팔지 않는다).
+    # 보유 종목: 실제 실행이면 잔고에서 조회. 실패하면 전체 중단.
+    # 보유를 모른 채 매수하면 중복 매수와 의무 매도 누락이 생긴다.
     if holdings is None and real_run and client is not None:
         try:
             holdings = client.holdings_detail()
         except Exception as e:
-            print(f"경고: 잔고 조회 실패, 매도 판단 없이 진행: {e}",
-                  file=sys.stderr)
-            holdings = []
+            raise RuntimeError(f"잔고 조회 실패로 중단: {e}") from e
+    already_bought_today, already_sold_today = today_traded_codes(
+        log_dir, run_date)
     holdings = holdings or []
     held_codes |= {h["stock_code"] for h in holdings}
     if purchase_dates is None or reentry_bans is None:
@@ -565,7 +607,15 @@ def run_daily(candidates: list[str] | None = None,
                 "sell_error": None,
                 "ord_no": None,
             }
-            if plan["sell_qty"] > 0:
+            if plan["stock_code"] in already_sold_today \
+                    and plan["sell_qty"] > 0:
+                record["sell_qty"] = 0
+                record["sell_status"] = "already_sold_today"
+                record["reasons"] = record["reasons"] + [
+                    "오늘 이미 매도한 기록이 있어 중복 매도하지 않음"]
+                record["reason"] = " / ".join(record["reasons"])
+                sold_today.add(plan["stock_code"])
+            elif plan["sell_qty"] > 0:
                 sold_today.add(plan["stock_code"])
                 if execute:
                     try:
@@ -583,6 +633,7 @@ def run_daily(candidates: list[str] | None = None,
 
     # 공시 경고 단계: 차단 결정은 규칙 엔진 몫이고, 경고는 비중만 줄인다.
     disclosure_warnings = dict(disclosure_warnings or {})
+    disclosure_failed_codes: set[str] = set()
     for code, warning in (sell_disclosures or {}).items():
         disclosure_warnings.setdefault(code, warning)
     if real_run and result["pass"]:
@@ -595,8 +646,12 @@ def run_daily(candidates: list[str] | None = None,
                     items={p["stock_code"]: p for p in result["pass"]},
                     llm_warnings_path=llm_warnings_path,
                     today=date.fromisoformat(run_date)))
-            except Exception as e:  # 공시 조회 실패가 운영 기록을 막으면 안 된다
-                print(f"경고: 공시 확인 실패, 경고 0으로 진행: {e}", file=sys.stderr)
+            except Exception as e:
+                # 공시를 못 보면 경고 0으로 속이지 않는다. 해당
+                # 종목은 오늘 매수에서 제외한다(fail-closed).
+                print(f"경고: 공시 확인 실패, 해당 종목 매수 제외: {e}",
+                      file=sys.stderr)
+                disclosure_failed_codes.update(missing)
     if llm_warnings_path and disclosure_warnings:
         # 주입된 경고에도 파일 적용. 이미 적용된 종목은 규칙 단계
         # 기준 +1 상한이라 중복 적용으로 더 오르지 않는다.
@@ -629,7 +684,9 @@ def run_daily(candidates: list[str] | None = None,
                                               disclosure_warnings)
                    if (use_funnel or p["stock_code"] not in held_codes)
                    and p["stock_code"] not in sold_today
-                   and p["stock_code"] not in banned_codes]
+                   and p["stock_code"] not in banned_codes
+                   and p["stock_code"] not in already_bought_today
+                   and p["stock_code"] not in disclosure_failed_codes]
     allocated = {a["stock_code"]: a for a in allocate(to_allocate)}
 
     # 배분 현금 상한: 고정 원금이 아니라 실제 주문가능 현금 기준.
@@ -670,7 +727,9 @@ def run_daily(candidates: list[str] | None = None,
         verdict0 = short_term_results.get(code0)
         if verdict0 and code0 not in held_codes:
             _w, amt0 = apply_short_term(w0, amt0, verdict0)
-        if code0 in sold_today or code0 in banned_codes:
+        if code0 in sold_today or code0 in banned_codes \
+                or code0 in already_bought_today \
+                or code0 in disclosure_failed_codes:
             amt0 = 0
         raw_amounts[code0] = amt0
     total_raw = sum(raw_amounts.values())
@@ -754,16 +813,22 @@ def run_daily(candidates: list[str] | None = None,
             "ordered": False,
             "order_status": "blocked" if blocked else
                             ("skip_sold_today" if code in sold_today else
-                             ("skip_reentry_ban" if code in banned_codes else
+                             ("skip_already_ordered_today"
+                              if code in already_bought_today else
+                              ("skip_disclosure_error"
+                               if code in disclosure_failed_codes else
+                               ("skip_reentry_ban" if code in banned_codes else
                               ("skip_held" if held else
                               ("deferred" if verdict and verdict["decision"] == "DEFER"
                                else "excluded_short_term" if verdict
                                and verdict["decision"] == "EXCLUDE"
-                               else "dry_run")))),
+                               else "dry_run")))))),
             "ord_no": None,
         }
         if execute and not plan_only and not blocked and not held \
                 and code not in sold_today and code not in banned_codes \
+                and code not in already_bought_today \
+                and code not in disclosure_failed_codes \
                 and amount > 0:
             try:
                 price = _price(client, code)
@@ -892,7 +957,21 @@ def run_daily(candidates: list[str] | None = None,
                           allocatable_cash_krw=allocatable,
                           held_codes=held_codes,
                           capital_krw=capital)
-        plan_items = {i["stock_code"]: i for i in plan["items"]}
+        # 재실행이 오늘 계획을 덮어써 실행 완료 항목을 pending으로
+        # 되돌리면 중복 매수가 된다. 비pending 항목은 보존하고
+        # 같은 종목의 새 항목은 버린다.
+        existing_plan = load_plan(log_dir, run_date) if log_dir else None
+        if existing_plan:
+            preserved = [i for i in existing_plan.get("items") or []
+                         if i.get("status") != "pending"]
+            if preserved:
+                preserved_codes = {i["stock_code"] for i in preserved}
+                plan["items"] = preserved + [
+                    i for i in plan["items"]
+                    if i["stock_code"] not in preserved_codes]
+                plan["checksum"] = _checksum(run_date, plan["items"])
+        plan_items = {i["stock_code"]: i for i in plan["items"]
+                      if i.get("status") == "pending"}
         for r in records:
             item = plan_items.get(r["stock_code"]) \
                 if r.get("record_type") == "decision" else None
@@ -976,7 +1055,7 @@ def main() -> None:
 
     load_env()
     client = None
-    holdings: list[dict] = []
+    holdings = None
     if args.execute or args.skip_held or os.environ.get("KIWOOM_APP_KEY"):
         from kiwoom_client import KiwoomClient
         try:
@@ -986,15 +1065,6 @@ def main() -> None:
                 raise
             print(f"경고: {e} 단기 층은 연기 판정으로 기록됩니다.",
                   file=sys.stderr)
-    if client is not None:
-        # 보유 종목 매도 판단이 매수보다 먼저다. 잔고 조회 실패 시
-        # 매도 없이 진행한다(fail-safe).
-        try:
-            holdings = client.holdings_detail()
-        except Exception as e:
-            print(f"경고: 잔고 조회 실패, 매도 판단 없이 진행: {e}",
-                  file=sys.stderr)
-
     records = run_daily(candidates=args.codes or None, holdings=holdings,
                         execute=args.execute, client=client,
                         capital=args.capital, max_per_stock=args.max_per_stock,

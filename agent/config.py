@@ -26,7 +26,7 @@ MAX_PRICE_KRW = SEAT_AMOUNT_KRW // 2          # 250,000원
 MIN_AVG_TRADING_VALUE_20D_KRW = SEAT_AMOUNT_KRW * 1000
 
 # 그림자 포트폴리오 상한도 본체 자리 기준의 배수로 맞춘다.
-# 대담한 놈은 위험 예산 2배에 맞춰 상한도 2배, 소극적인 놈은
+# 대담형은 위험 예산 2배에 맞춰 상한도 2배, 소극형은
 # 위험 예산 절반에 맞춰 상한도 절반이다. 종목당 위험량 상한은
 # 본체와 같은 원칙으로 비중 상한과 같은 값을 쓴다.
 SHADOW_BOLD_CAP_PCT = SEAT_PCT * 2.0          # 10%
