@@ -18,6 +18,29 @@ from collections import Counter
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 
 
+def gate_shadow_eligible(record: dict) -> bool:
+    """그림자 게이트 표본 관측인지 여부(재생 분석과 같은 규칙).
+
+    주문 경계 밖 항목(planned 비정수·0 이하·상한 초과, 차수
+    비정상)과 dry-run 관측은 표본이 아니다. planned보다 비싼
+    관측은 여기서 거르지 않는다: 조합별 종결 판정은 재생
+    분석이 맡고, 요약은 관측 수 모니터링이다. 단 요약 집계는
+    한 주를 살 수 있는 관측만 센다(아래 summarize 참조).
+    execution_window.orderable_item과 같은 경계를 유지한다.
+    """
+    planned = record.get("planned_amount_krw")
+    tranche = record.get("tranche")
+    if type(planned) is not int or not 0 < planned <= 10_000_000:
+        return False
+    if type(tranche) is not int or tranche not in (1, 2):
+        return False
+    # dry_run=False가 명시된 정규 실행 기록만 표본이다. 표시
+    # 없는 옛 기록을 일부만(order_status=dry_run) 제외하면
+    # 실주문 판정에 따라 표본이 골라지는 비대칭이 생기고,
+    # 남은 옛 dry-run SKIP이 실제 진입을 종결시킬 수도 있다.
+    return record.get("dry_run") is False
+
+
 def load_logs(log_dir: str = LOG_DIR) -> list[dict]:
     records = []
     paths = sorted(glob.glob(os.path.join(log_dir, "decisions-*.jsonl"))
@@ -168,7 +191,16 @@ def summarize(records: list[dict]) -> dict:
     for r in executions:
         shadow = r.get("gate_shadow") or {}
         combos = shadow.get("combos") or []
-        if not combos:
+        if not combos or not gate_shadow_eligible(r):
+            continue
+        # 한 주를 살 수 없는 관측(planned<현재가)은 요약 관측
+        # 수에서 뺀다. 재생 분석은 조합별 종결을 위해 기록을
+        # 보지만, 모니터링 숫자는 살 수 있는 관측 기준이다.
+        try:
+            price = int(r.get("current_price"))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if price <= 0 or price > r["planned_amount_krw"]:
             continue
         gate_observations += 1
         live_action = next((c["action"] for c in combos

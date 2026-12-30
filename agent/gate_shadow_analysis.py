@@ -12,6 +12,13 @@
 1/5/20거래일 종가 수익률을 계산한다. 거래일은 CSV에 있는
 날짜 순서로 센다. 가격 파일이 없으면 진입 통계만 낸다.
 
+표본 정의: 유효한 아침 계획 금액으로 한 주 이상 매수 가능한
+정규 운영 관측에서 각 조합의 대기·진입·종료를 독립적으로
+재생한다. 장중 계좌 현금 경쟁은 반영하지 않는다. is_live는
+실제 체결 여부가 아니라 실주문에 쓰는 임계값 조합을 뜻한다.
+dry_run=False가 명시되지 않은 옛 기록은 표본에서 제외한다
+(일부만 제외하면 실주문 판정 기준 비대칭이 생긴다).
+
 판정 기준(사전 고정, 운영 중 바꾸지 않는다):
 - 조합이 실주문 조합과 실제로 갈린 계획 항목이 20건 미만이면
   결론을 내지 않는다(관측 부족으로 보고).
@@ -29,10 +36,28 @@ import os
 import statistics
 from collections import defaultdict
 
-from summary import LOG_DIR, dedupe_records, load_logs
+from summary import (LOG_DIR, dedupe_records, gate_shadow_eligible,
+                     load_logs)
 
 HORIZONS = (1, 5, 20)
 MIN_DIVERGED_ITEMS = 20
+
+
+def _affordable(record: dict) -> bool:
+    """계획 금액으로 한 주 이상 살 수 있는 관측인지 여부.
+
+    현금 상한(장중 잔액·주문 순서)은 표본 조건이 아니다.
+    조합마다 현금 경로가 달라 실주문 조합의 현금 부족으로
+    표본을 고르면 비교가 비대칭이 된다. 기준은 아침 계획에
+    확정된 planned 금액이다.
+    """
+    planned = record.get("planned_amount_krw")
+    try:
+        price = int(record.get("current_price"))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return (price > 0 and isinstance(planned, (int, float))
+            and price <= planned)
 
 
 def replay(records: list[dict]) -> dict:
@@ -40,8 +65,13 @@ def replay(records: list[dict]) -> dict:
 
     반환: {(date, code, tranche): {combo_key: {entered, run_at,
     price, down_pct, up_pct, is_live}}}
-    같은 항목의 관측은 run_at 시간순으로 보고, 조합별 첫
-    EXECUTE가 진입이다. 그 뒤 관측은 그 조합에 대해 무시한다.
+    같은 항목의 관측은 run_at 시간순으로 본다. 조합별로 첫
+    EXECUTE(한 주를 살 수 있는 관측)가 진입이고, SKIP은 그
+    조합의 그날 종결이다. planned보다 비싼 관측에서 EXECUTE한
+    조합도 금액 부족(amount_below_price)으로 종결돼 이후
+    가격 하락에 되살아나지 않는다. 기다리던(WAIT) 조합은
+    이후 관측에서 진입할 수 있다. 하루 종일 한 주도 살 수
+    없었던 항목은 표본에서 뺀다(분모 오염 방지).
     """
     items: dict[tuple, list[dict]] = defaultdict(list)
     for r in dedupe_records(records):
@@ -49,16 +79,19 @@ def replay(records: list[dict]) -> dict:
             continue
         if not (r.get("gate_shadow") or {}).get("combos"):
             continue
-        # 과거 로그 소급 필터: planned<=0 기록은 표본이 아니다.
-        planned_amt = r.get("planned_amount_krw")
-        if isinstance(planned_amt, (int, float)) and planned_amt <= 0:
+        # 과거 로그 소급 필터: 주문 경계 밖·dry-run 기록은
+        # 표본이 아니다(summary.gate_shadow_eligible와 동일).
+        if not gate_shadow_eligible(r):
             continue
         key = (r.get("date"), r.get("stock_code"), r.get("tranche"))
         items[key].append(r)
     result: dict[tuple, dict] = {}
     for key, observations in items.items():
+        if not any(_affordable(r) for r in observations):
+            continue
         observations.sort(key=lambda r: str(r.get("run_at") or ""))
         combos: dict[str, dict] = {}
+        closed: set[str] = set()
         for r in observations:
             for c in r["gate_shadow"]["combos"]:
                 ckey = f"{c['down_pct']:+g}/{c['up_pct']:+g}"
@@ -66,9 +99,16 @@ def replay(records: list[dict]) -> dict:
                     "down_pct": c["down_pct"], "up_pct": c["up_pct"],
                     "is_live": bool(c.get("is_live")),
                     "entered": False, "run_at": None, "price": None})
-                if not entry["entered"] and c["action"] == "EXECUTE":
-                    entry.update(entered=True, run_at=r.get("run_at"),
-                                 price=r.get("current_price"))
+                if ckey in closed:
+                    continue
+                if c["action"] == "SKIP":
+                    closed.add(ckey)
+                elif c["action"] == "EXECUTE":
+                    closed.add(ckey)
+                    if _affordable(r):
+                        entry.update(entered=True,
+                                     run_at=r.get("run_at"),
+                                     price=r.get("current_price"))
         result[key] = combos
     return result
 

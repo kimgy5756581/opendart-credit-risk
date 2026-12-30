@@ -93,6 +93,7 @@ class GateShadowTest(unittest.TestCase):
             return {
                 "record_type": "execution", "date": "2026-12-31",
                 "run_at": run_at, "stock_code": "005930", "tranche": 1,
+                "planned_amount_krw": 500000, "dry_run": False,
                 "current_price": price, "change_pct": change,
                 "gate_shadow": gate_shadow_verdicts(
                     item, run_at[11:16],
@@ -123,8 +124,16 @@ class GateShadowTest(unittest.TestCase):
             quotes={"005930": {"price": 10000, "change_pct": -4.0}},
             execute=False, run_date="2026-12-31",
             run_at="2026-12-31T11:00:00+09:00")
+        # dry-run 원본은 집계에서 제외된다.
+        self.assertEqual(
+            summarize(records)["gate_shadow"]["observations"], 0)
+        self.assertEqual(replay(records), {})
         for r in records:
             r["date"] = "2026-12-31"
+            # dry-run 관측은 표본이 아니므로, 정규 실행 관측으로
+            # 바꿔 집계 자체를 검증한다.
+            r["dry_run"] = False
+            r["order_status"] = "accepted"
         summary = summarize(records)
         gate = summary["gate_shadow"]
         self.assertEqual(gate["observations"], 1)
@@ -190,7 +199,24 @@ class GateShadowTest(unittest.TestCase):
             quotes={"005930": {"price": 10000, "change_pct": -1.0}},
             execute=False, run_date="2027-01-04",
             run_at="2027-01-04T11:00:00+09:00")
-        self.assertEqual(plan2["items"][0]["status"], "skipped")
+        # dry-run은 상태를 바꾸지 않는다.
+        self.assertEqual(plan2["items"][0]["status"], "pending")
+        # 실제 실행에서만 pending이 skipped가 된다.
+        class FakeClient:
+            mock = True
+
+            def cash_detail(self):
+                return {"ord_psbl_cash": "10000000"}
+
+            def order(self, *args, **kwargs):
+                raise AssertionError("SKIP이라 주문하면 안 된다")
+        plan3 = make_plan()
+        execute_plan(
+            plan3, "11:00",
+            quotes={"005930": {"price": 10000, "change_pct": -1.0}},
+            execute=True, client=FakeClient(), run_date="2027-01-04",
+            run_at="2027-01-04T11:00:00+09:00")
+        self.assertEqual(plan3["items"][0]["status"], "skipped")
 
     def test_replay_excludes_zero_planned_past_logs(self):
         item = {"stock_code": "005930", "status": "pending"}
@@ -204,6 +230,166 @@ class GateShadowTest(unittest.TestCase):
                 item, "11:00", {"price": 10000, "change_pct": -1.0}),
         }
         self.assertEqual(replay([rec]), {})
+
+    def _obs(self, run_at, change, price, planned=500000,
+             dry_run=False):
+        item = {"stock_code": "005930", "status": "pending"}
+        return {
+            "record_type": "execution", "date": "2026-12-31",
+            "run_at": run_at, "stock_code": "005930", "tranche": 1,
+            "planned_amount_krw": planned, "dry_run": dry_run,
+            "current_price": price, "change_pct": change,
+            "gate_shadow": gate_shadow_verdicts(
+                item, run_at[11:16],
+                {"price": price, "change_pct": change}),
+        }
+
+    def test_amount_below_price_combo_terminal_strict_recovers(self):
+        # 하루 종일 한 주도 살 수 없으면 항목 자체가 표본에서
+        # 빠진다.
+        # 상승 게이트 사례(전일 종가 10,000원): +7% 조합은
+        # 10,600원에 금액 부족 종결, +5% 조합은 기다렸다가
+        # 10,400원에 진입한다.
+        records = [self._obs("2026-12-31T11:00:00+09:00", 6.0,
+                             10600, planned=10500),
+                   self._obs("2026-12-31T14:00:00+09:00", 4.0,
+                             10400, planned=10500)]
+        combos = replay(records)[("2026-12-31", "005930", 1)]
+        self.assertFalse(combos["-5/+7"]["entered"])
+        self.assertTrue(combos["-5/+5"]["entered"])
+        self.assertEqual(combos["-5/+5"]["price"], 10400)
+        only_expensive = records[:1]
+        self.assertEqual(replay(only_expensive), {})
+
+    def test_skip_is_terminal_in_replay(self):
+        # 15:00 강제 시각 게이트 SKIP 뒤 15:10 회복해도 진입이
+        # 생기지 않는다. WAIT 뒤 회복 진입은 유지된다.
+        records = [self._obs("2026-12-31T15:00:00+09:00", -6.0, 9400),
+                   self._obs("2026-12-31T15:10:00+09:00", -1.0, 9900)]
+        combos = replay(records)[("2026-12-31", "005930", 1)]
+        self.assertFalse(combos["-5/+7"]["entered"])
+        self.assertTrue(combos["-7/+7"]["entered"])
+        self.assertEqual(combos["-7/+7"]["run_at"],
+                         records[0]["run_at"])
+        self.assertEqual(combos["-7/+7"]["price"], 9400)
+
+    def test_order_boundary_and_dry_run_not_sample(self):
+        for planned in (20000000, 500000.0, None, True):
+            rec = self._obs("2026-12-31T11:00:00+09:00", -1.0,
+                            10000, planned=planned)
+            self.assertEqual(replay([rec]), {}, planned)
+        dry = self._obs("2026-12-31T11:00:00+09:00", -1.0, 10000,
+                        dry_run=True)
+        self.assertEqual(replay([dry]), {})
+        # 현금 상한은 표본 조건이 아니다: planned 기준 진입 유지.
+        cash_capped = self._obs("2026-12-31T11:00:00+09:00", -4.0,
+                                10000)
+        cash_capped.update(cash_capped=True,
+                           available_cash_krw=5000,
+                           reason_code="amount_below_price")
+        combos = replay([cash_capped])[("2026-12-31", "005930", 1)]
+        self.assertTrue(combos["-5/+7"]["entered"])
+
+    def test_dry_run_keeps_status_for_all_skip_reasons(self):
+        import copy
+        for now, change, planned, reason in (
+                ("15:00", -8.0, None, "safety_gate_at_force"),
+                ("11:00", -1.0, 5000, "amount_below_price"),
+                ("11:00", -1.0, 20000000, "order_boundary")):
+            plan = make_plan()
+            if planned is not None:
+                plan["items"][0]["planned_amount_krw"] = planned
+                from execution_window import _checksum
+                plan["checksum"] = _checksum(
+                    plan["plan_date"], plan["items"],
+                    cancelled_staged=plan.get("cancelled_staged"),
+                    window=plan.get("window"),
+                    created_at=plan.get("created_at"))
+            before = copy.deepcopy(plan)
+            records = execute_plan(
+                plan, now,
+                quotes={"005930": {"price": 10000,
+                                   "change_pct": change}},
+                execute=False, run_date="2026-12-31",
+                run_at=f"2026-12-31T{now}:00+09:00")
+            self.assertEqual(plan, before, (now, change, planned))
+            self.assertEqual(records[0]["action"], "SKIP")
+            self.assertEqual(records[0]["reason_code"], reason)
+            self.assertTrue(records[0]["dry_run"])
+
+    def test_old_records_without_dry_run_flag_not_sample(self):
+        rec = self._obs("2026-12-31T11:00:00+09:00", -1.0, 10000)
+        del rec["dry_run"]
+        self.assertEqual(replay([rec]), {})
+        # 문자열 시세도 주문 경로처럼 정수로 읽는다.
+        rec2 = self._obs("2026-12-31T11:00:00+09:00", -1.0, 10000)
+        rec2["current_price"] = "10000"
+        combos = replay([rec2])[("2026-12-31", "005930", 1)]
+        self.assertTrue(combos["-5/+7"]["entered"])
+        # tranche 비정상 기록은 소급 제외된다.
+        rec3 = self._obs("2026-12-31T11:00:00+09:00", -1.0, 10000)
+        rec3["tranche"] = 3
+        self.assertEqual(replay([rec3]), {})
+
+    def test_wait_then_recovery_entry_counts(self):
+        records = [self._obs("2026-12-31T11:00:00+09:00", -4.0, 9600),
+                   self._obs("2026-12-31T14:00:00+09:00", -1.0, 9900)]
+        combos = replay(records)[("2026-12-31", "005930", 1)]
+        self.assertTrue(combos["-3/+7"]["entered"])
+        self.assertEqual(combos["-3/+7"]["price"], 9900)
+
+    def test_caller_shadow_key_uses_order_boundary(self):
+        from execution_window import _checksum, orderable_item
+        from summary import gate_shadow_eligible
+        for planned, tranche in ((10000000, 1), (10000001, 1),
+                                 (500000, 3), (500000.0, 1),
+                                 (None, 1), (500000, 2)):
+            eligible = orderable_item(planned, tranche)
+            self.assertEqual(eligible, gate_shadow_eligible({
+                "planned_amount_krw": planned, "tranche": tranche,
+                "dry_run": False}), (planned, tranche))
+        plan = make_plan()
+        plan["items"][0]["planned_amount_krw"] = 20000000
+        plan["checksum"] = _checksum(
+            plan["plan_date"], plan["items"],
+            cancelled_staged=plan.get("cancelled_staged"),
+            window=plan.get("window"),
+            created_at=plan.get("created_at"))
+        records = execute_plan(
+            plan, "11:00",
+            quotes={"005930": {"price": 10000, "change_pct": -1.0}},
+            execute=False, run_date="2026-12-31",
+            run_at="2026-12-31T11:00:00+09:00")
+        self.assertEqual(records[0]["reason_code"], "order_boundary")
+        self.assertNotIn("gate_shadow", records[0])
+
+    def test_dry_run_does_not_persist_plan_file(self):
+        import tempfile
+        from execution_window import load_plan, save_plan
+        with tempfile.TemporaryDirectory() as log_dir:
+            plan = make_plan()
+            save_plan(log_dir, plan)
+            calls = []
+            records = execute_plan(
+                plan, "15:00",
+                quotes={"005930": {"price": 10000,
+                                   "change_pct": -8.0}},
+                execute=False, run_date="2026-12-31",
+                run_at="2026-12-31T15:00:00+09:00",
+                persist_plan=lambda p: calls.append(p),
+                log_dir=log_dir)
+            self.assertEqual(records[0]["reason_code"],
+                             "safety_gate_at_force")
+            self.assertEqual(calls, [])
+            saved = load_plan(log_dir, "2026-12-31")
+            self.assertEqual(saved["items"][0]["status"], "pending")
+
+    def test_summary_excludes_unaffordable_observation(self):
+        rec = self._obs("2026-12-31T11:00:00+09:00", -4.0, 10000,
+                        planned=5000)
+        rec["date"] = "2026-12-31"
+        gate = summarize([rec])["gate_shadow"]
+        self.assertEqual(gate["observations"], 0)
 
     def test_combo_grid_is_the_agreed_one(self):
         self.assertEqual(GATE_SHADOW_DOWN_PCTS, (-3.0, -5.0, -7.0))

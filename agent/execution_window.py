@@ -55,6 +55,7 @@ daily_run은 판단만 내려 계획 파일(logs/plan-YYYYMMDD.json)로 남기�
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -108,6 +109,19 @@ INTRADAY_SHOCK_UP_PCT = SAFETY_GATE_UP_PCT
 GATE_SHADOW_VERSION = "gate-shadow-v1-20261230"
 GATE_SHADOW_DOWN_PCTS = (-3.0, -5.0, -7.0)
 GATE_SHADOW_UP_PCTS = (5.0, 7.0, 10.0)
+
+# 주문 경계: 계획 금액이 이 값을 넘거나 차수가 1/2가 아니면
+# 실제 주문 경로가 order_boundary로 건너뛴다. 그림자 표본도
+# 같은 경계로 거른다(summary.py의 gate_shadow_eligible와 동일
+# 규칙 유지). planned가 없거나 비정수인 항목은 한 번도 살 수
+# 없으므로 표본이 아니다.
+ORDER_BOUNDARY_KRW = 10_000_000
+
+
+def orderable_item(planned, tranche) -> bool:
+    return (type(planned) is int
+            and 0 < planned <= ORDER_BOUNDARY_KRW
+            and type(tranche) is int and tranche in (1, 2))
 
 # 계획에 들어갈 수 없는 아침 판단 상태. 차단/연기/제외/재진입 금지/
 # 같은 날 매도 종목은 장중 층이 되살릴 수 없다.
@@ -734,6 +748,9 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
             "order_error": None,
             "ord_no": None,
             "disclosure_unverified_reason": disclosure_unverified.get(code),
+            # dry-run 관측은 그림자 표본이 아니다(관측 주기가
+            # 정규 실행과 달라 진입 시점을 만들 수 있다).
+            "dry_run": not execute,
         }
         if not plan_ok:
             verdict = {"action": "SKIP", "reason_code": "plan_tampered",
@@ -757,12 +774,15 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
         # 게이트 그림자 실험: 같은 시세로 9개 조합의 가상 판정을
         # 기록만 한다. 실주문 판정(verdict)은 바꾸지 않는다.
         # 계획 무결성/날짜/초기화 검사를 통과한 경우에만 남긴다.
-        # planned<=0(현금 축소로 0원 된 2차 등)은 살 수 없는 항목이라
-        # 그림자 표본이 아니다. 키 없음=표본 아님 규칙을 유지한다.
-        # planned가 없는 수작업 항목은 기존대로 기록한다.
-        planned_amt = item.get("planned_amount_krw")
-        shadow_sample = not (isinstance(planned_amt, (int, float))
-                             and planned_amt <= 0)
+        # 주문 경계 밖 항목(planned<=0·상한 초과·비정수·차수
+        # 비정상)은 한 번도 살 수 없어 그림자 표본이 아니다.
+        # 키 없음=표본 아님 규칙을 유지한다. planned보다 비싼
+        # 관측은 기록을 남긴다: 그 조합은 금액 부족으로 종결
+        # 되지만, 기다리던 엄격한 조합이 가격 하락 뒤 진입하는
+        # 경우는 게이트가 만든 실제 차이라 재생에서 봐야 한다
+        # (조합별 종결은 gate_shadow_analysis.replay가 맡는다).
+        shadow_sample = orderable_item(item.get("planned_amount_krw"),
+                                       item.get("tranche"))
         if plan_ok and date_ok and epoch_ok and shadow_sample:
             record["gate_shadow"] = gate_shadow_verdicts(
                 item, now, quotes.get(code), urgent_blocks.get(code),
@@ -775,21 +795,23 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
             # pending만 skipped로 바꾼다. 이미 주문이 나간 상태
             # (accepted/ordering 등)를 날짜·체크섬·초기화 검사가
             # skipped로 덮으면 2차 나머지가 사라진다.
-            if item.get("status") == "pending":
+            # dry-run은 상태를 바꾸지 않는다(문서화된 계약).
+            # dry-run이 skipped로 만들면 이후 실제 실행이
+            # already_done으로 기회를 잃는다.
+            if execute and item.get("status") == "pending":
                 item["status"] = "skipped"
                 item["skip_reason_code"] = verdict["reason_code"]
-        elif (not isinstance(item.get("planned_amount_krw"), int)
-              or item["planned_amount_krw"] <= 0
-              or item["planned_amount_krw"] > 10_000_000
-              or item.get("tranche") not in (1, 2)):
+        elif not orderable_item(item.get("planned_amount_krw"),
+                                item.get("tranche")):
             record["action"] = "SKIP"
             record["reason_code"] = "order_boundary"
             record["reasons"] = record["reasons"] + [
                 "계획 금액/차수가 주문 경계 밖이라 건너뜀"]
             record["reason"] = " / ".join(record["reasons"])
             record["order_status"] = "order_boundary"
-            item["status"] = "skipped"
-            item["skip_reason_code"] = "order_boundary"
+            if execute:
+                item["status"] = "skipped"
+                item["skip_reason_code"] = "order_boundary"
         else:  # EXECUTE
             price = int(quotes[code]["price"])
             budget = int(item["planned_amount_krw"])
@@ -807,8 +829,9 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
                     "계획 금액이 1주 가격보다 작아 건너뜀"]
                 record["reason"] = " / ".join(record["reasons"])
                 record["order_status"] = "amount_below_price"
-                item["status"] = "skipped"
-                item["skip_reason_code"] = "amount_below_price"
+                if execute:
+                    item["status"] = "skipped"
+                    item["skip_reason_code"] = "amount_below_price"
             elif not execute:
                 record["order_status"] = "dry_run"
             else:
@@ -936,6 +959,10 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
     없으면(테스트 등 메모리 호출) 같은 계획 내용끼리만 잠금을
     공유하고 파일 상태 재읽기는 없다.
     """
+    if not execute:
+        # dry-run은 호출자 객체도 바꾸지 않는다. 잠금 안 파일
+        # 재조회가 plan을 교체하므로 지역 사본으로 평가한다.
+        plan = copy.deepcopy(plan)
     quotes = quotes or {}
     run_date = run_date or plan.get("plan_date")
     run_at = run_at or datetime.now().astimezone() \
@@ -993,6 +1020,11 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
             plan.update(fresh)
             persist = persist_plan or (lambda p: save_plan(log_dir, p))
             records = run_locked(persist)
+            if not execute:
+                # dry-run은 계획 파일을 쓰지 않는다. 상태 변경
+                # 차단과 함께, 점검 실행이 실제 실행 기회를
+                # 소멸시키지 않게 한다.
+                return records
             try:
                 persist(plan)  # 최종 상태 저장까지 잠금 안에서 끝낸다
             except Exception as e:
