@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from daily_run import run_daily  # noqa: E402
+from daily_run import collect_shadow_prices, run_daily  # noqa: E402
 from shadow import (PROFILES, TYPE_PROFILES, initial_state,  # noqa: E402
                     load_state, run_shadow, select_from_queues_detailed)
 from summary import load_logs, summarize  # noqa: E402
@@ -287,6 +287,66 @@ class ShadowDailyIntegrationTest(unittest.TestCase):
             self.assertIn("bold", s["shadow_profiles"])
             self.assertIn("cautious", s["shadow_profiles"])
             self.assertIsNotNone(s["shadow_profiles"]["bold"]["return_pct"])
+
+    def test_current_price_first_last_close_only_fallback(self):
+        class Client:
+            def stock_info(self, code):
+                if code == "000660":
+                    raise RuntimeError("429")
+                return {"cur_prc": "-30000"}
+        short = {
+            "005930": {"decision": "PASS",
+                       "indicators": {"last_close": 20_000}},
+            "000660": {"decision": "PASS",
+                       "indicators": {"last_close": 20_000}},
+        }
+        prices, sources = collect_shadow_prices(
+            Client(), ["005930", "000660"], short_term_results=short)
+        self.assertEqual(prices, {"005930": 30_000, "000660": 20_000})
+        self.assertEqual(sources, {"005930": "current",
+                                   "000660": "last_close_fallback"})
+
+    def test_daily_shadow_connection_uses_current_and_marks_conditions(self):
+        class Client:
+            mock = True
+            def stock_info(self, code):
+                return {"cur_prc": "30000"}
+            def holdings(self):
+                return set()
+        short = {"005930": {"decision": "PASS", "multiplier": 1.0,
+                            "order_cap_krw": None,
+                            "indicators": {"last_close": 20_000}}}
+        records = run_daily(["005930"], scores=SCORES, client=Client(),
+                            log_dir=None, run_date="2027-01-04",
+                            short_term_results=short,
+                            shadow_state=initial_state(10_000_000))
+        rec = [r for r in records if r["record_type"] == "shadow"
+               and r["profile"] == "ml_brake"][0]
+        self.assertEqual(rec["price_sources"]["005930"], "current")
+        self.assertEqual(rec["trades"][0]["price_krw"], 30_000)
+        self.assertEqual(rec["trades"][0]["price_source"], "current")
+        self.assertFalse(
+            rec["execution_conditions"]["intraday_gate_applied"])
+        self.assertFalse(
+            rec["execution_conditions"]["direct_comparison_with_main"])
+
+    def test_disclosure_failure_holds_second_and_no_disclosure_sell(self):
+        state = initial_state(10_000_000)
+        run_shadow(ShadowV2Test.ONE, prices={"005930": 30_000},
+                   run_date="2027-01-04", capital=10_000_000,
+                   log_dir=None, state=state)
+        warned = [dict(ShadowV2Test.ONE[0], llm_warning=2)]
+        records = run_shadow(
+            warned, prices={"005930": 30_000}, run_date="2027-01-05",
+            capital=10_000_000, log_dir=None, state=state,
+            disclosure_failed_codes={"005930"})
+        rec = {r["profile"]: r for r in records}["ml_brake"]
+        self.assertEqual(rec["disclosure_failed_codes"], ["005930"])
+        self.assertEqual(rec["trades"], [])
+        self.assertEqual(len(rec["cancelled_staged"]), 1)
+        self.assertIn("공시 조회 실패", rec["cancelled_staged"][0]["reason"])
+        self.assertIn("005930", state["ml_brake"]["positions"])
+        self.assertNotEqual(rec["sell_plans"][0]["decision"], "REDUCE")
 
     def test_no_shadow_flag(self):
         records = run_daily(["005930"], scores=SCORES, log_dir=None,

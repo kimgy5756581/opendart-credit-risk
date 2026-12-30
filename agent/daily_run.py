@@ -231,6 +231,46 @@ def _price(client, code: str) -> int:
     return abs(int(str(info.get("cur_prc", "0")).replace(",", "") or 0))
 
 
+def collect_shadow_prices(client, needed_codes, injected_prices=None,
+                          short_term_results=None):
+    """그림자 체결·평가 가격: 현재가 우선, 실패 시 전일 종가 대체.
+
+    전일 종가로 먼저 채우면 밤사이 악재의 갭 하락을 그림자만
+    피한다(클로드 v2 재검수 치명 지적). 그래서 클라이언트가 있으면
+    필요한 종목마다 현재가를 먼저 조회하고, 조회 실패나 0원일 때만
+    단기 층 전일 종가(last_close)로 대체한다. 종목별 출처를
+    price_sources에 남긴다(current/last_close_fallback/injected).
+    주입 가격은 테스트·진단용으로 그대로 쓰되 출처를 injected로
+    표시한다. 실제 주문은 내지 않는다.
+    """
+    prices = dict(injected_prices or {})
+    sources = {code: "injected" for code in prices}
+    last_closes = {}
+    for code, verdict in (short_term_results or {}).items():
+        last_close = ((verdict or {}).get("indicators") or {}).get(
+            "last_close")
+        if last_close:
+            last_closes[code] = last_close
+    for code in needed_codes:
+        if code in prices:
+            continue
+        if client is not None:
+            try:
+                current = _price(client, code)
+            except Exception as e:
+                print(f"경고: 그림자 현재가 조회 실패 {code}: {e}",
+                      file=sys.stderr)
+                current = 0
+            if current > 0:
+                prices[code] = current
+                sources[code] = "current"
+                continue
+        if code in last_closes:
+            prices[code] = last_closes[code]
+            sources[code] = "last_close_fallback"
+    return prices, sources
+
+
 def load_position_history(log_dir: str | None, run_date: str):
     """과거 로그에서 매수일과 재진입 금지 종목을 읽는다.
 
@@ -424,6 +464,7 @@ def run_daily(candidates: list[str] | None = None,
               shadow: bool = True,
               shadow_prices: dict | None = None,
               shadow_state: dict | None = None,
+              shadow_disclosure_failed_codes: set[str] | None = None,
               use_funnel: bool | None = None,
               candidate_rows: dict | None = None,
               candidate_market: dict | None = None,
@@ -1189,6 +1230,15 @@ def run_daily(candidates: list[str] | None = None,
             for code, warning in (sell_disclosures or {}).items():
                 shadow_disclosures.setdefault(code, warning)
             shadow_short_terms = dict(short_term_results or {})
+            shadow_disclosure_failed = set(
+                shadow_disclosure_failed_codes or set())
+            shadow_disclosure_failed.update(
+                c for c in disclosure_failed_codes
+                if c in shadow_held_codes)
+            for code, warning in shadow_disclosures.items():
+                if code in shadow_held_codes and isinstance(warning, dict) \
+                        and warning.get("error"):
+                    shadow_disclosure_failed.add(code)
             if shadow_started and real_run and shadow_held_codes:
                 missing_scores = [c for c in sorted(shadow_held_codes)
                                   if c not in shadow_scores]
@@ -1207,8 +1257,15 @@ def run_daily(candidates: list[str] | None = None,
                             llm_warnings_path=llm_warnings_path,
                             today=date.fromisoformat(run_date)))
                     except Exception as e:
+                        # 경고 0으로 속이지 않는다. 해당 보유는 2차
+                        # 보류·공시 매도 없음으로 본체와 같게 처리한다.
+                        shadow_disclosure_failed.update(missing_disc)
                         print(f"경고: 그림자 보유 공시 조회 실패: {e}",
                               file=sys.stderr)
+                for code in shadow_held_codes:
+                    warning = shadow_disclosures.get(code)
+                    if isinstance(warning, dict) and warning.get("error"):
+                        shadow_disclosure_failed.add(code)
                 if client is not None:
                     missing_short = [c for c in sorted(shadow_held_codes)
                                      if c not in shadow_short_terms]
@@ -1225,13 +1282,20 @@ def run_daily(candidates: list[str] | None = None,
                                                    shadow_disclosures),
                                    selected_by_code, quality_history),
                                ml_scores, enabled=ml_brake_enabled)
-                           if p["stock_code"] not in banned_codes
+                           if (p["stock_code"] not in banned_codes
+                               and p["stock_code"]
+                               not in shadow_disclosure_failed)
                            or p["stock_code"] in shadow_held_codes]
             shadow_queues = None
             if candidate_result is not None:
                 # 대기열 전 종목을 가격 조회·유지 대상 풀에 넣는다.
                 # 경고는 대기열 조건상 0, 품질·ML 표시는 그대로 쓴다.
-                shadow_queues = candidate_result["queues"]
+                shadow_queues = {
+                    src: [i for i in items
+                          if i["stock_code"]
+                          not in shadow_disclosure_failed
+                          or i["stock_code"] in shadow_held_codes]
+                    for src, items in candidate_result["queues"].items()}
                 known = {p["stock_code"] for p in shadow_pool}
                 for queue in shadow_queues.values():
                     for item in queue:
@@ -1265,26 +1329,19 @@ def run_daily(candidates: list[str] | None = None,
                 entry = attach_warnings([dict(item)],
                                         shadow_disclosures)[0]
                 shadow_pool.append(entry)
-            prices = dict(shadow_prices or {})
-            for code, verdict in shadow_short_terms.items():
-                last_close = ((verdict or {}).get("indicators") or {}).get(
-                    "last_close")
-                if last_close and code not in prices:
-                    prices[code] = last_close
-            if real_run and client is not None and state:
-                for code in shadow_needed_codes(state, shadow_pool):
-                    if code in prices:
-                        continue
-                    try:
-                        prices[code] = _price(client, code)
-                    except Exception as e:  # 가격 없는 종목만 가상 거래 제외
-                        print(f"경고: 그림자 가격 조회 실패 {code}: {e}",
-                              file=sys.stderr)
+            needed = shadow_needed_codes(state, shadow_pool) if state \
+                else [p["stock_code"] for p in shadow_pool]
+            prices, price_sources = collect_shadow_prices(
+                client if shadow_started else None, needed,
+                injected_prices=shadow_prices,
+                short_term_results=shadow_short_terms)
             records = records + run_shadow(
                 shadow_pool, short_term_results=shadow_short_terms,
                 prices=prices, run_date=run_date, run_at=run_at,
                 capital=capital, log_dir=log_dir, state=state,
-                banned_codes=banned_codes, queues=shadow_queues)
+                banned_codes=banned_codes, queues=shadow_queues,
+                price_sources=price_sources,
+                disclosure_failed_codes=shadow_disclosure_failed)
         except Exception as e:  # 그림자 실패가 운영 기록을 막으면 안 된다
             print(f"경고: 그림자 포트폴리오 실패: {e}", file=sys.stderr)
             records = records + [{

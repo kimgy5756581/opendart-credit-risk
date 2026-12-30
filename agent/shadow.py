@@ -32,7 +32,12 @@ v2(2027-01-04 시작, 사용자 승인 2026-12-30): v1 상태 파일
 (의무 전량·경고 축소·무거래 구간·하루 축소 상한 동일). 수수료/
 세금/슬리피지는 상태에 굽지 않고 매수·매도 금액(buy_krw/sell_krw)
 을 거래와 누적에 기록해 보고 단계 시나리오로 계산한다. 그래서
-수익률은 비용 미반영 규칙 비교용 지표다.
+수익률은 비용 미반영 규칙 비교용 지표다. 체결·평가 가격은
+현재가 우선이고, 현재가 조회가 실패할 때만 전일 종가로 대체하며
+종목별 price_source를 기록한다. 그림자는 아침 09:30 가상 체결이라
+본체 장중 안전 게이트(-5%/+7%)와 당일 공시 즉시 매도를 적용하지
+않는다. 그래서 그림자 수익률을 본체 실제 수익률과 직접 비교하지
+않고, 같은 그림자 조건 안의 유형·ML 쌍 차이로만 해석한다.
 
 - 공격형(bold): 위험 예산 배수 2(총예산 200, 기본 목표 10%,
   종목당 위험량 상한 10단위). 종목 상한 5%에 걸리는 safe는
@@ -437,7 +442,8 @@ def select_from_queues(cfg: dict, queues: dict, positions: dict,
 def _targets(profile_cfg: dict, pass_items: list[dict],
              short_term_results: dict, prices: dict,
              equity: float, positions: dict,
-             banned_codes: set[str]) -> tuple[dict, list[dict], list[str]]:
+             banned_codes: set[str],
+             price_sources: dict | None = None) -> tuple[dict, list[dict], list[str]]:
     """프로필 목표 금액 {code: 금액}, 목표 상세, 가격 없어 빠진 종목."""
     eligible, missing = [], []
     for item in pass_items:
@@ -495,6 +501,7 @@ def _targets(profile_cfg: dict, pass_items: list[dict],
             "weight_pct": weight,
             "target_amount_krw": int(round(amount)),
             "price_krw": prices[code],
+            "price_source": (price_sources or {}).get(code, "injected"),
             "short_term_decision": (verdict or {}).get("decision"),
         })
     return target_amounts, details, missing
@@ -506,7 +513,9 @@ def _run_profile(name: str, cfg: dict, profile: dict,
                  run_date: str, run_at: str,
                  selected: list[dict] | None = None,
                  skipped_budget_codes: list[str] | None = None,
-                 skipped_records: list[dict] | None = None) -> dict:
+                 skipped_records: list[dict] | None = None,
+                 price_sources: dict | None = None,
+                 disclosure_failed_codes: set[str] | None = None) -> dict:
     """그림자 v2 하루 실행. 실제 주문 없이 정수 주식으로만 가상 체결한다.
 
     순서: plan_sells 매도 -> 분할 2차 재심사 -> 신규 1차 절반.
@@ -516,6 +525,8 @@ def _run_profile(name: str, cfg: dict, profile: dict,
     """
     from datetime import date as _date
 
+    price_sources = dict(price_sources or {})
+    disclosure_failed = set(disclosure_failed_codes or set())
     positions = profile.setdefault("positions", {})
     staged = profile.setdefault("staged", {})
     reentry_bans = profile.setdefault("reentry_bans", {})
@@ -564,6 +575,18 @@ def _run_profile(name: str, cfg: dict, profile: dict,
             if r.get("skip_reason_code")
             == "first_tranche_below_one_share"],
         "initial_capital_krw": int(initial),
+        "price_sources": price_sources,
+        "disclosure_failed_codes": sorted(disclosure_failed),
+        "execution_conditions": {
+            "fill_timing": "morning_0930_virtual",
+            "price_priority": "current_price_then_last_close_fallback",
+            "intraday_gate_applied": False,
+            "intraday_disclosure_sell_applied": False,
+            "direct_comparison_with_main": False,
+            "note": "그림자는 본체 장중 안전 게이트와 당일 공시 즉시 "
+                    "매도를 적용하지 않으므로 본체 실제 수익률과 직접 "
+                    "비교하지 않고 그림자 내부 유형·ML 쌍 차이로만 해석",
+        },
     }
 
     def finish(status: str, equity: float, trades: list[dict],
@@ -645,7 +668,7 @@ def _run_profile(name: str, cfg: dict, profile: dict,
 
     target_amounts, details, missing = _targets(
         cfg, pass_items, short_term_results, prices, equity_before,
-        positions, banned_codes)
+        positions, banned_codes, price_sources=price_sources)
     detail_by_code = {d["stock_code"]: d for d in details}
     items_by_code = {p["stock_code"]: p for p in pass_items}
     stale = [c for c in positions if c not in prices]
@@ -655,7 +678,7 @@ def _run_profile(name: str, cfg: dict, profile: dict,
                     for p in pass_items]
     _nt, normal_details, _nm = _targets(
         cfg, normal_items, {}, prices, equity_before, positions,
-        banned_codes)
+        banned_codes, price_sources=price_sources)
     normal_targets = {d["stock_code"]: d["weight_pct"]
                       for d in normal_details if d.get("weight_pct")}
 
@@ -679,6 +702,7 @@ def _run_profile(name: str, cfg: dict, profile: dict,
             "buy_krw": amount if side == "virtual_buy" else 0,
             "sell_krw": amount if side == "virtual_sell" else 0,
             "price_krw": price,
+            "price_source": price_sources.get(code, "injected"),
             "tranche": tranche,
             "reason_code": reason_code,
             "cost_applied": False,
@@ -719,12 +743,16 @@ def _run_profile(name: str, cfg: dict, profile: dict,
                 "corp_name": item.get("corp_name"),
             }
             disclosures[code] = {
-                "warning": item.get("llm_warning", 0),
-                "events": item.get("disclosure_events") or [],
+                "warning": 0 if code in disclosure_failed
+                           else item.get("llm_warning", 0),
+                "events": [] if code in disclosure_failed
+                          else item.get("disclosure_events") or [],
                 "reason": item.get("disclosure_reason", ""),
             }
     sell_plans = plan_sells(
         holdings, scores, disclosures=disclosures,
+        data_errors={c: "그림자 보유 공시 조회 실패"
+                     for c in disclosure_failed if c in positions},
         short_terms=short_term_results,
         today=_date.fromisoformat(run_date),
         capital_krw=initial, normal_targets=normal_targets) \
@@ -787,6 +815,10 @@ def _run_profile(name: str, cfg: dict, profile: dict,
         elif code in sell_decision_codes:
             cancel_staged(code, info,
                           "같은 날 매도/축소 판정과 충돌해 2차 취소")
+        elif code in disclosure_failed:
+            cancel_staged(code, info,
+                          "공시 조회 실패로 2차 보류·취소, 보유는 HOLD"
+                          "(공시 매도 없음)")
         elif code in banned_all:
             cancel_staged(code, info, "재진입 금지로 분할 나머지 취소")
         elif item is None or item.get("band") not in cfg["allowed_bands"]:
@@ -832,7 +864,8 @@ def _run_profile(name: str, cfg: dict, profile: dict,
         if new_count >= MAX_NEW_PER_DAY:
             break
         if code in positions or code in sold_today \
-                or code in banned_all or code in staged:
+                or code in banned_all or code in staged \
+                or code in disclosure_failed:
             continue
         detail = detail_by_code.get(code)
         if not detail or code not in prices:
@@ -1010,6 +1043,10 @@ def build_shadow_plan(record: dict, selected: list[dict] | None,
         "cumulative_buy_krw": record.get("cumulative_buy_krw"),
         "cumulative_sell_krw": record.get("cumulative_sell_krw"),
         "cost": record.get("cost"),
+        "price_sources": record.get("price_sources") or {},
+        "disclosure_failed_codes":
+            record.get("disclosure_failed_codes") or [],
+        "execution_conditions": record.get("execution_conditions"),
         "target_total_krw": sum(i["target_amount_krw"] or 0 for i in items),
         "planned_total_krw": sum(i["planned_amount_krw"] for i in items),
         "cash_krw": record.get("cash_krw"),
@@ -1042,7 +1079,10 @@ def run_shadow(pass_items: list[dict],
                log_dir: str | None = None,
                state: dict | None = None,
                banned_codes: set[str] | None = None,
-               queues: dict | None = None) -> list[dict]:
+               queues: dict | None = None,
+               price_sources: dict | None = None,
+               disclosure_failed_codes: set[str] | None = None
+               ) -> list[dict]:
     """프로필마다 하루치 그림자 v2 가상 체결하고 기록을 반환한다.
 
     pass_items는 통과 종목에 더해 그림자 보유 종목의 현재 구간·공시
@@ -1103,7 +1143,9 @@ def run_shadow(pass_items: list[dict],
             name, cfg, profile_state, pool, short_term_results or {},
             clean, banned, run_date, run_at, selected=selected,
             skipped_budget_codes=skipped,
-            skipped_records=skipped_records)
+            skipped_records=skipped_records,
+            price_sources=price_sources,
+            disclosure_failed_codes=disclosure_failed_codes)
         # 계획은 유형마다 따로 남긴다. 중복 실행이면 기존 계획을
         # 덮지 않고 파일 이름만 기록에 붙인다.
         plan_name = shadow_plan_filename(name, run_date)
