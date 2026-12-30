@@ -20,6 +20,7 @@ import json
 import os
 from datetime import datetime
 
+from config import CAPITAL_KRW
 from summary import LOG_DIR, load_logs, summarize
 
 DEFAULT_OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -81,9 +82,28 @@ def fetch_holdings(client=None) -> dict:
         })
     holdings.sort(key=lambda h: -h["eval_amount_krw"])
     profit = total_eval - total_purchase
+    # 예수금·원금도 실제 조회값으로 싣는다. 보유가 있을 때 빠져
+    # 있으면 총 평가액이 보유 평가액으로 잘못 표시된다
+    # (2026-12-30 포트폴리오 사고). cash_krw는 결제 기준인
+    # D+2 추정예수금, deposit_krw는 결제 전 예수금이라 다르다.
+    cash = {}
+    if hasattr(client, "cash_detail"):
+        try:
+            cash = client.cash_detail() or {}
+        except Exception:
+            cash = {}
+    d2 = cash.get("d2_deposit_krw")
     return {
         "holdings": holdings,
         "holdings_count": len(holdings),
+        "principal_krw": CAPITAL_KRW,
+        "deposit_krw": cash.get("deposit_krw"),
+        "d2_deposit_krw": d2,
+        "cash_krw": d2 if d2 is not None else cash.get("deposit_krw"),
+        "orderable_krw": cash.get("orderable_krw"),
+        "no_receivable_orderable_krw":
+            cash.get("no_receivable_orderable_krw"),
+        "cash_receivable_krw": cash.get("cash_receivable_krw"),
         "total_eval_krw": total_eval,
         "total_purchase_krw": total_purchase,
         "total_profit_krw": profit,
@@ -102,7 +122,10 @@ def _previous_holdings(private_path: str) -> dict:
             prev = json.load(f)
     except (OSError, ValueError):
         prev = {}
-    keys = ("holdings", "holdings_count", "total_eval_krw",
+    keys = ("holdings", "holdings_count", "principal_krw",
+            "deposit_krw", "d2_deposit_krw", "cash_krw",
+            "orderable_krw", "no_receivable_orderable_krw",
+            "cash_receivable_krw", "total_eval_krw",
             "total_purchase_krw", "total_profit_krw",
             "total_return_pct", "holdings_updated_at")
     kept = {k: prev.get(k) for k in keys}

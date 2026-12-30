@@ -344,7 +344,8 @@ class DailySellIntegrationTest(unittest.TestCase):
                      "qty": 4}]
         with tempfile.TemporaryDirectory() as d:
             records = run_daily(CODES, scores=SCORES, holdings=holdings,
-                                execute=True, client=client, log_dir=d,
+                                execute=True, plan_only=True,
+                                client=client, log_dir=d,
                                 run_date="2026-12-30",
                                 disclosure_warnings={},
                                 short_term_results={})
@@ -361,7 +362,8 @@ class DailySellIntegrationTest(unittest.TestCase):
             # 판 종목은 그날 다시 사지 않는다
             self.assertNotIn(("341170", "buy"),
                              {(c, s) for c, _q, s in client.orders})
-            self.assertTrue(decisions["005930"]["ordered"])
+            self.assertEqual(decisions["005930"]["order_status"],
+                             "planned")  # 매수는 계획만, 직접 주문 없음
             # 로그와 summary 집계
             s = summarize(load_logs(d))
             self.assertEqual(s["total_decisions"], 3)
@@ -418,7 +420,8 @@ class DailySellIntegrationTest(unittest.TestCase):
         client = BrokenSell()
         holdings = [{"stock_code": "341170", "qty": 2}]
         records = run_daily(CODES, scores=SCORES, holdings=holdings,
-                            execute=True, client=client, log_dir=None,
+                            execute=True, plan_only=True, client=client,
+                            log_dir=None,
                             run_date="2026-12-30",
                             disclosure_warnings={},
                             short_term_results={})
@@ -426,7 +429,8 @@ class DailySellIntegrationTest(unittest.TestCase):
         self.assertIn("매도 거부", records[0]["sell_error"])
         decisions = {r["stock_code"]: r for r in records
                      if r["record_type"] == "decision"}
-        self.assertTrue(decisions["005930"]["ordered"])  # 매수는 계속
+        self.assertEqual(decisions["005930"]["order_status"],
+                         "planned")  # 매수 계획은 계속
 
     def test_reentry_ban_blocks_buy(self):
         records = run_daily(CODES, scores=SCORES, holdings=[],

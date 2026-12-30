@@ -74,34 +74,42 @@ class DailyRunTest(unittest.TestCase):
                           "weight_pct", "ordered"):
                 self.assertIn(field, first)
 
-    def test_execute_caps_amount_and_orders(self):
+    def test_execute_caps_amount_and_plans_only(self):
+        # 직접 매수는 분할 우회라 금지. execute+plan_only면 매수는
+        # 계획만 남고 확인형 분할 1차는 목표 절반이다.
         client = FakeClient(price=100_000)
-        records = run_daily(CODES, scores=SCORES, execute=True, client=client,
+        with self.assertRaises(RuntimeError):
+            run_daily(CODES, scores=SCORES, execute=True, client=client,
+                      log_dir=None, run_date="2026-12-30")
+        self.assertEqual(client.orders, [])
+        records = run_daily(CODES, scores=SCORES, execute=True,
+                            plan_only=True, client=client,
                             capital=10_000_000, max_per_stock=500_000,
                             log_dir=None, run_date="2026-12-30")
         by_code = {r["stock_code"]: r for r in records}
-        # 비중 금액이 상한 50만원을 넘지 않고 수량은 금액/현재가
         self.assertLessEqual(by_code["005930"]["order_amount_krw"], 500_000)
-        # 비중 상한 5%라 목표 50만원, 10만원 주식 5주
-        self.assertEqual(by_code["005930"]["order_qty"], 5)
-        self.assertTrue(by_code["005930"]["ordered"])
-        self.assertEqual(by_code["005930"]["ord_no"], "0000001")
+        self.assertEqual(by_code["005930"]["order_status"], "planned")
+        self.assertEqual(by_code["005930"]["tranche"], 1)
+        self.assertEqual(by_code["005930"]["planned_amount_krw"],
+                         by_code["005930"]["order_amount_krw"] // 2)
+        self.assertFalse(by_code["005930"]["ordered"])
         self.assertFalse(by_code["341170"]["ordered"])
-        self.assertEqual({c for c, _ in client.orders}, {"005930", "000660"})
+        self.assertEqual(client.orders, [])
 
     def test_execute_real_account_blocked(self):
         client = FakeClient()
         client.mock = False
         with self.assertRaises(RuntimeError):
-            run_daily(CODES, scores=SCORES, execute=True, client=client,
-                      log_dir=None)
+            run_daily(CODES, scores=SCORES, execute=True, plan_only=True,
+                      client=client, log_dir=None)
 
     def test_skip_held(self):
         client = FakeClient()
         held = fetch_held_codes(client)
         self.assertEqual(held, {"005930"})
         records = run_daily(CODES, scores=SCORES, held_codes=held,
-                            execute=True, client=client, log_dir=None,
+                            execute=True, plan_only=True, client=client,
+                            log_dir=None,
                             run_date="2026-12-30")
         by_code = {r["stock_code"]: r for r in records}
         self.assertEqual(by_code["005930"]["order_status"], "skip_held")
@@ -109,31 +117,22 @@ class DailyRunTest(unittest.TestCase):
         self.assertEqual(by_code["005930"]["weight_pct"], 0.0)
         self.assertNotIn("005930", {c for c, _ in client.orders})
 
-    def test_price_failure_skips_only_that_stock(self):
+    def test_plan_only_does_not_lookup_buy_price(self):
+        # 아침 계획은 가격 조회 없이 남고, 가격 실패 처리는 장중
+        # 실행 창이 한다. 직접 매수 가격 조회 경로는 없다.
         class FlakyPrice(FakeClient):
             def stock_info(self, code):
-                if code == "005930":
-                    raise RuntimeError("HTTP 429 재시도 소진")
-                return super().stock_info(code)
+                raise RuntimeError("HTTP 429 재시도 소진")
         client = FlakyPrice(price=100_000)
         with tempfile.TemporaryDirectory() as d:
             records = run_daily(CODES, scores=SCORES, execute=True,
-                                client=client, log_dir=d,
+                                plan_only=True, client=client, log_dir=d,
                                 run_date="2026-12-30")
             by_code = {r["stock_code"]: r for r in records}
-            # 판단 4건 + 그림자 2건, 전체 중단 없음
-            self.assertEqual(len(records), 8)  # 판단 3 + 그림자 4 + 매도 1
-            self.assertEqual(by_code["005930"]["order_status"], "price_error")
-            self.assertIn("429", by_code["005930"]["price_error"])
-            self.assertFalse(by_code["005930"]["ordered"])
-            self.assertIsNone(by_code["000660"]["price_error"])
-            self.assertTrue(by_code["000660"]["ordered"])  # 다른 종목 정상 주문
-            self.assertEqual({c for c, _ in client.orders}, {"000660"})
-            path = os.path.join(d, "decisions-20261230.jsonl")
-            with open(path, encoding="utf-8") as fh:
-                logged = {json.loads(line)["stock_code"]: json.loads(line)
-                          for line in fh}
-            self.assertIn("429", logged["005930"]["price_error"])
+            self.assertEqual(len(records), 8)
+            self.assertEqual(by_code["005930"]["order_status"], "planned")
+            self.assertFalse(any(r["ordered"] for r in records))
+            self.assertEqual(client.orders, [])
 
     def test_held_fetch_failure_aborts(self):
         class Broken:
@@ -205,14 +204,17 @@ class CashAllocationTest(unittest.TestCase):
     def test_total_orders_capped_by_available_cash(self):
         client = FakeClient(price=10_000)
         records = run_daily(CODES, scores=SCORES, execute=True,
-                            client=client, capital=10_000_000,
+                            plan_only=True, client=client,
+                            capital=10_000_000,
                             available_cash_krw=300_000,
                             log_dir=None, run_date="2026-12-30")
         total = sum(r["order_amount_krw"] for r in records
                     if r.get("record_type") == "decision")
         self.assertLessEqual(total, 300_000)
-        spent = sum(qty * 10_000 for _c, qty in client.orders)
-        self.assertLessEqual(spent, 300_000)
+        planned = sum(r["planned_amount_krw"] or 0 for r in records
+                      if r.get("record_type") == "decision")
+        self.assertLessEqual(planned, 300_000)
+        self.assertEqual(client.orders, [])
 
     def test_today_ordered_deducted(self):
         records = run_daily(CODES, scores=SCORES, capital=10_000_000,
@@ -226,26 +228,28 @@ class CashAllocationTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             client = FakeClient(price=10_000)
             first = run_daily(CODES, scores=SCORES, execute=True,
-                              client=client, capital=1_000_000,
+                              plan_only=True, client=client,
+                              capital=1_000_000,
                               log_dir=d, run_date="2026-12-30")
-            first_total = sum(r["order_amount_krw"] for r in first
-                              if r.get("record_type") == "decision"
-                              and r["ordered"])
+            first_total = sum(r["planned_amount_krw"] or 0 for r in first
+                              if r.get("record_type") == "decision")
             second = run_daily(CODES, scores=SCORES, execute=True,
-                               client=client, capital=1_000_000,
+                               plan_only=True, client=client,
+                               capital=1_000_000,
                                log_dir=d, run_date="2026-12-30")
-            second_total = sum(r["order_amount_krw"] for r in second
+            second_total = sum(r["planned_amount_krw"] or 0 for r in second
                                if r.get("record_type") == "decision")
-            self.assertLessEqual(first_total + second_total, 1_000_000)
-            self.assertGreater(
-                [r for r in second
-                 if r.get("record_type") == "decision"][0]
-                ["today_ordered_krw"], 0)
+            # 같은 날 재실행은 같은 계획을 다시 만들 뿐 주문이 늘지
+            # 않는다(계획 파일 보존·덮어쓰기). 두 계획 합이 아니라
+            # 최종 계획 하나가 원금 안에 있어야 한다.
+            self.assertLessEqual(second_total, 1_000_000)
+            self.assertEqual(client.orders, [])
 
     def test_no_cash_no_orders(self):
         client = FakeClient(price=10_000)
         records = run_daily(CODES, scores=SCORES, execute=True,
-                            client=client, available_cash_krw=0,
+                            plan_only=True, client=client,
+                            available_cash_krw=0,
                             log_dir=None, run_date="2026-12-30")
         self.assertEqual(client.orders, [])
         self.assertFalse(any(r["ordered"] for r in records))

@@ -5,9 +5,12 @@
 규칙을 매일 고치지 않는다. 기록만 쌓고, summary.py로 운영 일수와 차단
 비율을 집계해 기획서에 인용한다.
 
-기본은 dry-run이라 주문을 전송하지 않는다. --execute를 줄 때만 모의
-주문을 실제로 넣으며, 종목당 최대 금액(--max-per-stock)을 넘지 않는다.
-실계좌 주문은 kiwoom_client가 코드에서 막는다.
+기본은 dry-run이라 주문을 전송하지 않는다. --execute는 --plan-only와
+함께일 때만 허용한다(매도만 아침에 실행, 매수는 실행 계획으로).
+--execute만 주면 확인형 분할을 우회해 목표 전액을 바로 사므로
+코드에서 거부한다(2026-12-30 우회 사고 재발 방지). 실제 매수는
+장중 감시가 계획 항목을 실행 창에서 주문한다. 실계좌 주문은
+kiwoom_client가 코드에서 막는다.
 
 매수 판단 전에 보유 종목 매도 판단을 먼저 실행한다(sell_rules).
 체력이 무너진 보유 종목(critical/distress 전환, severity 3 공시)을
@@ -431,9 +434,10 @@ def run_daily(candidates: list[str] | None = None,
     scores/client/disclosure_warnings/holdings를 주입하면 네트워크 없이
     테스트할 수 있다. 실제 실행에서는 잔고(kt00018)로 보유 종목을
     조회해 매도 판단을 먼저 하고, 같은 날 판 종목은 매수에서 제외한다.
-    execute=True일 때만 client로 실제 모의 주문(매도 후 매수)을 넣는다.
-    plan_only=True면 매수는 주문하지 않고 실행 계획 파일만 남긴다
-    (매도는 execute 여부에 따라 아침에 실행). 계획 항목 기록에는
+    execute=True는 plan_only=True와 함께일 때만 허용한다. 매도는
+    아침에 실행하고 매수는 실행 계획 파일만 남긴다. execute만으로
+    매수를 직접 주문하는 경로는 확인형 분할 우회라 거부한다.
+    계획 항목 기록에는
     planned_amount_krw/tranche가 붙고 order_status="planned"가 된다.
     LLM 경고 파일(log_dir/llm_warnings.json, 또는 llm_warnings_path)이
     있으면 규칙 경고 위에 적용한다. 내릴 수 없고 접수번호 인용 시에만
@@ -445,7 +449,7 @@ def run_daily(candidates: list[str] | None = None,
     가격 없는 종목은 가상 거래에서 빠진다.
     candidates를 주지 않으면 후보 깔때기를 쓴다(use_funnel=False면
     옛 50개 유니버스). 깔때기에서는 보유 종목과 선택된 신규 최대
-    2종목만 매수 판단 기록이 되고, 단계별 통과 수/대기열/관심 급증/
+    6종목만 매수 판단 기록이 되고, 단계별 통과 수/대기열/관심 급증/
     위험 감시 패널은 별도 record_type으로 남는다. candidate_*를
     주입하면 네트워크 없이 깔때기를 테스트할 수 있다.
     """
@@ -463,6 +467,16 @@ def run_daily(candidates: list[str] | None = None,
     if llm_warnings_path is None and log_dir:
         llm_warnings_path = os.path.join(log_dir, "llm_warnings.json")
 
+    if execute and not plan_only:
+        # 직접 매수는 확인형 분할(첫날 절반, 다음 날 재통과 시
+        # 나머지)을 우회한다. 2026-12-30에 이 경로로 목표 전액이
+        # 주문된 사고가 있어 진입점에서 거부한다. 매도 실행과
+        # 매수 계획은 --plan-only --execute, 실제 매수는 장중
+        # 실행 창(intraday_check)이 계획 항목으로만 한다.
+        raise RuntimeError(
+            "직접 매수 실행은 확인형 분할 우회라 금지합니다. "
+            "--plan-only --execute로 계획만 만들고 장중 실행 창에서 "
+            "주문하세요.")
     if execute:
         if client is None:
             raise RuntimeError("--execute에는 키움 클라이언트가 필요합니다.")
@@ -948,27 +962,9 @@ def run_daily(candidates: list[str] | None = None,
                                else "dry_run")))))),
             "ord_no": None,
         }
-        if execute and not plan_only and not blocked and not held \
-                and code not in sold_today and code not in banned_codes \
-                and code not in already_bought_today \
-                and code not in disclosure_failed_codes \
-                and amount > 0:
-            try:
-                price = _price(client, code)
-            except Exception as e:  # 가격 조회 실패는 이 종목만 건너뛴다
-                record["price_error"] = str(e)
-                record["order_status"] = "price_error"
-                records.append(record)
-                continue
-            qty = amount // price if price > 0 else 0
-            record["order_qty"] = qty
-            if qty <= 0:
-                record["order_status"] = "skip_amount_below_price"
-            else:
-                resp = client.order(code, qty, price=0, side="buy", dry_run=False)
-                record["ordered"] = str(resp.get("return_code")) == "0"
-                record["order_status"] = resp.get("return_msg", "unknown")
-                record["ord_no"] = resp.get("ord_no")
+        # 매수 주문은 여기서 내지 않는다. plan_only 계획 항목을
+        # 장중 실행 창이 확인형 분할로만 주문한다(직접 매수 경로
+        # 자체를 두지 않아 분할 우회가 코드로 불가능하다).
         records.append(record)
 
     # 후보 순서대로 정렬해 매일 같은 모양의 로그가 되게 한다.
@@ -1184,7 +1180,8 @@ def main() -> None:
     ap.add_argument("--legacy-universe", action="store_true",
                     help="옛 고정 유니버스 50개로 판단(진단용)")
     ap.add_argument("--execute", action="store_true",
-                    help="실제 모의 주문 전송(기본 dry-run)")
+                    help="매도만 실제 모의 주문 전송. --plan-only와 "
+                         "함께만 허용(직접 매수는 분할 우회라 거부)")
     ap.add_argument("--skip-held", action="store_true",
                     help="잔고 조회로 보유 종목 매도 판단 + 중복 매수 방지"
                          "(클라이언트가 있으면 기본으로 조회한다)")

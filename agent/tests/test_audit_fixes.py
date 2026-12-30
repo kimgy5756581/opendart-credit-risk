@@ -102,20 +102,28 @@ class CreditEventsRefreshTest(unittest.TestCase):
 
 class RerunDuplicateTest(unittest.TestCase):
     def test_second_run_same_day_no_duplicate_buy(self):
+        # 직접 매수는 금지라 같은 날 재실행해도 주문이 생기지 않고
+        # 계획만 다시 만들어진다.
         with tempfile.TemporaryDirectory() as d:
             client = FakeClient()
-            run_daily(["005930", "000660"], scores=SCORES, execute=True,
-                      client=client, log_dir=d, run_date=DATE, shadow=False)
-            first_orders = list(client.orders)
-            self.assertTrue(first_orders)
+            with self.assertRaises(RuntimeError):
+                run_daily(["005930", "000660"], scores=SCORES,
+                          execute=True, client=client, log_dir=d,
+                          run_date=DATE, shadow=False)
+            first = run_daily(["005930", "000660"], scores=SCORES,
+                              execute=True, plan_only=True,
+                              client=client, log_dir=d, run_date=DATE,
+                              shadow=False)
             second = run_daily(["005930", "000660"], scores=SCORES,
-                               execute=True, client=client, log_dir=d,
+                               execute=True, plan_only=True,
+                               client=client, log_dir=d,
                                run_date=DATE, shadow=False)
-            self.assertEqual(client.orders, first_orders)
-            statuses = {r["stock_code"]: r["order_status"] for r in second
-                        if r.get("record_type") == "decision"}
-            self.assertEqual(set(statuses.values()),
-                             {"skip_already_ordered_today"})
+            self.assertEqual(client.orders, [])
+            for records in (first, second):
+                statuses = {r["stock_code"]: r["order_status"]
+                            for r in records
+                            if r.get("record_type") == "decision"}
+                self.assertEqual(set(statuses.values()), {"planned"})
 
     def test_plan_rerun_preserves_executed_item(self):
         with tempfile.TemporaryDirectory() as d:
@@ -139,7 +147,8 @@ class BalanceFailureTest(unittest.TestCase):
                 raise RuntimeError("잔고 조회 실패")
 
         with self.assertRaises(RuntimeError):
-            run_daily(execute=True, client=Broken(), log_dir=None,
+            run_daily(execute=True, plan_only=True, client=Broken(),
+                      log_dir=None,
                       run_date=DATE, shadow=False)
 
 

@@ -470,8 +470,9 @@ python candidates.py                   # 주문/로그 없이 깔때기 단계�
 python daily_run.py                    # dry-run 판단 + 그림자 기록
 python daily_run.py --legacy-universe  # 옛 50개 유니버스 진단
 python daily_run.py --no-shadow        # 그림자 기록 끄기
-python daily_run.py --skip-held --execute   # 보유 제외하고 모의 주문까지
 python daily_run.py --skip-held --plan-only --execute  # 매도만 실행, 매수는 계획 파일로
+# daily_run.py --execute만 주면 직접 매수(확인형 분할 우회)라 거부된다.
+# 실제 매수는 intraday_check.py --execute가 계획 항목만 주문한다.
 python intraday_check.py               # 장중 감시 dry-run 기록만
 python intraday_check.py --execute     # 긴급 매도 + 실행 창 계획 매수까지
 python summary.py                      # 운영 일수/차단/연기/주문 수

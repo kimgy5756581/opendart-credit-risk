@@ -6,7 +6,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from daily_run import run_daily  # noqa: E402
-from export_ops import export  # noqa: E402
+from export_ops import export, fetch_holdings  # noqa: E402
 from kiwoom_client import KiwoomClient  # noqa: E402
 from short_term import apply_short_term, drop_today_bar, evaluate, parse_bars  # noqa: E402
 from summary import load_logs, summarize  # noqa: E402
@@ -168,7 +168,8 @@ class DailyRunShortTermTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             records = run_daily(["005930", "341170"], scores=SCORES,
-                                execute=True, client=FakeClient(),
+                                execute=True, plan_only=True,
+                                client=FakeClient(),
                                 short_term_results=verdicts, log_dir=d,
                                 run_date="2026-12-30")
             by_code = {r["stock_code"]: r for r in records}
@@ -197,6 +198,31 @@ class DailyRunShortTermTest(unittest.TestCase):
             self.assertIn("deferred_count", payload)
             with open(out, encoding="utf-8") as f:
                 self.assertEqual(json.load(f)["order_count"], 0)
+
+    def test_fetch_holdings_includes_cash_and_principal(self):
+        # 보유가 있어도 예수금·원금이 빠지면 총 평가액이 보유
+        # 평가액으로 잘못 표시된다. 실제 조회값을 함께 싣는다.
+        class Client:
+            mock = True
+
+            def holdings_detail(self):
+                return [{"stock_code": "145020", "corp_name": "휴젤",
+                         "qty": 2, "purchase_price": 207_000,
+                         "eval_amount": 414_000,
+                         "profit_rate_pct": -0.9}]
+
+            def cash_detail(self):
+                return {"deposit_krw": 10_000_000,
+                        "d2_deposit_krw": 9_202_830,
+                        "orderable_krw": 9_202_830,
+                        "no_receivable_orderable_krw": 9_202_830,
+                        "cash_receivable_krw": 0}
+
+        h = fetch_holdings(Client())
+        self.assertEqual(h["total_purchase_krw"], 414_000)
+        self.assertEqual(h["principal_krw"], 10_000_000)
+        self.assertEqual(h["deposit_krw"], 10_000_000)
+        self.assertEqual(h["cash_krw"], 9_202_830)
 
 
 if __name__ == "__main__":
