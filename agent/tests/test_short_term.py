@@ -28,7 +28,7 @@ class ParseBarsTest(unittest.TestCase):
         rows = [
             {"dt": "20261230", "cur_prc": "-10500", "trde_qty": "1,000"},
             {"dt": "20261229", "cur_prc": "10000", "trde_qty": "2000",
-             "trde_prica": "20000000"},
+             "trde_prica": "20"},  # 백만원 단위 -> 2,000만원
             {"dt": "20261228", "cur_prc": "0"},          # 버림
             {"dt": "20261227"},                           # 버림
             "junk",

@@ -75,6 +75,14 @@ def main():
     print(f"스냅샷 저장: {cur.rowcount}개 기업")
     conn.commit()
 
+    # 후보 깔때기 입력 테이블을 새 스냅샷 기준으로 굳힌다.
+    # 마이그레이션 012가 아직 없으면 건너뛴다.
+    cur.execute("SELECT to_regprocedure('refresh_candidate_inputs()')")
+    if cur.fetchone()[0]:
+        cur.execute("SELECT refresh_candidate_inputs()")
+        print(f"후보 입력 갱신: {cur.fetchone()[0]}개 기업")
+        conn.commit()
+
     cur.execute(
         """
         SELECT band, COUNT(*) FROM risk_scores

@@ -25,6 +25,15 @@
 기록으로만 굴린다(shadow 참조). 실제 주문은 나가지 않고, 매일
 판단 로그에 record_type="shadow" 기록으로 가상 평가액과 수익률이
 남는다. --no-shadow로 끌 수 있다.
+
+종목코드를 주지 않으면 고정 유니버스가 아니라 후보 깔때기
+(candidates 참조)를 쓴다. 전 종목 점수에서 유동성 핵심과 숨은
+진주 대기열을 만들고, 최대 보유 30종목 안에서 하루 신규 최대
+2종목(출처별 1종목)만 매수 판단 대상으로 삼는다. 관심 급증은
+감시 전용이고, 옛 distress/critical 15개는 주문 대상에서 제외한
+위험 감시 패널로만 기록한다. 단계별 통과 수와 출처 태그도
+판단 로그에 남는다. 종목코드를 명시하면 그 목록만 판단하는
+기존 방식이다.
 """
 from __future__ import annotations
 
@@ -36,6 +45,9 @@ import sys
 from datetime import date, datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from candidates import (  # noqa: E402
+    SOURCE_HELD, SOURCE_STAGED, WATCH_PANEL_CODES, build_candidates,
+    collect_candidate_inputs, fetch_candidate_rows)
 from disclosure_check import (  # noqa: E402
     apply_llm_warnings_file, attach_warnings, check_disclosures)
 from execution_window import build_plan, load_staged_state, save_plan  # noqa: E402
@@ -47,13 +59,11 @@ from shadow import needed_price_codes as shadow_needed_codes  # noqa: E402
 from shadow import run_shadow  # noqa: E402
 from short_term import apply_short_term, check_short_term, evaluate  # noqa: E402
 
-# 후보 유니버스: 점수 구간이 섞인 50개(2026-12-30 선정, 기준 스냅샷 2026-12-29).
-# 대형주만으로는 가드레일 차단이 거의 일어나지 않아, 구간별 표본으로 넓혔다:
-# safe 25, grey 10, distress 10, critical 5 (unknown/stale 제외, 나머지는 safe 추가).
-# distress/critical은 차단 기록용 표본이라 주문되지 않는다. 유동성을 고려해
-# 이름이 알려진 종목 위주로 골랐고, 금융지주는 계정 구조가 달라 제외했다.
-# 매일 같은 목록으로 판단해야 운영 기록이 비교 가능해진다. 목록을 바꾸면
-# 바꾼 날짜와 기준 스냅샷을 이 주석과 README에 남길 것.
+# 옛 후보 유니버스: 점수 구간이 섞인 50개(2026-12-30 선정, 기준 스냅샷 2026-12-29).
+# 차단 확인용 표본이었고, 2026-12-30 후보 깔때기 도입 뒤 기본 운영에서는
+# 쓰지 않는다. distress/critical 15개는 candidates.WATCH_PANEL로 분리돼
+# 주문 대상에서 제외되고 감시 기록만 남는다. 이 목록은 종목코드를
+# 명시한 진단 실행과 이름 조회에만 남긴다.
 # 형식: (종목코드, 이름, 선정 당시 구간)
 UNIVERSE: list[tuple[str, str, str]] = [
     # safe 25
@@ -211,6 +221,61 @@ def load_position_history(log_dir: str | None, run_date: str):
     return purchase_dates, reentry_bans
 
 
+def today_ordered_amount(log_dir: str | None, run_date: str) -> int:
+    """오늘 이미 주문한 매수 금액 합계(판단 로그 + 장중 실행 로그).
+
+    같은 날 두 번 실행하면 각 실행이 원금 전체를 다시 나눠 총
+    매입이 원금을 넘는 사고가 있었다(2026-12-30). 배분 전에 오늘
+    주문분을 차감하는 가드의 입력이다. 수량x가격이 있으면 그 값을,
+    없으면 계획 금액(order_amount_krw/planned_amount_krw)을 쓴다.
+    """
+    if not log_dir:
+        return 0
+    total = 0
+    stamp = run_date.replace("-", "")
+    for name in (f"decisions-{stamp}.jsonl", f"intraday-{stamp}.jsonl"):
+        path = os.path.join(log_dir, name)
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, encoding="utf-8") as fh:
+                lines = fh.readlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if not r.get("ordered") or r.get("record_type") == "sell":
+                continue
+            qty, price = r.get("order_qty"), r.get("current_price")
+            if qty and price:
+                total += int(qty) * int(price)
+            else:
+                total += int(r.get("order_amount_krw")
+                             or r.get("planned_amount_krw") or 0)
+    return total
+
+
+def allocatable_cash(capital: int, cash: dict | None,
+                     today_ordered: int,
+                     injected_cash: int | None = None) -> int:
+    """이번 실행에서 매수에 쓸 수 있는 현금 상한.
+
+    실제 계좌 조회가 있으면 예수금에서 오늘 주문분을 뺀 값과
+    주문가능금액(오늘 체결분 차감 완료) 중 작은 쪽이다. 증거금
+    기준이 아니므로 원금을 넘는 매수가 구조적으로 막힌다.
+    조회가 없으면(테스트/진단) 원금에서 오늘 주문분을 뺀다.
+    """
+    if injected_cash is not None:
+        return max(0, int(injected_cash) - today_ordered)
+    if cash is not None:
+        return max(0, min(cash["deposit_krw"] - today_ordered,
+                          cash["orderable_krw"]))
+    return max(0, capital - today_ordered)
+
+
 def run_daily(candidates: list[str] | None = None,
               scores: dict | None = None,
               held_codes: set[str] | None = None,
@@ -232,7 +297,15 @@ def run_daily(candidates: list[str] | None = None,
               llm_warnings_path: str | None = None,
               shadow: bool = True,
               shadow_prices: dict | None = None,
-              shadow_state: dict | None = None) -> list[dict]:
+              shadow_state: dict | None = None,
+              use_funnel: bool | None = None,
+              candidate_rows: dict | None = None,
+              candidate_market: dict | None = None,
+              candidate_disclosures: dict | None = None,
+              candidate_short_terms: dict | None = None,
+              liquidity_seed_codes: list[str] | None = None,
+              available_cash_krw: int | None = None,
+              today_ordered_krw: int | None = None) -> list[dict]:
     """하루치 판단을 수행하고 기록 목록을 반환한다. log_dir가 있으면 JSONL에 추가.
 
     순서: 보유 종목 매도 판단 -> 후보 매수 판단. 매도 기록은
@@ -252,12 +325,21 @@ def run_daily(candidates: list[str] | None = None,
     뒤에 붙인다. 실제 주문은 나가지 않는다. 가격은 shadow_prices
     주입 > 단기 층 전일 종가 > 실제 실행 시 현재가 조회 순으로 채우고,
     가격 없는 종목은 가상 거래에서 빠진다.
+    candidates를 주지 않으면 후보 깔때기를 쓴다(use_funnel=False면
+    옛 50개 유니버스). 깔때기에서는 보유 종목과 선택된 신규 최대
+    2종목만 매수 판단 기록이 되고, 단계별 통과 수/대기열/관심 급증/
+    위험 감시 패널은 별도 record_type으로 남는다. candidate_*를
+    주입하면 네트워크 없이 깔때기를 테스트할 수 있다.
     """
-    candidates = candidates or [c for c, _n, _b in UNIVERSE]
+    explicit_candidates = list(candidates) if candidates else None
     run_date = run_date or date.today().isoformat()
     run_at = datetime.now().astimezone().isoformat(timespec="seconds")
     held_codes = set(held_codes or set())
-    real_run = scores is None
+    real_run = scores is None and candidate_rows is None
+    if use_funnel is None:
+        use_funnel = explicit_candidates is None and (
+            real_run or candidate_rows is not None)
+    candidates = explicit_candidates or [c for c, _n, _b in UNIVERSE]
     # LLM 경고 파일: 명시 경로가 없으면 log_dir 아래 파일을 본다.
     # 파일이 없으면 load 쪽에서 빈 dict가 돼 규칙 경고만 쓴다.
     if llm_warnings_path is None and log_dir:
@@ -289,9 +371,76 @@ def run_daily(candidates: list[str] | None = None,
         if not h.get("purchase_date") and purchase_dates.get(h["stock_code"]):
             h["purchase_date"] = purchase_dates[h["stock_code"]]
 
-    if real_run:
+    candidate_result = None
+    candidate_fetch_counts: dict = {}
+    candidate_error = None
+    selected_by_code: dict[str, dict] = {}
+    if use_funnel:
+        if staged_state is None:
+            staged_state = load_staged_state(log_dir, run_date)
+        if candidate_rows is None:
+            try:
+                candidate_rows = fetch_candidate_rows()
+            except Exception as e:
+                # 깔때기 입력 실패 시 옛 유니버스로 되돌아가지 않는다.
+                # 신규 후보 없이 보유 종목 판단만 남긴다(fail-closed).
+                candidate_rows = {}
+                candidate_error = f"후보 입력 조회 실패: {e}"
+                print(f"경고: {candidate_error}", file=sys.stderr)
+        if candidate_market is None or candidate_disclosures is None \
+                or candidate_short_terms is None:
+            if real_run and client is not None and candidate_rows:
+                inputs = collect_candidate_inputs(
+                    candidate_rows, client, held_codes=held_codes,
+                    banned_codes=banned_codes,
+                    disclosure_checker=lambda codes: check_disclosures(
+                        codes, llm_warnings_path=llm_warnings_path,
+                        today=date.fromisoformat(run_date)),
+                    run_date=run_date)
+                candidate_market = inputs["market"] \
+                    if candidate_market is None else candidate_market
+                candidate_disclosures = inputs["disclosures"] \
+                    if candidate_disclosures is None else candidate_disclosures
+                candidate_short_terms = inputs["short_terms"] \
+                    if candidate_short_terms is None else candidate_short_terms
+                if liquidity_seed_codes is None:
+                    liquidity_seed_codes = inputs["liquidity_seed_codes"]
+                candidate_fetch_counts = inputs["fetch_counts"]
+            else:
+                candidate_market = candidate_market or {}
+                candidate_disclosures = candidate_disclosures or {}
+                candidate_short_terms = candidate_short_terms or {}
+        candidate_result = build_candidates(
+            candidate_rows, market=candidate_market,
+            disclosures=candidate_disclosures,
+            short_terms=candidate_short_terms,
+            held_codes=held_codes, banned_codes=banned_codes,
+            liquidity_seed_codes=liquidity_seed_codes,
+            run_date=run_date)
+        selected_by_code = {r["stock_code"]: r
+                            for r in candidate_result["selected"]}
+        staged_codes = {c for c, s in (staged_state or {}).items()
+                        if s.get("remaining_amount_krw", 0) > 0}
+        candidates = list(dict.fromkeys(
+            [r["stock_code"] for r in candidate_result["selected"]]
+            + sorted(held_codes | staged_codes)))
+        scores = dict(candidate_result["rows_by_code"])
+        if scores is not None and real_run:
+            missing_scores = [c for c in candidates if c not in scores]
+            if missing_scores:
+                try:
+                    scores.update(fetch_scores(missing_scores))
+                except Exception as e:
+                    print(f"경고: 보유 종목 점수 조회 실패: {e}",
+                          file=sys.stderr)
+        if disclosure_warnings is None:
+            disclosure_warnings = dict(candidate_disclosures or {})
+        if short_term_results is None:
+            short_term_results = dict(candidate_short_terms or {})
+    elif real_run:
         scores = fetch_scores(list(dict.fromkeys(
             candidates + sorted(held_codes))))
+    scores = scores or {}
     result = decide(candidates, scores)
 
     # --- 매도 판단 (매수보다 먼저) ---
@@ -302,33 +451,33 @@ def run_daily(candidates: list[str] | None = None,
         held_list = [h["stock_code"] for h in holdings]
         data_errors: dict[str, str] = {}
         if sell_disclosures is None:
-            if disclosure_warnings is not None:
-                sell_disclosures = (apply_llm_warnings_file(
-                    disclosure_warnings, llm_warnings_path,
-                    today=date.fromisoformat(run_date))
-                    if llm_warnings_path else disclosure_warnings)
-            elif real_run:
+            sell_disclosures = dict(disclosure_warnings or {})
+            missing_held = [c for c in held_list
+                            if c not in sell_disclosures]
+            if missing_held and real_run:
                 try:
-                    sell_disclosures = check_disclosures(
-                        held_list, llm_warnings_path=llm_warnings_path,
-                        today=date.fromisoformat(run_date))
+                    sell_disclosures.update(check_disclosures(
+                        missing_held, llm_warnings_path=llm_warnings_path,
+                        today=date.fromisoformat(run_date)))
                 except Exception as e:  # 공시 조회 실패 시 매도 금지
-                    data_errors = {c: f"공시 조회 실패: {e}" for c in held_list}
-                    sell_disclosures = {}
-            else:
-                sell_disclosures = {}
+                    data_errors = {c: f"공시 조회 실패: {e}"
+                                   for c in missing_held}
+            if llm_warnings_path:
+                sell_disclosures = apply_llm_warnings_file(
+                    sell_disclosures, llm_warnings_path,
+                    today=date.fromisoformat(run_date))
         else:
             if llm_warnings_path:
                 sell_disclosures = apply_llm_warnings_file(
                     sell_disclosures, llm_warnings_path,
                     today=date.fromisoformat(run_date))
         if sell_short_terms is None:
-            if short_term_results is not None:
-                sell_short_terms = short_term_results
-            elif real_run and client is not None:
-                sell_short_terms = check_short_term(client, held_list)
-            else:
-                sell_short_terms = {}
+            sell_short_terms = dict(short_term_results or {})
+            missing_short = [c for c in held_list
+                             if c not in sell_short_terms]
+            if missing_short and real_run and client is not None:
+                sell_short_terms.update(
+                    check_short_term(client, missing_short))
         score_by_code = {}
         for code in held_list:
             row = scores.get(code)
@@ -419,10 +568,12 @@ def run_daily(candidates: list[str] | None = None,
             sell_records.append(record)
 
     # 공시 경고 단계: 차단 결정은 규칙 엔진 몫이고, 경고는 비중만 줄인다.
-    if disclosure_warnings is None and real_run and result["pass"]:
+    disclosure_warnings = dict(disclosure_warnings or {})
+    for code, warning in (sell_disclosures or {}).items():
+        disclosure_warnings.setdefault(code, warning)
+    if real_run and result["pass"]:
         missing = [p["stock_code"] for p in result["pass"]
-                   if p["stock_code"] not in (sell_disclosures or {})]
-        disclosure_warnings = dict(sell_disclosures or {})
+                   if p["stock_code"] not in disclosure_warnings]
         if missing:
             try:
                 disclosure_warnings.update(check_disclosures(
@@ -432,7 +583,6 @@ def run_daily(candidates: list[str] | None = None,
                     today=date.fromisoformat(run_date)))
             except Exception as e:  # 공시 조회 실패가 운영 기록을 막으면 안 된다
                 print(f"경고: 공시 확인 실패, 경고 0으로 진행: {e}", file=sys.stderr)
-    disclosure_warnings = disclosure_warnings or {}
     if llm_warnings_path and disclosure_warnings:
         # 주입된 경고에도 파일 적용. 이미 적용된 종목은 규칙 단계
         # 기준 +1 상한이라 중복 적용으로 더 오르지 않는다.
@@ -442,10 +592,12 @@ def run_daily(candidates: list[str] | None = None,
 
     # 단기 층: 통과 종목만 본다. 차단 종목을 되살리지 못한다.
     # 실제 실행에서 일봉을 못 가져오면 DEFER(fail-closed)로 기록한다.
-    if short_term_results is None and real_run and result["pass"]:
+    short_term_results = dict(short_term_results or {})
+    for code, verdict in (sell_short_terms or {}).items():
+        short_term_results.setdefault(code, verdict)
+    if real_run and result["pass"]:
         codes = [p["stock_code"] for p in result["pass"]
-                 if p["stock_code"] not in (sell_short_terms or {})]
-        short_term_results = dict(sell_short_terms or {})
+                 if p["stock_code"] not in short_term_results]
         if codes:
             if client is not None:
                 short_term_results.update(check_short_term(client, codes))
@@ -453,16 +605,63 @@ def run_daily(candidates: list[str] | None = None,
                 short_term_results.update({
                     c: evaluate(None, error="키움 클라이언트 없음")
                     for c in codes})
-    short_term_results = short_term_results or {}
 
-    # 보유 종목과 오늘 판 종목은 비중 배분에서 빼서 중복 매수와
-    # 같은 날 재매수를 막고 몫을 재배분한다.
+    # 비중 배분: 깔때기에서는 보유+선택 신규를 한 포트폴리오로 보고
+    # 위험 예산을 나눈다. 신규 2종목만 배분하면 종목당 목표가
+    # 최대 보유 30종목 기준보다 과도하게 커지기 때문이다. 보유
+    # 종목은 목표 비중만 기록하고 주문하지 않는다. 명시 목록 방식은
+    # 기존처럼 보유를 빼고 재배분한다.
     to_allocate = [p for p in attach_warnings(result["pass"],
                                               disclosure_warnings)
-                   if p["stock_code"] not in held_codes
+                   if (use_funnel or p["stock_code"] not in held_codes)
                    and p["stock_code"] not in sold_today
                    and p["stock_code"] not in banned_codes]
     allocated = {a["stock_code"]: a for a in allocate(to_allocate)}
+
+    # 배분 현금 상한: 고정 원금이 아니라 실제 주문가능 현금 기준.
+    # 같은 날 이미 주문한 금액을 차감하고, 총 주문이 현금을 넘으면
+    # 비례 축소한다(2026-12-30 이중 배분 사고 재발 방지).
+    if today_ordered_krw is None:
+        today_ordered_krw = today_ordered_amount(log_dir, run_date)
+    cash_detail = None
+    if available_cash_krw is None and real_run and client is not None \
+            and hasattr(client, "cash_detail"):
+        try:
+            cash_detail = client.cash_detail()
+        except Exception as e:
+            if execute or plan_only:
+                # 현금을 모르면 주문/계획을 만들지 않는다(fail-closed).
+                print(f"경고: 예수금 조회 실패, 매수 금액 0으로 진행: {e}",
+                      file=sys.stderr)
+                cash_detail = {"deposit_krw": 0, "orderable_krw": 0,
+                               "d2_deposit_krw": 0}
+            else:
+                print(f"경고: 예수금 조회 실패, 원금 기준으로 기록: {e}",
+                      file=sys.stderr)
+    allocatable = allocatable_cash(capital, cash_detail,
+                                   today_ordered_krw,
+                                   injected_cash=available_cash_krw)
+
+    # 종목별 원금액을 먼저 계산해 총합이 배분 현금을 넘으면 비례 축소.
+    raw_amounts: dict[str, int] = {}
+    for item in result["block"] + result["pass"]:
+        code0 = item["stock_code"]
+        if item["decision"] == "BLOCK":
+            continue
+        alloc0 = allocated.get(code0, {})
+        w0 = 0.0 if code0 in held_codes and use_funnel \
+            else alloc0.get("weight_pct", 0.0)
+        amt0 = min(int(capital * w0 / 100), max_per_stock) if w0 else 0
+        verdict0 = short_term_results.get(code0)
+        if verdict0 and code0 not in held_codes:
+            _w, amt0 = apply_short_term(w0, amt0, verdict0)
+        if code0 in sold_today or code0 in banned_codes:
+            amt0 = 0
+        raw_amounts[code0] = amt0
+    total_raw = sum(raw_amounts.values())
+    cash_scale = min(1.0, allocatable / total_raw) if total_raw > 0 else 1.0
+    scaled_amounts = {c: int(a * cash_scale)
+                      for c, a in raw_amounts.items()}
 
     records: list[dict] = []
     for item in result["block"] + result["pass"]:
@@ -470,13 +669,21 @@ def run_daily(candidates: list[str] | None = None,
         blocked = item["decision"] == "BLOCK"
         held = code in held_codes
         alloc = allocated.get(code, {})
-        weight = alloc.get("weight_pct", 0.0)
-        amount = min(int(capital * weight / 100), max_per_stock) if weight else 0
+        target_weight = alloc.get("weight_pct", 0.0)
+        weight = 0.0 if held and use_funnel else target_weight
+        amount = scaled_amounts.get(code, 0)
         verdict = short_term_results.get(code) if not blocked else None
-        base_weight = weight
+        base_weight = alloc.get("base_weight_pct", target_weight)
         if verdict and not held:
-            # 단기 층은 줄이거나 미룰 수만 있다. 축소분은 현금 유보.
-            weight, amount = apply_short_term(weight, amount, verdict)
+            # 단기 층 축소는 raw_amounts 계산에 이미 반영됐다.
+            weight, _amt = apply_short_term(weight, amount, verdict)
+        selected_item = selected_by_code.get(code) or {}
+        staged_item = (staged_state or {}).get(code) \
+            if use_funnel else None
+        candidate_source = selected_item.get("candidate_source") or (
+            SOURCE_STAGED if staged_item and staged_item.get(
+                "remaining_amount_krw", 0) > 0 else
+            SOURCE_HELD if held and use_funnel else None)
         record = {
             "record_type": "decision",
             "date": run_date,
@@ -490,6 +697,14 @@ def run_daily(candidates: list[str] | None = None,
             "blocked": blocked,
             "decision": item["decision"],
             "reason": item.get("reason", ""),
+            "candidate_source": candidate_source,
+            "candidate_sources": selected_item.get(
+                "candidate_sources") or (
+                    [candidate_source] if candidate_source else []),
+            "candidate_quality_score": selected_item.get("quality_score"),
+            "candidate_queue_rank": selected_item.get("queue_rank"),
+            "candidate_selection_reason": selected_item.get(
+                "selection_reason"),
             "llm_warning": (disclosure_warnings.get(code) or {}).get(
                 "warning", 0) if not blocked else None,
             "disclosure_reason": (disclosure_warnings.get(code) or {}).get(
@@ -505,6 +720,7 @@ def run_daily(candidates: list[str] | None = None,
             "llm_uplift_rejected": (disclosure_warnings.get(code) or {}).get(
                 "llm_uplift_rejected") if not blocked else None,
             "weight_pct": weight,
+            "target_weight_pct": target_weight,
             "base_weight_pct": base_weight,
             "short_term": verdict,
             "risk_units": alloc.get("risk_units"),
@@ -513,6 +729,9 @@ def run_daily(candidates: list[str] | None = None,
             "reentry_ban_until": (reentry_bans or {}).get(code),
             "sell": sell_plans.get(code),
             "order_amount_krw": amount,
+            "allocatable_cash_krw": allocatable,
+            "today_ordered_krw": today_ordered_krw,
+            "cash_scale": round(cash_scale, 4),
             "order_qty": None,
             "price_error": None,
             "ordered": False,
@@ -547,11 +766,104 @@ def run_daily(candidates: list[str] | None = None,
                 record["ord_no"] = resp.get("ord_no")
         records.append(record)
 
-    # 유니버스 순서대로 정렬해 매일 같은 모양의 로그가 되게 한다.
+    # 후보 순서대로 정렬해 매일 같은 모양의 로그가 되게 한다.
     # 매도 기록이 매수 판단 기록보다 앞에 온다(실행 순서와 같게).
     order = {c: i for i, c in enumerate(candidates)}
     records.sort(key=lambda r: order.get(r["stock_code"], len(order)))
     records = sell_records + records
+
+    if candidate_result is not None:
+        selected_codes = set(selected_by_code)
+        candidate_records = [{
+            "record_type": "candidate_funnel",
+            "date": run_date,
+            "run_at": run_at,
+            "stock_code": None,
+            "corp_name": None,
+            "rule_version": candidate_result["rule_version"],
+            "stage_counts": candidate_result["stage_counts"],
+            "fetch_counts": candidate_fetch_counts,
+            "error": candidate_error,
+            "selected": [
+                {k: r.get(k) for k in (
+                    "stock_code", "corp_name", "candidate_source",
+                    "candidate_sources", "quality_score", "queue_rank",
+                    "band", "z2", "selection_reason")}
+                for r in candidate_result["selected"]],
+            "ordered": False,
+            "reason": "전 종목 후보 깔때기 단계별 통과 수",
+        }]
+        for source, queue in candidate_result["queues"].items():
+            for item in queue:
+                candidate_records.append({
+                    "record_type": "candidate_queue",
+                    "date": run_date,
+                    "run_at": run_at,
+                    "stock_code": item["stock_code"],
+                    "corp_name": item.get("corp_name"),
+                    "band": item.get("band"),
+                    "z2": item.get("z2"),
+                    "candidate_source": source,
+                    "candidate_source_label": item.get(
+                        "candidate_source_label"),
+                    "quality_score": item.get("quality_score"),
+                    "quality_components_pct": item.get(
+                        "quality_components_pct"),
+                    "queue_rank": item.get("queue_rank"),
+                    "market": item.get("market"),
+                    "selected": item["stock_code"] in selected_codes,
+                    "watch_only": False,
+                    "ordered": False,
+                    "order_status": (
+                        "selected" if item["stock_code"] in selected_codes
+                        else "waiting_quota"),
+                    "reason": (
+                        "하루 신규 상한/출처별 상한으로 선택"
+                        if item["stock_code"] in selected_codes else
+                        "대기열 기록, 오늘 신규 상한으로 미선택"),
+                })
+        for item in candidate_result["surge_watch"]:
+            candidate_records.append({
+                "record_type": "candidate_watch",
+                "date": run_date,
+                "run_at": run_at,
+                "stock_code": item["stock_code"],
+                "corp_name": item.get("corp_name"),
+                "band": item.get("band"),
+                "z2": item.get("z2"),
+                "candidate_source": item["candidate_source"],
+                "candidate_source_label": item.get(
+                    "candidate_source_label"),
+                "market": item.get("market"),
+                "selected": False,
+                "watch_only": True,
+                "ordered": False,
+                "order_status": "watch_only",
+                "reason": "관심 급증은 감시 전용, 이 출처만으로 매수하지 않음",
+            })
+        for item in candidate_result["watch_panel"]:
+            candidate_records.append({
+                "record_type": "watch_panel",
+                "date": run_date,
+                "run_at": run_at,
+                "stock_code": item["stock_code"],
+                "corp_name": item.get("corp_name"),
+                "band": item.get("band"),
+                "selected_band": item.get("selected_band"),
+                "z2": item.get("z2"),
+                "impairment_pct": item.get("impairment_pct"),
+                "bsns_year": item.get("bsns_year"),
+                "candidate_source": item["candidate_source"],
+                "candidate_source_label": item.get(
+                    "candidate_source_label"),
+                "recovered": item.get("recovered", False),
+                "selected": False,
+                "watch_only": True,
+                "ordered": False,
+                "order_status": "watch_only",
+                "reason": "위험 감시 패널, 주문 대상에서 제외",
+            })
+        records = records + candidate_records
 
     if plan_only:
         if staged_state is None:
@@ -559,7 +871,8 @@ def run_daily(candidates: list[str] | None = None,
         plan = build_plan([r for r in records
                            if r.get("record_type") == "decision"],
                           run_date, staged_state=staged_state,
-                          created_at=run_at)
+                          created_at=run_at,
+                          allocatable_cash_krw=allocatable)
         plan_items = {i["stock_code"]: i for i in plan["items"]}
         for r in records:
             item = plan_items.get(r["stock_code"]) \
@@ -622,7 +935,10 @@ def run_daily(candidates: list[str] | None = None,
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="매일 운영 판단 기록")
-    ap.add_argument("codes", nargs="*", help="후보 종목코드(기본: 유니버스 50개)")
+    ap.add_argument("codes", nargs="*",
+                    help="후보 종목코드(기본: 전 종목 후보 깔때기)")
+    ap.add_argument("--legacy-universe", action="store_true",
+                    help="옛 고정 유니버스 50개로 판단(진단용)")
     ap.add_argument("--execute", action="store_true",
                     help="실제 모의 주문 전송(기본 dry-run)")
     ap.add_argument("--skip-held", action="store_true",
@@ -665,7 +981,8 @@ def main() -> None:
                         capital=args.capital, max_per_stock=args.max_per_stock,
                         log_dir=args.log_dir, run_date=args.date,
                         plan_only=args.plan_only,
-                        shadow=not args.no_shadow)
+                        shadow=not args.no_shadow,
+                        use_funnel=False if args.legacy_universe else None)
     decisions = [r for r in records
                  if r.get("record_type") in (None, "decision")]
     sells = [r for r in records if r.get("record_type") == "sell"]
@@ -682,14 +999,26 @@ def main() -> None:
           f"주문 {len(ordered)}건"
           + (f", 계획 {len(planned)}건(장중 실행 창)" if args.plan_only else "")
           + f"{'' if args.execute else ' (dry-run)'}")
+    for r in records:
+        if r.get("record_type") == "candidate_funnel":
+            counts = r["stage_counts"]
+            print(f"  [깔때기] 전 종목 {counts['all_scores']}개, "
+                  f"safe+grey {counts['safe_grey']}개, "
+                  f"숨은 진주 대기열 {counts['hidden_gem']['queue']}개, "
+                  f"유동성 핵심 대기열 {counts['liquidity_core']['queue']}개, "
+                  f"관심 급증 감시 {counts['interest_surge_watch']}개, "
+                  f"신규 선택 {counts['selected']}개")
     for r in sells:
         print(f"  [매도] {r['stock_code']} {r['corp_name'] or ''} "
               f"{r['decision']} {r['sell_qty']}/{r['held_qty']}주 "
               f"{r['sell_status']} - {r['reason']}")
     for r in decisions:
         warn = f" 경고{r['llm_warning']}" if r.get("llm_warning") else ""
-        print(f"  {r['stock_code']} {r['corp_name'] or ''} {r['decision']} "
-              f"비중 {r['weight_pct']}%{warn} {r['order_status']} - {r['reason']}"
+        source = f" [{r['candidate_source']}]" \
+            if r.get("candidate_source") else ""
+        print(f"  {r['stock_code']} {r['corp_name'] or ''}{source} "
+              f"{r['decision']} 비중 {r['weight_pct']}%{warn} "
+              f"{r['order_status']} - {r['reason']}"
               + (f" / {r['disclosure_reason']}" if r.get("disclosure_reason")
                  and r.get("llm_warning") else ""))
     for r in shadows:

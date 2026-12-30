@@ -4,7 +4,7 @@ CREATE OR REPLACE FUNCTION clip(v numeric, lo numeric, hi numeric)
 RETURNS numeric LANGUAGE sql IMMUTABLE AS
 $$ SELECT CASE WHEN v IS NULL THEN NULL ELSE GREATEST(lo, LEAST(hi, v)) END $$;
 
-DROP VIEW IF EXISTS credit_signals;
+DROP VIEW IF EXISTS credit_signals CASCADE;
 CREATE VIEW credit_signals AS
 WITH p AS (
     SELECT corp_code, bsns_year,

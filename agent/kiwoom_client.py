@@ -108,6 +108,45 @@ class KiwoomClient:
             rows = max(lists, key=len) if lists else []
         return parse_bars(rows)
 
+    def trading_value_ranking(self) -> list[dict]:
+        """거래대금 상위 순위 (ka10032, 전체 시장/KRX/관리종목 제외).
+
+        후보 깔때기의 유동성 핵심 씨앗과 관심 급증 검증 씨앗으로만
+        쓴다. 순위 자체로 매수하지 않고 일봉 20일 평균 거래대금으로
+        다시 검증한다. 거래대금 단위는 백만원이라 원으로 바꿔 반환한다.
+        """
+        if not self.token:
+            self.issue_token()
+        data = self._post("/api/dostk/rkinfo", {
+            "mrkt_tp": "000", "mang_stk_incls": "0", "stex_tp": "1",
+        }, api_id="ka10032")
+        if str(data.get("return_code")) != "0":
+            raise RuntimeError(
+                f"거래대금 순위 조회 실패: {data.get('return_msg', data)}")
+
+        def num(row, key):
+            try:
+                return float(str(row.get(key, "0")).replace(",", "") or 0)
+            except ValueError:
+                return 0.0
+
+        out = []
+        for row in data.get("trde_prica_upper") or []:
+            code = str(row.get("stk_cd", "")).lstrip("A")
+            if not code:
+                continue
+            out.append({
+                "stock_code": code.zfill(6) if code.isdigit() else code,
+                "corp_name": row.get("stk_nm"),
+                "rank": int(num(row, "now_rank")) or None,
+                "prev_rank": int(num(row, "pred_rank")) or None,
+                "price": int(abs(num(row, "cur_prc"))) or None,
+                "change_pct": num(row, "flu_rt"),
+                "trading_value_krw": int(abs(num(row, "trde_prica")) * 1_000_000),
+            })
+        out.sort(key=lambda r: r["rank"] or 10**9)
+        return out
+
     def holdings_detail(self) -> list[dict]:
         """보유 종목 상세 목록 (계좌평가잔고내역 kt00018).
 
@@ -143,6 +182,30 @@ class KiwoomClient:
                     "profit_rate_pct": num(row, "prft_rt"),
                 })
         return out
+
+    def cash_detail(self) -> dict:
+        """예수금 상세 (kt00001). 배분 기준 현금 조회.
+
+        entr=예수금(결제 전 잔고), ord_alow_amt=주문가능금액(오늘
+        매수 체결분이 이미 차감된 값, 음수면 미수 예정),
+        d2_entra=D+2 예수금. 증거금(profa_ch)은 매수 대금의 일부만
+        잡히므로 쓴 돈으로 착각하면 안 된다(2026-12-30 사고).
+        """
+        if not self.token:
+            self.issue_token()
+        data = self._post("/api/dostk/acnt", {"qry_tp": "3"}, api_id="kt00001")
+        if str(data.get("return_code")) != "0":
+            raise RuntimeError(f"예수금 조회 실패: {data.get('return_msg', data)}")
+
+        def num(key):
+            try:
+                return int(float(str(data.get(key, "0")).replace(",", "") or 0))
+            except ValueError:
+                return 0
+
+        return {"deposit_krw": num("entr"),
+                "orderable_krw": num("ord_alow_amt"),
+                "d2_deposit_krw": num("d2_entra")}
 
     def holdings(self) -> set[str]:
         """보유 종목코드 집합 (계좌평가잔고내역 kt00018)."""

@@ -75,8 +75,15 @@ def parse_bars(rows: list[dict]) -> list[dict]:
         close = abs(close)  # 키움은 하락 시 음수 표기
         volume = _num(row.get("trde_qty", row.get("volume",
                         row.get("acml_vol")))) or 0.0
-        value = _num(row.get("trde_prica", row.get("trading_value",
-                       row.get("acml_tr_pbmn"))))
+        # ka10081 trde_prica 단위는 백만원이다(실응답 확인 2026-12-30).
+        # 원 단위로 바꾸지 않으면 유동성 상한/하한이 100만분의 1로
+        # 계산된다. trading_value/acml_tr_pbmn은 원 단위로 본다.
+        if row.get("trde_prica") is not None:
+            value = _num(row.get("trde_prica"))
+            value = value * 1_000_000 if value is not None else None
+        else:
+            value = _num(row.get("trading_value",
+                           row.get("acml_tr_pbmn")))
         if value is None:
             value = close * abs(volume)
         bars.append({"date": date, "close": close,
