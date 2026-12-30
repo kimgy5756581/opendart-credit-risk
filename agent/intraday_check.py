@@ -55,6 +55,7 @@ from guardrail import fetch_scores  # noqa: E402
 from execution_window import (  # noqa: E402
     after_account_epoch, execute_plan, load_plan, save_plan)
 from sell_rules import evaluate_holding  # noqa: E402
+from order_ledger import acceptance_fields, not_submitted_fields, unknown_fields  # noqa: E402
 
 # 장중 매도를 앞당기는 긴급 트리거(sell_rules reason_code 기준).
 # distress/경고 축소는 여기 없다: 매일 아침 판단의 몫이다.
@@ -307,6 +308,7 @@ def run_intraday(holdings: list[dict] | None = None,
             "sell_qty": 0,
             "planned_sell_qty": sell_plan["sell_qty"] if trigger else 0,
             "sold": False,
+            **not_submitted_fields("sell"),
             "sell_status": "hold",
             "sell_error": None,
             "ord_no": None,
@@ -331,12 +333,14 @@ def run_intraday(holdings: list[dict] | None = None,
                 try:
                     resp = client.order(code, qty, price=0,
                                         side="sell", dry_run=False)
-                    record["sold"] = str(resp.get("return_code")) == "0"
+                    record.update(acceptance_fields(resp, "sell"))
+                    record["sold"] = record["order_accepted"]
                     record["sell_status"] = resp.get("return_msg", "unknown")
                     record["ord_no"] = resp.get("ord_no")
                     if record["sold"] and key:
                         sold_trigger_keys.add(key)
                 except Exception as e:  # 매도 실패 종목만 기록하고 계속
+                    record.update(unknown_fields("sell"))
                     record["sell_status"] = "sell_error"
                     record["sell_error"] = str(e)
             else:

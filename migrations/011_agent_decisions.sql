@@ -34,10 +34,8 @@ CREATE INDEX IF NOT EXISTS idx_agent_decisions_date
 CREATE INDEX IF NOT EXISTS idx_agent_decisions_stock
     ON agent_decisions (stock_code, decision_date DESC);
 
--- 공개 대시보드에서 집계만 읽을 수 있게 anon SELECT를 연다.
--- 쓰기는 서비스 키(로컬 스크립트)만 한다. 계좌번호/키는 이 테이블에 없다.
+-- 원본 테이블은 익명 접근을 열지 않는다. 공개 집계는 015의
+-- agent_decisions_daily 뷰만 쓴다. 쓰기는 서비스 키만 한다.
 ALTER TABLE agent_decisions ENABLE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS agent_decisions_anon_select ON agent_decisions;
-CREATE POLICY agent_decisions_anon_select ON agent_decisions
-    FOR SELECT TO anon USING (true);
-GRANT SELECT ON agent_decisions TO anon;
+REVOKE ALL ON agent_decisions FROM anon;

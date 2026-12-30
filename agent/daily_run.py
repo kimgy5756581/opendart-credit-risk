@@ -67,6 +67,7 @@ from execution_window import (  # noqa: E402
 from kiwoom_client import allocatable_cash_from_detail  # noqa: E402
 from guardrail import decide, fetch_scores  # noqa: E402
 from ml_brake import apply_ml_brake, fetch_ml_scores, ml_fields  # noqa: E402
+from order_ledger import acceptance_fields, not_submitted_fields, unknown_fields  # noqa: E402
 from risk_budget import allocate  # noqa: E402
 from sell_rules import SEVERITY3_REENTRY_BAN_DAYS, plan_sells  # noqa: E402
 from shadow import load_state as load_shadow_state  # noqa: E402
@@ -233,17 +234,23 @@ def _price(client, code: str) -> int:
 def load_position_history(log_dir: str | None, run_date: str):
     """과거 로그에서 매수일과 재진입 금지 종목을 읽는다.
 
-    매수일: ordered=True인 매수 기록의 가장 이른 날짜. severity 3
-    의무 매도는 매수일 이후 발생 공시만 사유가 되므로 필요하다.
-    재진입 금지: severity 3 매도 기록의 reentry_ban_until(옛 기록은
-    매도일+90일로 간주)이 run_date 이후인 종목.
+    매수일: 주문 접수(ordered=True) 기록의 가장 이른 날짜. 아침 판단
+    로그(decisions-*)뿐 아니라 장중 실행 로그(intraday-*)의 매수
+    접수와 severity 3 매도 접수도 읽는다. 장중 매수만 있고 아침
+    로그가 없으면 매수일이 비어 severity 3 판정이 흔들리기 때문이다.
+    재진입 금지: 접수된 severity 3 매도(sold=True)의
+    reentry_ban_until(옛 기록은 매도일+90일)이 run_date 이후인 종목.
+    dry-run 계획(sell_qty만 있음)이나 응답 불확실(sell_error)은
+    실제로 판 것이 아니므로 금지를 만들지 않는다.
     """
     purchase_dates: dict[str, str] = {}
     reentry_bans: dict[str, str] = {}
     if not log_dir or not os.path.isdir(log_dir):
         return purchase_dates, reentry_bans
     for name in sorted(os.listdir(log_dir)):
-        if not (name.startswith("decisions-") and name.endswith(".jsonl")):
+        if not ((name.startswith("decisions-")
+                 or name.startswith("intraday-"))
+                and name.endswith(".jsonl")):
             continue
         try:
             with open(os.path.join(log_dir, name), encoding="utf-8") as f:
@@ -261,12 +268,13 @@ def load_position_history(log_dir: str | None, run_date: str):
                 continue
             if not after_account_epoch(r.get("run_at"), rdate):
                 continue  # 초기화 전 옛 계좌 기록은 상태로 되살리지 않음
-            if r.get("record_type") != "sell" and r.get("ordered"):
+            if r.get("record_type") not in ("sell", "intraday") \
+                    and r.get("ordered"):
                 if code not in purchase_dates or rdate < purchase_dates[code]:
                     purchase_dates[code] = rdate
-            if r.get("record_type") == "sell" \
+            if r.get("record_type") in ("sell", "intraday") \
                     and r.get("reason_code") == "sell_severity3" \
-                    and (r.get("sold") or r.get("sell_qty")):
+                    and r.get("sold"):
                 ban = r.get("reentry_ban_until")
                 if not ban:
                     try:
@@ -706,6 +714,7 @@ def run_daily(candidates: list[str] | None = None,
                 "reasons": plan["reasons"],
                 "reason": " / ".join(plan["reasons"]),
                 "sold": False,
+                **not_submitted_fields("sell"),
                 "sell_status": ("deferred_cap" if plan["deferred_cap"]
                                 else "hold" if plan["sell_qty"] <= 0
                                 else "dry_run"),
@@ -727,11 +736,13 @@ def run_daily(candidates: list[str] | None = None,
                         resp = client.order(plan["stock_code"],
                                             plan["sell_qty"], price=0,
                                             side="sell", dry_run=False)
-                        record["sold"] = str(resp.get("return_code")) == "0"
+                        record.update(acceptance_fields(resp, "sell"))
+                        record["sold"] = record["order_accepted"]
                         record["sell_status"] = resp.get(
                             "return_msg", "unknown")
                         record["ord_no"] = resp.get("ord_no")
                     except Exception as e:  # 매도 실패 종목만 기록하고 계속
+                        record.update(unknown_fields("sell"))
                         record["sell_status"] = "sell_error"
                         record["sell_error"] = str(e)
             sell_records.append(record)

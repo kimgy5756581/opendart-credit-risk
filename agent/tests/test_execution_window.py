@@ -207,7 +207,7 @@ class ExecutePlanTest(unittest.TestCase):
         self.assertEqual(client.orders, [("005930", 5, "buy")])
         self.assertLessEqual(5 * 100_000,
                              self.plan["items"][0]["planned_amount_krw"])
-        self.assertEqual(self.plan["items"][0]["status"], "executed")
+        self.assertEqual(self.plan["items"][0]["status"], "accepted")
         again = execute_plan(self.plan, "11:00", quotes=self.quotes,
                              execute=True, client=client, run_date=DATE)
         self.assertEqual(again[0]["reason_code"], "already_done")
@@ -261,7 +261,7 @@ class ExecutePlanTest(unittest.TestCase):
             self.assertTrue(records[0]["ordered"])
             # 주문 전에 ordering이 먼저 저장됐다
             self.assertEqual(saved_statuses, ["ordering"])
-            self.assertEqual(self.plan["items"][0]["status"], "executed")
+            self.assertEqual(self.plan["items"][0]["status"], "accepted")
 
     def test_ordering_kept_on_order_exception_no_duplicate(self):
         class BrokenOrder(FakeClient):
@@ -382,7 +382,7 @@ class IntradayPlanExecutionTest(unittest.TestCase):
             self.assertEqual(len(client.orders), 1)
             # 계획 파일 상태가 갱신돼 다시 실행되지 않는다
             self.assertEqual(load_plan(d, DATE)["items"][0]["status"],
-                             "executed")
+                             "accepted")
             records = self._run(d, "11:00", client)
             execution = [r for r in records
                          if r["record_type"] == "execution"]

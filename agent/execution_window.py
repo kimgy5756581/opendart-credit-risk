@@ -50,6 +50,7 @@ import os
 from datetime import datetime, time
 
 from kiwoom_client import allocatable_cash_from_detail  # noqa: E402
+from order_ledger import acceptance_fields, not_submitted_fields, unknown_fields  # noqa: E402
 
 # 계정 초기화 시점(2026-12-30 참가취소 후 재신청 완료). 이 시각
 # 전 로그/계획은 옛 계좌 기록이라 매수일·재진입 금지·분할 나머지
@@ -309,7 +310,8 @@ def load_plan(log_dir: str | None, plan_date: str) -> dict | None:
 def load_staged_state(log_dir: str | None, before_date: str) -> dict:
     """과거 계획 파일에서 분할 나머지가 남은 종목을 읽는다.
 
-    1차 분할이 실제로 실행(executed)된 종목만 나머지가 남는다.
+    1차 분할 주문이 접수(accepted, 옛 기록 executed)된 종목만 나머지가 남는다.
+    접수만으로 체결을 단정하지 않으며, 2차는 실제 보유 확인을 다시 거친다.
     실행되지 않은 계획(만료/건너뜀/dry-run)은 나머지를 만들지
     않는다. 2차 실행이나 취소 기록이 있으면 상태가 지워진다.
     """
@@ -333,7 +335,7 @@ def load_staged_state(log_dir: str | None, before_date: str) -> dict:
             state.pop(c.get("stock_code"), None)
         for item in plan.get("items") or []:
             code = item.get("stock_code")
-            if item.get("status") != "executed":
+            if item.get("status") not in ("accepted", "executed"):
                 continue
             if item.get("tranche") == 1 \
                     and item.get("remaining_after_krw", 0) > 0:
@@ -520,6 +522,7 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
             "change_pct": (quotes.get(code) or {}).get("change_pct"),
             "order_qty": None,
             "ordered": False,
+            **not_submitted_fields("buy"),
             "order_status": None,
             "order_error": None,
             "ord_no": None,
@@ -614,22 +617,29 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
                 try:
                     resp = client.order(code, qty, price=0,
                                         side="buy", dry_run=False)
-                    record["ordered"] = str(resp.get("return_code")) == "0"
+                    record.update(acceptance_fields(resp, "buy"))
+                    record["ordered"] = record["order_accepted"]
                     record["order_status"] = resp.get("return_msg", "unknown")
                     record["ord_no"] = resp.get("ord_no")
                     if record["ordered"]:
                         if cash_remaining is not None:
                             cash_remaining -= qty * price
-                        item["status"] = "executed"
-                        item["executed_at"] = run_at
-                        item["executed_qty"] = qty
-                        item["executed_price"] = price
+                        # 접수(accepted)와 체결은 다르다. 체결 수량/가격은
+                        # 확인 조회 전까지 비워 둔다.
+                        item["status"] = "accepted"
+                        item["accepted_at"] = run_at
+                        item["accepted_qty"] = qty
+                        item["accepted_reference_price"] = price
+                        item["fill_status"] = "unconfirmed"
+                        item["filled_qty"] = None
+                        item["fill_price_krw"] = None
                         item["ord_no"] = record["ord_no"]
                     # 거부/불확실이면 ordering으로 남긴다. 같은 날
                     # 재주문으로 중복 체결되는 쪽이 더 위험하다.
                 except Exception as e:
                     # 응답을 못 받은 경우 체결 여부를 모른다.
                     # ordering으로 남겨 중복 주문을 막는다.
+                    record.update(unknown_fields("buy"))
                     record["order_status"] = "order_error_ordering_kept"
                     record["order_error"] = str(e)
         records.append(record)
