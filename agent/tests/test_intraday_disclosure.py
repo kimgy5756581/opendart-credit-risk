@@ -102,6 +102,16 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(
             classify_report_name("감사의견 비적정")["severity"], 2)
 
+    def test_delisting_resolution_is_not_an_event(self):
+        # 2026-12-30 클로드 재검수: "상장폐지 사유 해소"는 좋은
+        # 공시다. delisting(sev3)으로 오탐되면 장중 의무 매도와
+        # 90일 재진입 금지가 걸리므로 제외 목록에 '해소'가 있어야
+        # 한다(DB 마이그레이션 017과 같은 규칙).
+        self.assertIsNone(classify_report_name("상장폐지 사유 해소"))
+        self.assertIsNone(
+            classify_report_name("상장폐지사유해소안내"))
+        self.assertIsNone(classify_report_name("상장폐지 해소"))
+
     def test_highest_severity_wins_like_sql(self):
         # rebuild_credit_events의 DISTINCT ON severity DESC 재현:
         # 상장폐지 사유 공시는 delisting(sev3)이 delisting_cause(sev2)

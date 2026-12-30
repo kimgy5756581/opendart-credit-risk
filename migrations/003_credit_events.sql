@@ -11,7 +11,7 @@ CREATE TABLE IF NOT EXISTS event_rules (
 );
 
 INSERT INTO event_rules (rule_id, pattern, exclude, event_type, severity) VALUES
-    ('delisting',    '상장폐지',       '해제|취소|철회|이의신청|관련|우려|정리매매|여부|안내|기간변경|이전상장|합병|자진', 'delisting', 3),
+    ('delisting',    '상장폐지',       '해제|취소|철회|해소|이의신청|관련|우려|정리매매|여부|안내|기간변경|이전상장|합병|자진', 'delisting', 3),
     ('rehab',        '회생절차',       '해제|취소|철회|종결|폐지|자회사|종속회사|타법인', 'rehab', 3),
     ('bankruptcy',   '부도',           '해제|취소|자회사|종속회사|타법인', 'bankruptcy', 3),
     ('admin_issue',  '관리종목\s*지정', '해제|취소|철회|우려',     'admin_issue',  2),

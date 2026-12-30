@@ -99,7 +99,7 @@ def dart_url(rcept_no: str) -> str:
 # (rule_id, pattern, exclude, event_type, severity)
 EVENT_RULES = (
     ("delisting", r"상장폐지",
-     r"해제|취소|철회|이의신청|관련|우려|정리매매|여부|안내|기간변경|이전상장|합병|자진",
+     r"해제|취소|철회|해소|이의신청|관련|우려|정리매매|여부|안내|기간변경|이전상장|합병|자진",
      "delisting", 3),
     ("rehab", r"회생절차",
      r"해제|취소|철회|종결|폐지|자회사|종속회사|타법인", "rehab", 3),
@@ -112,7 +112,7 @@ EVENT_RULES = (
      "admin_issue", 2),
     ("audit_opinion", r"감사의견",
      r"(?<![부비])적정|해소|미진행|조회공시", "audit_opinion", 2),
-    ("delisting_cause", r"상장폐지\s*사유", r"해제|취소|철회|개선기간",
+    ("delisting_cause", r"상장폐지\s*사유", r"해제|취소|철회|해소|개선기간",
      "delisting_cause", 2),
     ("substantive_review", r"상장적격성\s*실질심사",
      r"해제|취소|철회|대상 제외|대상제외", "substantive_review", 2),
