@@ -10,12 +10,14 @@ LLM은 경고 단계(0 없음/1 주의/2 강함)만 판정하고, 비중 계산�
 계산한 비중)에 배수의 역수를 곱해 줄이고, 줄어든 몫은 다른 종목에
 재배분하지 않고 현금으로 유보한다. 그래야 종목이 적어 상한에
 걸린 경우에도 경고가 실제로 비중을 줄인다(예: 5% -> 3.33% -> 1.67%).
-종목별 비중 상한은 최대 보유 20종목 자리 기준 5%다. 하루
-신규 2종목씩 천천히 채우는 구조라 첫날부터 큰 비중을 싣지 않는다.
+종목별 상한은 본체 20%(200만원)지만 목표가 아니다. 기본
+목표는 자리 기준 5%에서 출발하고, 품질 점수가 높을 때만
+확신 배수로 상한 쪽으로 커진다. 종목이 적다는 이유만으로
+상한까지 채우지 않으며, 근거가 약하면 현금이 남는다.
 """
 from __future__ import annotations
 
-from config import BASE_RISK_BUDGET, MAX_HOLDINGS, SEAT_PCT
+from config import BASE_RISK_BUDGET, MAIN_CAP_PCT, SEAT_PCT
 
 # 구간 기본 위험량은 백테스트 구간별 1년 이벤트율 비율에서 왔다.
 # 확정 표본 8,992건(전체 이벤트율 2.36%, 하위 10% 8.78%)에서
@@ -46,12 +48,14 @@ MISSING_Z2_ADD = 1.0
 # severity 상승률을 단계별로 재는 것이 데이터 근거를 만드는 길이다.
 LLM_MULTIPLIER = {0: 1.0, 1: 1.5, 2: 3.0}
 DEFAULT_BUDGET = BASE_RISK_BUDGET
-DEFAULT_CAP_PCT = SEAT_PCT  # 5%
+DEFAULT_BASE_PCT = SEAT_PCT   # 기본 목표 5%(자리 기준)
+DEFAULT_CAP_PCT = MAIN_CAP_PCT  # 상한 20%(200만원), 목표 아님
 # 종목당 위험량 상한(budget_used 단위). 비중 상한과 맞춰야 한다.
 # 예전 20.0은 비중 상한보다 훨씬 커서 safe(위험량 1)와
 # grey(위험량 2 이상)가 둘 다 비중 상한에 걸려 같은 비중을 받았다.
-# risk_cap = cap_pct로 두면 safe 상한 5%, grey 상한 약 2.5%로
-# 위험한 구간이 실제로 더 적게 실린다.
+# risk_cap = cap_pct로 두면 safe 상한 20%, grey 상한 약 7.7%로
+# 위험한 구간이 실제로 더 적게 실린다. 기본 목표는 자리 기준이라
+# 확신 배수가 없으면 safe 5%, grey 약 1.9%에 머문다.
 # 최종 비중 상한 = min(cap_pct, risk_cap / 기본 위험량).
 DEFAULT_RISK_CAP = DEFAULT_CAP_PCT
 
@@ -93,18 +97,48 @@ def risk_units(item: dict) -> float:
     return base_risk_units(item) * LLM_MULTIPLIER[warning]
 
 
+def conviction_multiplier(item: dict) -> float:
+    """상한 쪽으로 키울 근거의 크기. 근거 없으면 1(기본 목표).
+
+    품질 점수(후보 깔때기 대기열 안 상대 백분위 평균, 0~100)를
+    쓴다. 점수 50에서 배수 1, 75에서 2.25, 100에서 4로 볼록하게
+    커진다((점수/50)^2). 기본 목표 5%에 배수 4면 상한 20%에
+    닿는다. 품질 점수가 없으면(보유 종목 등) 배수 1로 기본
+    목표만 준다. grey와 ML 브레이크 종목은 배수를 1로 묶는다:
+    체력이 약하거나 보조 점수가 위험하다고 본 종목은 상한 쪽으로
+    키우지 않는다. 품질 점수는 상대 순위라 기대수익 근거가
+    아니며, 이 배수 곡선은 데이터로 검증되지 않은 사전 고정값이다.
+    민감도 확인: 배수 곡선을 선형/볼록/상한 2배로 바꿔 판단
+    로그의 목표 비중과 현금 비중 변화를 비교한다.
+    """
+    if item.get("band") != "safe" or item.get("ml_brake"):
+        return 1.0
+    raw = item.get("quality_score")
+    if raw is None:
+        raw = item.get("candidate_quality_score")
+    try:
+        quality = float(raw)
+    except (TypeError, ValueError):
+        return 1.0
+    quality = max(0.0, min(100.0, quality))
+    return round((quality / 50.0) ** 2, 4)
+
+
+
 def allocate(items: list[dict], total_budget: float = DEFAULT_BUDGET,
              cap_pct: float = DEFAULT_CAP_PCT,
-             risk_cap: float = DEFAULT_RISK_CAP) -> list[dict]:
-    """통과 종목에 비중(%) 배분.
+             risk_cap: float = DEFAULT_RISK_CAP,
+             base_pct: float = DEFAULT_BASE_PCT) -> list[dict]:
+    """통과 종목에 비중(%) 배분. 상한은 목표가 아니다.
 
-    1) 경고 없는 기본 위험량 역수로 기본 비중을 나눈다. 종목별 상한은
-       비중 상한(cap_pct)과 종목당 위험량 상한(risk_cap / 기본 위험량)
-       중 작은 쪽이다. 상한 초과분은 나머지에 재배분하고, 종목이 적으면
-       현금으로 남는다.
-    2) 각 종목 기본 비중에 경고 배수 역수를 곱한다. 축소분은
-       재배분하지 않고 현금으로 유보한다(cash_reserved_pct). 경고받은
-       종목만 비중이 줄고 다른 종목은 영향받지 않는다.
+    1) 종목별 희망 비중 = 기본 목표(base_pct) x 확신 배수 /
+       기본 위험량. 확신 배수는 품질 점수 근거가 있을 때만
+       1보다 커진다(conviction_multiplier). 희망 비중은 비중
+       상한(cap_pct)과 종목당 위험량 상한(risk_cap / 기본 위험량)
+       중 작은 쪽을 넘지 못한다. 종목이 적어도 상한까지 채우지
+       않으며, 희망 비중 합이 100%를 넘을 때만 비례 축소한다.
+    2) 각 종목 희망 비중에 경고 배수 역수를 곱한다. 축소분은
+       재배분하지 않고 현금으로 유보한다(cash_reserved_pct).
     3) budget_used = 비중 x 위험량 합이 위험 예산 총량을 넘으면
        전체를 비례 축소한다(축소분도 현금).
     """
@@ -117,36 +151,21 @@ def allocate(items: list[dict], total_budget: float = DEFAULT_BUDGET,
         e["base_risk_units"] = round(base_risk_units(item), 3)
         e["risk_units"] = round(risk_units(item), 3)
         e["warning_multiplier"] = LLM_MULTIPLIER[e["llm_warning"]]
+        e["conviction_multiplier"] = conviction_multiplier(item)
         enriched.append(e)
 
-    # 1) 기본 비중: 기본 위험량 역수 가중 + 종목별 상한 반복 재배분
-    #    상한 = min(비중 상한, 종목당 위험량 상한 / 기본 위험량)
     caps = [min(cap_pct, risk_cap / e["base_risk_units"]) for e in enriched]
-    base_weights = [0.0] * len(enriched)
-    remaining = 100.0
-    active = list(range(len(enriched)))
-    while active and remaining > 1e-9:
-        inv = {i: 1.0 / enriched[i]["base_risk_units"] for i in active}
-        total_inv = sum(inv.values())
-        capped = []
-        for i in active:
-            share = remaining * inv[i] / total_inv
-            if share >= caps[i]:
-                base_weights[i] = caps[i]
-                capped.append(i)
-        if not capped:
-            for i in active:
-                base_weights[i] = remaining * inv[i] / total_inv
-            break
-        for i in capped:
-            remaining -= caps[i]
-            active.remove(i)
+    desired = [min(cap, base_pct * e["conviction_multiplier"]
+                   / e["base_risk_units"])
+               for e, cap in zip(enriched, caps)]
+    total_desired = sum(desired)
+    if total_desired > 100.0:
+        desired = [d * 100.0 / total_desired for d in desired]
+    base_weights = desired
 
-    # 2) 경고 배수 역수 적용, 축소분은 현금 유보(재배분 없음)
     weights = [bw / e["warning_multiplier"]
                for bw, e in zip(base_weights, enriched)]
 
-    # 3) 위험 예산 총량 검사
     used = [w * e["risk_units"] for w, e in zip(weights, enriched)]
     total_used = sum(used)
     if total_used > total_budget:
@@ -155,7 +174,10 @@ def allocate(items: list[dict], total_budget: float = DEFAULT_BUDGET,
         used = [u * scale for u in used]
 
     for e, bw, w, u, cap in zip(enriched, base_weights, weights, used, caps):
+        e["cap_pct"] = cap_pct
+        e["base_pct"] = base_pct
         e["weight_cap_pct"] = round(cap / e["warning_multiplier"], 2)
+        e["desired_weight_pct"] = round(bw, 2)
         e["base_weight_pct"] = round(bw, 2)
         e["weight_pct"] = round(w, 2)
         e["cash_reserved_pct"] = round(bw - w, 2)

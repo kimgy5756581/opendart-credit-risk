@@ -50,7 +50,7 @@ import sys
 from datetime import date, datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from config import CAPITAL_KRW, SEAT_AMOUNT_KRW  # noqa: E402
+from config import CAPITAL_KRW, MAIN_CAP_AMOUNT_KRW  # noqa: E402
 from candidates import (  # noqa: E402
     SOURCE_HELD, SOURCE_STAGED, WATCH_PANEL_CODES, build_candidates,
     collect_candidate_inputs, fetch_candidate_rows)
@@ -135,7 +135,7 @@ NAMES = {code: name for code, name, _band in UNIVERSE}
 
 DEFAULT_CAPITAL = CAPITAL_KRW     # 모의투자 원금(원)
 # 종목당 최대 주문 금액(원). 최대 보유 20종목 자리 기준 5%.
-DEFAULT_MAX_PER_STOCK = SEAT_AMOUNT_KRW
+DEFAULT_MAX_PER_STOCK = MAIN_CAP_AMOUNT_KRW  # 상한 200만원(목표 아님)
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 
 
@@ -274,6 +274,63 @@ def load_position_history(log_dir: str | None, run_date: str):
                         reentry_bans[code] = ban
     return purchase_dates, reentry_bans
 
+
+
+def load_quality_history(log_dir: str | None, run_date: str) -> dict:
+    """과거 판단 로그에서 종목별 최근 품질 점수.
+
+    보유 종목은 오늘 후보가 아니라 품질 점수가 없다. 매수 당시
+    품질 점수를 이어붙여야 정상 목표 비중이 확신 배수를 잃지
+    않는다(경고 축소 목표가 과도하게 작아지는 것 방지).
+    """
+    quality: dict[str, float] = {}
+    if not log_dir or not os.path.isdir(log_dir):
+        return quality
+    for name in sorted(os.listdir(log_dir)):
+        if not (name.startswith("decisions-") and name.endswith(".jsonl")):
+            continue
+        try:
+            with open(os.path.join(log_dir, name), encoding="utf-8") as f:
+                lines = f.readlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            code = r.get("stock_code")
+            rdate = str(r.get("date") or "")
+            if not code or not rdate or rdate > run_date:
+                continue
+            if not after_account_epoch(r.get("run_at"), rdate):
+                continue
+            q = r.get("candidate_quality_score")
+            if q is None:
+                q = r.get("quality_score")
+            if q is not None and r.get("record_type") in (None, "decision"):
+                try:
+                    quality[code] = float(q)
+                except (TypeError, ValueError):
+                    pass
+    return quality
+
+
+def attach_quality(items: list[dict], selected_by_code: dict,
+                   quality_history: dict) -> list[dict]:
+    """배분 입력에 품질 점수를 붙인다. 오늘 선택분이 이력보다 우선."""
+    out = []
+    for item in items:
+        e = dict(item)
+        code = e.get("stock_code")
+        selected = selected_by_code.get(code) or {}
+        q = selected.get("quality_score")
+        if q is None:
+            q = e.get("quality_score", quality_history.get(code))
+        if q is not None:
+            e["quality_score"] = q
+        out.append(e)
+    return out
 
 def today_ordered_amount(log_dir: str | None, run_date: str) -> int:
     """오늘 이미 주문한 매수 금액 합계(판단 로그 + 장중 실행 로그).
@@ -425,6 +482,7 @@ def run_daily(candidates: list[str] | None = None,
         hist_purchase, hist_bans = load_position_history(log_dir, run_date)
         purchase_dates = hist_purchase if purchase_dates is None else purchase_dates
         reentry_bans = hist_bans if reentry_bans is None else reentry_bans
+    quality_history = load_quality_history(log_dir, run_date)
     banned_codes = set(reentry_bans or {})
     for h in holdings:
         if not h.get("purchase_date") and purchase_dates.get(h["stock_code"]):
@@ -580,9 +638,11 @@ def run_daily(candidates: list[str] | None = None,
                                     "llm_warning": 0})
         normal_targets = {a["stock_code"]: a["weight_pct"]
                           for a in allocate(apply_ml_brake(
-                              [dict(p, llm_warning=0,
-                                    disclosure_warning=0)
-                               for p in normal_pool],
+                              attach_quality(
+                                  [dict(p, llm_warning=0,
+                                        disclosure_warning=0)
+                                   for p in normal_pool],
+                                  selected_by_code, quality_history),
                               ml_scores,
                               enabled=ml_brake_enabled))}
         for plan in plan_sells(holdings, score_by_code,
@@ -709,8 +769,10 @@ def run_daily(candidates: list[str] | None = None,
     # 종목은 목표 비중만 기록하고 주문하지 않는다. 명시 목록 방식은
     # 기존처럼 보유를 빼고 재배분한다.
     to_allocate = [p for p in apply_ml_brake(
-                       attach_warnings(result["pass"],
-                                       disclosure_warnings),
+                       attach_quality(
+                           attach_warnings(result["pass"],
+                                           disclosure_warnings),
+                           selected_by_code, quality_history),
                        ml_scores, enabled=ml_brake_enabled)
                    if (use_funnel or p["stock_code"] not in held_codes)
                    and p["stock_code"] not in sold_today
@@ -842,6 +904,11 @@ def run_daily(candidates: list[str] | None = None,
                 "cited_rcept_no") if not blocked else None,
             "llm_uplift_rejected": (disclosure_warnings.get(code) or {}).get(
                 "llm_uplift_rejected") if not blocked else None,
+            "quality_score": alloc.get("quality_score"),
+            "conviction_multiplier": alloc.get("conviction_multiplier"),
+            "desired_weight_pct": alloc.get("desired_weight_pct"),
+            "weight_cap_pct": alloc.get("weight_cap_pct"),
+            "cap_pct": alloc.get("cap_pct"),
             "weight_pct": weight,
             "target_weight_pct": target_weight,
             "base_weight_pct": base_weight,
@@ -1040,8 +1107,10 @@ def run_daily(candidates: list[str] | None = None,
         # 실제 주문은 나가지 않고, 실패해도 본체 판단 기록은 남긴다.
         try:
             shadow_pool = [p for p in apply_ml_brake(
-                               attach_warnings(result["pass"],
-                                               disclosure_warnings),
+                               attach_quality(
+                                   attach_warnings(result["pass"],
+                                                   disclosure_warnings),
+                                   selected_by_code, quality_history),
                                ml_scores, enabled=ml_brake_enabled)
                            if p["stock_code"] not in banned_codes]
             state = shadow_state if shadow_state is not None \

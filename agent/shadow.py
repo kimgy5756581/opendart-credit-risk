@@ -6,15 +6,18 @@
 가정하고 수수료/세금/슬리피지는 반영하지 않으므로, 수익률은 실거래
 수익이 아니라 규칙 비교용 지표다.
 
-- 대담형(bold): 위험 예산 200(본체 100의 2배), 종목 상한은
-  본체 자리 기준(5%)의 2배인 10%, 종목당 위험량 상한도 10단위.
+- 대담형(bold): 위험 예산 200(본체 100의 2배), 기본 목표는
+  자리 기준의 2배인 10%, 종목 상한은 40%(400만원),
+  종목당 위험량 상한도 40단위. 상한은 목표가 아니며 품질
+  근거가 있을 때만 그쪽으로 커진다.
   grey 허용 확대를 위해 grey의 구간
   기본 위험량을 safe와 같게 계산한다(Z″ 가산과 경고 배수는 그대로).
-- 소극형(cautious): 위험 예산 50(본체의 절반), 종목 상한은
-  본체 자리 기준의 절반인 2.5%, 종목당 위험량 상한도 2.5단위,
+- 소극형(cautious): 위험 예산 50(본체의 절반), 기본 목표는
+  자리 기준의 절반인 2.5%, 종목 상한은 10%(100만원),
+  종목당 위험량 상한도 10단위,
   safe 구간만 허용한다.
 - ML 브레이크형(ml_brake)/ML 무브레이크형(ml_no_brake): 본체와
-  같은 예산 100·상한 5%·safe+grey 조건에서 ML 브레이크만
+  같은 예산 100·기본 목표 5%·상한 20%·safe+grey 조건에서 ML 브레이크만
   켜고 끈 쌍이다. 축소 폭이 검증되지 않아, 브레이크 효과를
   이 쌍의 평가액·수익률·낙폭 차이로 먼저 측정한다.
 
@@ -33,11 +36,12 @@ from __future__ import annotations
 import json
 import os
 
-from config import (BASE_RISK_BUDGET, SEAT_PCT, SHADOW_BOLD_BUDGET,
+from config import (BASE_RISK_BUDGET, MAIN_CAP_PCT, SEAT_PCT,
+                    SHADOW_BOLD_BASE_PCT, SHADOW_BOLD_BUDGET,
                     SHADOW_BOLD_CAP_PCT, SHADOW_BOLD_MULTIPLIER,
-                    SHADOW_BOLD_RISK_CAP, SHADOW_CAUTIOUS_BUDGET,
-                    SHADOW_CAUTIOUS_CAP_PCT, SHADOW_CAUTIOUS_MULTIPLIER,
-                    SHADOW_CAUTIOUS_RISK_CAP)
+                    SHADOW_BOLD_RISK_CAP, SHADOW_CAUTIOUS_BASE_PCT,
+                    SHADOW_CAUTIOUS_BUDGET, SHADOW_CAUTIOUS_CAP_PCT,
+                    SHADOW_CAUTIOUS_MULTIPLIER, SHADOW_CAUTIOUS_RISK_CAP)
 from ml_brake import apply_ml_brake, ml_fields
 from risk_budget import allocate
 from short_term import apply_short_term
@@ -57,6 +61,7 @@ PROFILES: dict[str, dict] = {
         "label": "대담형",
         "budget_multiplier": SHADOW_BOLD_MULTIPLIER,
         "total_budget": SHADOW_BOLD_BUDGET,
+        "base_pct": SHADOW_BOLD_BASE_PCT,
         "cap_pct": SHADOW_BOLD_CAP_PCT,
         "risk_cap": SHADOW_BOLD_RISK_CAP,
         "allowed_bands": ("safe", "grey"),
@@ -67,6 +72,7 @@ PROFILES: dict[str, dict] = {
         "label": "소극형",
         "budget_multiplier": SHADOW_CAUTIOUS_MULTIPLIER,
         "total_budget": SHADOW_CAUTIOUS_BUDGET,
+        "base_pct": SHADOW_CAUTIOUS_BASE_PCT,
         "cap_pct": SHADOW_CAUTIOUS_CAP_PCT,
         "risk_cap": SHADOW_CAUTIOUS_RISK_CAP,
         "allowed_bands": ("safe",),
@@ -78,8 +84,9 @@ PROFILES: dict[str, dict] = {
         "label": "ML 브레이크형",
         "budget_multiplier": 1.0,
         "total_budget": BASE_RISK_BUDGET,
-        "cap_pct": SEAT_PCT,
-        "risk_cap": SEAT_PCT,
+        "base_pct": SEAT_PCT,
+        "cap_pct": MAIN_CAP_PCT,
+        "risk_cap": MAIN_CAP_PCT,
         "allowed_bands": ("safe", "grey"),
         "grey_base_risk_as_safe": False,
         "ml_brake_enabled": True,
@@ -88,8 +95,9 @@ PROFILES: dict[str, dict] = {
         "label": "ML 무브레이크형",
         "budget_multiplier": 1.0,
         "total_budget": BASE_RISK_BUDGET,
-        "cap_pct": SEAT_PCT,
-        "risk_cap": SEAT_PCT,
+        "base_pct": SEAT_PCT,
+        "cap_pct": MAIN_CAP_PCT,
+        "risk_cap": MAIN_CAP_PCT,
         "allowed_bands": ("safe", "grey"),
         "grey_base_risk_as_safe": False,
         "ml_brake_enabled": False,
@@ -201,7 +209,8 @@ def _targets(profile_cfg: dict, pass_items: list[dict],
     allocated = allocate(eligible,
                          total_budget=profile_cfg["total_budget"],
                          cap_pct=profile_cfg["cap_pct"],
-                         risk_cap=profile_cfg["risk_cap"]) if eligible else []
+                         risk_cap=profile_cfg["risk_cap"],
+                         base_pct=profile_cfg["base_pct"]) if eligible else []
     for alloc in allocated:
         code = alloc["stock_code"]
         weight = alloc["weight_pct"]
@@ -224,6 +233,10 @@ def _targets(profile_cfg: dict, pass_items: list[dict],
             "z2": alloc.get("z2"),
             "llm_warning": alloc.get("llm_warning", 0),
             **ml_fields(alloc),
+            "quality_score": alloc.get("quality_score"),
+            "conviction_multiplier": alloc.get("conviction_multiplier"),
+            "desired_weight_pct": alloc.get("desired_weight_pct"),
+            "weight_cap_pct": alloc.get("weight_cap_pct"),
             "weight_pct": weight,
             "target_amount_krw": int(round(amount)),
             "price_krw": prices[code],
@@ -254,6 +267,7 @@ def _run_profile(name: str, cfg: dict, profile: dict,
         "config": {
             "budget_multiplier": cfg["budget_multiplier"],
             "total_budget": cfg["total_budget"],
+            "base_pct": cfg["base_pct"],
             "cap_pct": cfg["cap_pct"],
             "risk_cap": cfg["risk_cap"],
             "allowed_bands": list(cfg["allowed_bands"]),
