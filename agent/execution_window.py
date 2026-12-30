@@ -311,7 +311,13 @@ def build_plan(decision_records: list[dict], plan_date: str,
                 i["remaining_after_krw"] += i["planned_amount_krw"] - scaled
                 i["planned_amount_krw"] = scaled
                 i["cash_capped"] = True
-            items = [i for i in items if i["planned_amount_krw"] > 0]
+                if scaled <= 0 and i["tranche"] == 2:
+                    # 0원이 된 2차도 항목으로 남겨 축소분을 이월한다. 지우면
+                    # 아래 cancelled_staged에 '재심사 미통과'로 잘못 취소된다.
+                    # pending이 아니라 장중 층은 already_done으로 손대지 않는다.
+                    i["status"] = "cash_deferred"
+            items = [i for i in items if i["planned_amount_krw"] > 0
+                     or i.get("status") == "cash_deferred"]
 
     planned_codes = {i["stock_code"] for i in items}
     cancelled = [{"stock_code": code,
@@ -471,15 +477,24 @@ def load_staged_state(log_dir: str | None, before_date: str) -> dict:
     for name in sorted(os.listdir(log_dir)):
         if not (name.startswith("plan-") and name.endswith(".json")):
             continue
+        if name[5:13] >= before_date.replace("-", ""):
+            continue
         try:
             with open(os.path.join(log_dir, name), encoding="utf-8") as f:
                 plan = json.load(f)
         except (OSError, ValueError):
+            # 읽지 못한 계획에 2차 접수가 있었는지 알 수 없다. 이전
+            # 나머지를 살려 두면 2차를 다시 사게 되므로 버린다(fail-closed).
+            state.clear()
             continue
         if str(plan.get("plan_date") or "") >= before_date:
             continue
         if not verify_plan(plan):
-            continue  # 체크섬이 어긋난 계획은 나머지를 만들지 않는다
+            # 체크섬이 어긋난 계획은 나머지를 만들지 않을 뿐 아니라, 그
+            # 안의 2차 기록도 믿을 수 없으니 이전 나머지도 버린다
+            # (필드 수정·체크섬 필드 변경 배포 후 2차 재매수 방지).
+            state.clear()
+            continue
         if not after_account_epoch(plan.get("created_at"),
                                    plan.get("plan_date")):
             continue  # 초기화 전 옛 계좌 계획은 나머지를 만들지 않는다
@@ -487,18 +502,32 @@ def load_staged_state(log_dir: str | None, before_date: str) -> dict:
             state.pop(c.get("stock_code"), None)
         for item in plan.get("items") or []:
             code = item.get("stock_code")
-            if item.get("status") not in ("accepted", "executed"):
+            status = item.get("status")
+            tranche = item.get("tranche")
+            carry = int(item.get("remaining_after_krw") or 0)
+            if tranche == 1:
+                # 1차는 접수돼야만 나머지가 생긴다(미실행 1차는 다음 날 새 판단).
+                if status not in ("accepted", "executed") or carry <= 0:
+                    continue
+            elif tranche == 2:
+                # 2차가 계획된 날 1차 나머지는 소비된다. planned 몫은 결과
+                # (접수/건너뜀/만료/ordering)와 무관하게 되살리지 않는다:
+                # 건너뜀은 취소, ordering은 체결 미상이라 재계획하면 중복 주문.
+                # 이월은 현금 축소분 remaining_after뿐이다.
+                if carry <= 0:
+                    state.pop(code, None)
+                    continue
+            else:
                 continue
-            if item.get("tranche") == 1 \
-                    and item.get("remaining_after_krw", 0) > 0:
-                state[code] = {
-                    "target_amount_krw": item["target_amount_krw"],
-                    "remaining_amount_krw": item["remaining_after_krw"],
-                    "first_date": item.get("first_date")
-                                  or plan.get("plan_date"),
-                }
-            elif item.get("tranche") == 2:
-                state.pop(code, None)
+            state[code] = {
+                # 2차에서 경고 제한으로 취소된 몫은 목표에서 뺀다. 그래야
+                # 다음 날 build_plan의 already(목표-나머지)가 실제 매수액이다.
+                "target_amount_krw": int(item["target_amount_krw"])
+                - int(item.get("staged_cancelled_krw") or 0),
+                "remaining_amount_krw": carry,
+                "first_date": item.get("first_date")
+                              or plan.get("plan_date"),
+            }
     return state
 
 

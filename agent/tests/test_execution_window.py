@@ -353,6 +353,94 @@ class StagedStateFileTest(unittest.TestCase):
             save_plan(d, plan)
             self.assertEqual(load_staged_state(d, DATE), {})
 
+    def _staged_dir(self, d, second_status, cash=None, warning=0):
+        """1차 접수 -> 2차 계획(second_status)까지 저장하고 다음 날 상태를 낸다."""
+        p1 = build_plan([decision(amount=1_000_000)], "2026-12-31",
+                        created_at="2026-12-31T09:30:00+09:00")
+        p1["items"][0]["status"] = "accepted"
+        save_plan(d, p1)
+        staged = load_staged_state(d, "2027-01-02")
+        rec = decision(amount=0, held=True)
+        rec["llm_warning"] = warning
+        p2 = build_plan([rec], "2027-01-02", staged_state=staged,
+                        held_codes={"005930"},
+                        created_at="2027-01-02T09:30:00+09:00",
+                        allocatable_cash_krw=cash)
+        if second_status is not None:
+            p2["items"][0]["status"] = second_status
+        save_plan(d, p2)
+        return p2, load_staged_state(d, "2027-01-03")
+
+    def test_skipped_second_tranche_does_not_revive(self):
+        for status in ("skipped", "pending", "ordering"):
+            with tempfile.TemporaryDirectory() as d:
+                _, state = self._staged_dir(d, status)
+                self.assertEqual(state, {}, status)
+
+    def test_warning_cut_second_tranche_skipped_stays_cancelled(self):
+        with tempfile.TemporaryDirectory() as d:
+            p2, state = self._staged_dir(d, "skipped", warning=2)
+            self.assertGreater(p2["items"][0]["staged_cancelled_krw"], 0)
+            self.assertEqual(state, {})
+
+    def test_cash_capped_second_tranche_carries_cut_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            p2, state = self._staged_dir(d, "accepted", cash=100_000)
+            self.assertEqual(p2["items"][0]["planned_amount_krw"], 100_000)
+            self.assertEqual(state["005930"]["remaining_amount_krw"],
+                             400_000)
+            self.assertEqual(state["005930"]["target_amount_krw"],
+                             1_000_000)
+            self.assertEqual(state["005930"]["first_date"], "2026-12-31")
+
+    def test_zero_cash_second_tranche_defers_not_cancels(self):
+        with tempfile.TemporaryDirectory() as d:
+            p2, state = self._staged_dir(d, None, cash=0)
+            self.assertEqual(p2["items"][0]["status"], "cash_deferred")
+            self.assertEqual(p2["cancelled_staged"], [])
+            self.assertTrue(verify_plan(p2))
+            self.assertEqual(state["005930"]["remaining_amount_krw"],
+                             500_000)
+            client = FakeClient()
+            execute_plan(p2, "10:30",
+                         quotes={"005930": {"price": 100_000,
+                                            "change_pct": 0.0}},
+                         execute=True, client=client,
+                         run_date="2027-01-02")
+            self.assertEqual(client.orders, [])
+            self.assertEqual(p2["items"][0]["status"], "cash_deferred")
+
+    def test_warning_cut_plus_cash_cap_keeps_already_exact(self):
+        with tempfile.TemporaryDirectory() as d:
+            # 경고 2단계: 2차 166,666 계획, 333,334 취소. 현금 100,000 축소.
+            _, state = self._staged_dir(d, "accepted", cash=100_000,
+                                        warning=2)
+            s = state["005930"]
+            self.assertEqual(s["remaining_amount_krw"], 66_666)
+            # 이미 산 금액 = 1차 500,000 + 2차 100,000
+            self.assertEqual(s["target_amount_krw"]
+                             - s["remaining_amount_krw"], 600_000)
+
+    def test_unverifiable_second_plan_clears_remainder(self):
+        for corrupt in ("checksum", "json"):
+            with tempfile.TemporaryDirectory() as d:
+                p2, _ = self._staged_dir(d, "accepted")
+                path = os.path.join(d, "plan-20270102.json")
+                if corrupt == "checksum":
+                    p2["items"][0]["corp_name"] = "바뀐이름"
+                    save_plan(d, p2)
+                else:
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write("{깨진 json")
+                self.assertEqual(load_staged_state(d, "2027-01-03"), {},
+                                 corrupt)
+
+    def test_ordering_plus_cash_cap_carries_cut_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, state = self._staged_dir(d, "ordering", cash=100_000)
+            self.assertEqual(state["005930"]["remaining_amount_krw"],
+                             400_000)
+
 
 SCORES = {
     "005930": {"band": "safe", "z2": 7.97, "impairment_pct": -10.0,
