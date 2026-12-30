@@ -13,9 +13,11 @@
 - 그 외(distress 전환, 경고 2단계, 낙폭, 가격 급락 등)는 기록만
   남기고 팔지 않는다. 비중 조정과 distress 매도는 매일 아침
   daily_run의 몫이다. 장중 가격 움직임만으로 패닉 매도하지 않는다.
-- 조회 실패 시 매도 금지(fail-safe). 잔고/점수/공시/현재가 중
-  하나라도 못 가져오면 그 종목은 팔지 않고 실패를 기록한다.
-  정보가 없다고 강제 매도하지 않는다.
+- 잔고 조회 실패 시에는 보유를 모르므로 팔지 않는다(fail-safe).
+  다만 현재가 조회 실패는 의무 매도를 막지 않는다. 시장가 전량
+  매도 수량은 현재가 없이도 정해지므로, severity 3/critical
+  트리거가 확인되면 현재가를 못 봐도 매도한다. 점수가 없거나
+  unknown이어도 severity 3 공시가 확인되면 매도한다.
 - 이미 판 신호는 다시 팔지 않는다. 같은 severity 3 공시
   (접수번호)나 같은 날 critical 전환으로 이미 매도한 기록이
   장중 로그에 있으면 중복 매도하지 않는다.
@@ -50,7 +52,8 @@ from daily_run import LOG_DIR, NAMES, load_env, load_position_history  # noqa: E
 from disclosure_check import (  # noqa: E402
     apply_llm_warnings_file, check_disclosures)
 from guardrail import fetch_scores  # noqa: E402
-from execution_window import execute_plan, load_plan, save_plan  # noqa: E402
+from execution_window import (  # noqa: E402
+    after_account_epoch, execute_plan, load_plan, save_plan)
 from sell_rules import evaluate_holding  # noqa: E402
 
 # 장중 매도를 앞당기는 긴급 트리거(sell_rules reason_code 기준).
@@ -116,7 +119,8 @@ def load_sold_trigger_keys(log_dir: str | None) -> set[str]:
                 r = json.loads(line)
             except ValueError:
                 continue
-            if r.get("sold"):
+            if r.get("sold") and after_account_epoch(
+                    r.get("run_at"), r.get("date")):
                 key = _trigger_key(r)
                 if key:
                     keys.add(key)
@@ -243,7 +247,7 @@ def run_intraday(holdings: list[dict] | None = None,
                                   or row.get("corp_name")}
         disclosure = disclosures.get(code)
 
-        # 현재가 조회 실패도 매도 금지 사유다(조회 실패 시 매도 금지).
+        # 현재가 조회 실패는 기록만 한다. 의무 매도는 막지 않는다.
         current_price = None
         price_error = None
         if prices is not None:
@@ -259,8 +263,8 @@ def run_intraday(holdings: list[dict] | None = None,
         if price_error and not data_error:
             data_error = f"현재가 조회 실패: {price_error}"
 
-        plan = evaluate_holding(h, score, disclosure,
-                                data_error=data_error, today=today)
+        plan = evaluate_holding(
+            h, score, disclosure, data_error=data_error, today=today)
         trigger = (plan["reason_code"]
                    if plan["reason_code"] in INTRADAY_TRIGGER_REASONS
                    and plan["sell_qty"] > 0 else None)
@@ -393,7 +397,9 @@ def run_intraday(holdings: list[dict] | None = None,
             else datetime.now().time(), quotes=quotes,
             execute=execute, client=client,
             urgent_blocks=urgent_blocks,
-            run_date=run_date, run_at=run_at))
+            run_date=run_date, run_at=run_at,
+            persist_plan=(lambda p: save_plan(log_dir, p))
+            if log_dir else None))
         if log_dir:
             save_plan(log_dir, plan)
 

@@ -18,6 +18,30 @@ MIN_CALL_INTERVAL = 0.5
 RETRY_DELAYS = (2, 4, 8)  # 최대 3회 재시도
 
 
+def allocatable_cash_from_detail(cash: dict | None) -> int:
+    """배분 기준 현금(원). 아침 계획과 장중 실행이 같은 함수를 쓴다.
+
+    기준은 D+2 추정예수금(d2_entra)과 미수불가 100% 주문가능금액
+    (100stk_ord_alow_amt) 중 작은 쪽이다. 예수금(entr)은 결제 전
+    잔고라 오늘 매수가 아직 안 빠져 있고, 일반 주문가능금액
+    (ord_alow_amt)은 증거금률만큼 부풀 수 있어 둘 다 기준으로
+    쓰지 않는다. D+2와 미수불가 금액은 오늘 체결분이 이미
+    반영돼 있어 오늘 주문분을 다시 빼지 않는다(이중 차감 방지).
+    현금미수금이 있으면 신규 매수를 멈춘다. 기준 필드가 둘 다
+    없으면 0(fail-closed).
+    """
+    if not cash:
+        return 0
+    if (cash.get("cash_receivable_krw") or 0) > 0:
+        return 0
+    values = [cash[k] for k in
+              ("d2_deposit_krw", "no_receivable_orderable_krw")
+              if cash.get(k) is not None]
+    if not values:
+        return 0
+    return max(0, int(min(values)))
+
+
 class KiwoomClient:
     def __init__(self) -> None:
         self.app_key = os.environ.get("KIWOOM_APP_KEY")
@@ -186,10 +210,12 @@ class KiwoomClient:
     def cash_detail(self) -> dict:
         """예수금 상세 (kt00001). 배분 기준 현금 조회.
 
-        entr=예수금(결제 전 잔고), ord_alow_amt=주문가능금액(오늘
-        매수 체결분이 이미 차감된 값, 음수면 미수 예정),
-        d2_entra=D+2 예수금. 증거금(profa_ch)은 매수 대금의 일부만
-        잡히므로 쓴 돈으로 착각하면 안 된다(2026-12-30 사고).
+        entr=예수금(결제 전 잔고), ord_alow_amt=주문가능금액(증거금률
+        반영이라 예수금보다 커 보일 수 있음), d2_entra=D+2 추정예수금,
+        100stk_ord_alow_amt=미수불가 100% 주문가능금액,
+        ch_uncla=현금미수금. 배분 기준은 allocatable_cash_from_detail
+        참조. 증거금(profa_ch)은 매수 대금의 일부만 잡히므로 쓴
+        돈으로 착각하면 안 된다(2026-12-30 사고).
         """
         if not self.token:
             self.issue_token()
@@ -205,7 +231,12 @@ class KiwoomClient:
 
         return {"deposit_krw": num("entr"),
                 "orderable_krw": num("ord_alow_amt"),
-                "d2_deposit_krw": num("d2_entra")}
+                "d2_deposit_krw": num("d2_entra")
+                if "d2_entra" in data else None,
+                "no_receivable_orderable_krw":
+                num("100stk_ord_alow_amt")
+                if "100stk_ord_alow_amt" in data else None,
+                "cash_receivable_krw": num("ch_uncla")}
 
     def holdings(self) -> set[str]:
         """보유 종목코드 집합 (계좌평가잔고내역 kt00018)."""

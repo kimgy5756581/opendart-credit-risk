@@ -82,7 +82,8 @@ class DailyRunTest(unittest.TestCase):
         by_code = {r["stock_code"]: r for r in records}
         # 비중 금액이 상한 50만원을 넘지 않고 수량은 금액/현재가
         self.assertLessEqual(by_code["005930"]["order_amount_krw"], 500_000)
-        self.assertEqual(by_code["005930"]["order_qty"], 5)
+        # 비중 상한 3.33%라 목표 약 33.3만원, 10만원 주식 3주
+        self.assertEqual(by_code["005930"]["order_qty"], 3)
         self.assertTrue(by_code["005930"]["ordered"])
         self.assertEqual(by_code["005930"]["ord_no"], "0000001")
         self.assertFalse(by_code["341170"]["ordered"])
@@ -195,3 +196,55 @@ class SummaryTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CashAllocationTest(unittest.TestCase):
+    """2026-12-30 이중 배분 사고 재발 방지."""
+
+    def test_total_orders_capped_by_available_cash(self):
+        client = FakeClient(price=10_000)
+        records = run_daily(CODES, scores=SCORES, execute=True,
+                            client=client, capital=10_000_000,
+                            available_cash_krw=300_000,
+                            log_dir=None, run_date="2026-12-30")
+        total = sum(r["order_amount_krw"] for r in records
+                    if r.get("record_type") == "decision")
+        self.assertLessEqual(total, 300_000)
+        spent = sum(qty * 10_000 for _c, qty in client.orders)
+        self.assertLessEqual(spent, 300_000)
+
+    def test_today_ordered_deducted(self):
+        records = run_daily(CODES, scores=SCORES, capital=10_000_000,
+                            today_ordered_krw=9_900_000,
+                            log_dir=None, run_date="2026-12-30")
+        total = sum(r["order_amount_krw"] for r in records
+                    if r.get("record_type") == "decision")
+        self.assertLessEqual(total, 100_000)
+
+    def test_second_run_same_day_uses_remaining_cash(self):
+        with tempfile.TemporaryDirectory() as d:
+            client = FakeClient(price=10_000)
+            first = run_daily(CODES, scores=SCORES, execute=True,
+                              client=client, capital=1_000_000,
+                              log_dir=d, run_date="2026-12-30")
+            first_total = sum(r["order_amount_krw"] for r in first
+                              if r.get("record_type") == "decision"
+                              and r["ordered"])
+            second = run_daily(CODES, scores=SCORES, execute=True,
+                               client=client, capital=1_000_000,
+                               log_dir=d, run_date="2026-12-30")
+            second_total = sum(r["order_amount_krw"] for r in second
+                               if r.get("record_type") == "decision")
+            self.assertLessEqual(first_total + second_total, 1_000_000)
+            self.assertGreater(
+                [r for r in second
+                 if r.get("record_type") == "decision"][0]
+                ["today_ordered_krw"], 0)
+
+    def test_no_cash_no_orders(self):
+        client = FakeClient(price=10_000)
+        records = run_daily(CODES, scores=SCORES, execute=True,
+                            client=client, available_cash_krw=0,
+                            log_dir=None, run_date="2026-12-30")
+        self.assertEqual(client.orders, [])
+        self.assertFalse(any(r["ordered"] for r in records))

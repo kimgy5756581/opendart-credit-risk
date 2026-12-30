@@ -108,12 +108,20 @@ class EvaluateHoldingTest(unittest.TestCase):
         self.assertEqual(safe["decision"], "HOLD")
 
     def test_no_data_never_sells_except_stale_severity3(self):
+        # 점수 없음/unknown이어도 severity 3 공시는 의무 전량 매도
         for band in (None, "unknown"):
             p = evaluate_holding(HOLDING, score(band) if band else None,
                                  disclosure(2, [sev3_event(1)]),
                                  today=TODAY)
+            self.assertEqual(p["decision"], "SELL_ALL", band)
+            self.assertEqual(p["reason_code"], "sell_severity3", band)
+            self.assertEqual(p["sell_qty"], 10, band)
+        # severity 3이 없으면 점수 없음/unknown은 팔지 않는다
+        for band in (None, "unknown"):
+            p = evaluate_holding(HOLDING, score(band) if band else None,
+                                 disclosure(2), today=TODAY)
             self.assertEqual(p["decision"], "HOLD", band)
-            self.assertEqual(p["sell_qty"], 0)
+            self.assertEqual(p["sell_qty"], 0, band)
         # stale 점수여도 severity 3 공시는 의무 전량 매도
         p = evaluate_holding(HOLDING, score("stale"),
                              disclosure(2, [sev3_event(1)]), today=TODAY)
@@ -126,11 +134,31 @@ class EvaluateHoldingTest(unittest.TestCase):
                              today=TODAY)
         self.assertEqual(p["decision"], "HOLD")
         self.assertEqual(p["sell_qty"], 0)
-        p = evaluate_holding(HOLDING, score("critical", -10, 150),
-                             disclosure(), data_error="공시 조회 실패",
-                             today=TODAY)
+        # 공시 조회 실패여도 critical/distress 의무 매도는 멈추지 않는다
+        for band in ("critical", "distress"):
+            p = evaluate_holding(HOLDING, score(band, -10, 150),
+                                 disclosure(), data_error="공시 조회 실패",
+                                 today=TODAY)
+            self.assertEqual(p["decision"], "SELL_ALL", band)
+            self.assertTrue(p["mandatory"], band)
+        # 의무 사유가 없으면 공시 실패 시 축소하지 않는다
+        p = evaluate_holding(HOLDING, score("safe", 5), disclosure(2),
+                             data_error="공시 조회 실패", today=TODAY)
         self.assertEqual(p["decision"], "HOLD")
         self.assertEqual(p["reason_code"], "no_sell_data_error")
+        # 현재가 조회 실패도 의무 매도를 막지 않는다
+        p = evaluate_holding(HOLDING, score("critical", -10, 150),
+                             disclosure(),
+                             data_error="현재가 조회 실패: 429",
+                             data_error_blocks_mandatory=True,
+                             today=TODAY)
+        self.assertEqual(p["decision"], "SELL_ALL")
+        # stale 표지 + 자본잠식 50% 이상은 critical 먼저
+        p = evaluate_holding(HOLDING, score("stale", 3.0, 80.0),
+                             disclosure(), today=TODAY)
+        self.assertEqual(p["decision"], "SELL_ALL")
+        self.assertEqual(p["reason_code"], "sell_critical")
+        self.assertEqual(p["band"], "critical")
 
     def test_half_of_one_share_holds(self):
         p = evaluate_holding({"stock_code": "005930", "qty": 1},
@@ -338,7 +366,9 @@ class DailySellIntegrationTest(unittest.TestCase):
                             short_term_results={})
         sell = records[0]
         self.assertEqual(sell["decision"], "REDUCE")
-        self.assertEqual(sell["sell_qty"], 5)
+        # 정상 목표가 자리 기준 3.33%라 20% 보유는 경고 축소로
+        # 거의 전량(10주) 줄인다
+        self.assertEqual(sell["sell_qty"], 10)
         self.assertEqual(sell["sell_status"], "dry_run")
         self.assertFalse(sell["sold"])
         self.assertEqual(client.orders, [])

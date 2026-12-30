@@ -21,6 +21,10 @@ risk_budget의 위험 예산이 정한다. 결측 백분위는 50으로 둔다.
 
 선택 상한: 최대 보유 30종목, 하루 신규 최대 2종목, 출처별 최대
 1종목. 한 출처 대기열이 비어도 다른 출처로 채우지 않는다.
+거래대금 순위 조회가 실패하면 유동성 핵심 대기열은 비운다.
+순위 없이 시장 자료가 있는 종목(숨은 진주 등)을 핵심으로
+라벨링하지 않는다. 스냅샷이 3일을 넘으면 신규 선택을 하지
+않는다(오래된 점수로 사지 않는다).
 자리가 1개뿐이면 날짜 홀짝으로 출처 우선순위를 번갈아 적용해
 한 출처가 자리를 독점하지 않게 한다.
 """
@@ -50,6 +54,7 @@ MIN_PRICE_KRW = 2_000
 MAX_PRICE_KRW = 165_000
 SURGE_RATIO_MIN = 3.0
 MARKET_BATCH_SIZE = 60
+SNAPSHOT_MAX_AGE_DAYS = 3  # 3일 초과 스냅샷으로는 신규 매수하지 않는다
 
 SOURCE_LIQUIDITY_CORE = "liquidity_core"
 SOURCE_HIDDEN_GEM = "hidden_gem"
@@ -304,7 +309,8 @@ def build_candidates(rows: dict[str, dict] | list[dict],
                      banned_codes: set[str] | None = None,
                      liquidity_seed_codes: list[str] | None = None,
                      run_date: str | None = None,
-                     max_holdings: int = MAX_HOLDINGS) -> dict:
+                     max_holdings: int = MAX_HOLDINGS,
+                     liquidity_ranking_failed: bool = False) -> dict:
     """순수 깔때기. 네트워크 없이 단계별 개수와 선택 결과를 낸다.
 
     rows는 전 종목 candidate_inputs 행, market은 종목별 시장 지표,
@@ -323,6 +329,26 @@ def build_candidates(rows: dict[str, dict] | list[dict],
     all_rows = list(by_code.values())
     band_counts = Counter(r.get("band") or "unknown" for r in all_rows)
     excluded = held_codes | banned_codes | WATCH_PANEL_CODES
+    # 스냅샷 신선도: 가장 최신 snapshot_date 기준 3일 초과면 신규
+    # 선택을 막는다. 날짜가 아예 없으면 여기서 막지 않고(테스트
+    # 주입 등) 가드레일/실제 입력의 날짜로 판정한다.
+    try:
+        _run_day = date.fromisoformat(str(run_date)[:10]) if run_date \
+            else date.today()
+    except ValueError:
+        _run_day = date.today()
+    _snap_dates = []
+    for r in all_rows:
+        try:
+            _snap_dates.append(date.fromisoformat(
+                str(r.get("snapshot_date") or "")[:10]))
+        except ValueError:
+            continue
+    snapshot_date = max(_snap_dates) if _snap_dates else None
+    snapshot_age_days = ((_run_day - snapshot_date).days
+                         if snapshot_date else None)
+    snapshot_blocked = (snapshot_age_days is not None
+                        and snapshot_age_days > SNAPSHOT_MAX_AGE_DAYS)
 
     safe_rows = [r for r in all_rows
                  if r.get("band") == "safe" and r.get("z2") is not None]
@@ -340,14 +366,18 @@ def build_candidates(rows: dict[str, dict] | list[dict],
         gem_pool, SOURCE_HIDDEN_GEM, market, disclosures, short_terms)
 
     safe_grey = [r for r in all_rows if r.get("band") in ("safe", "grey")]
-    if liquidity_seed_codes:
+    if liquidity_ranking_failed:
+        # 순위 조회 실패: 핵심 대기열을 비운다. 시장 자료가 있는
+        # 다른 출처 종목을 핵심으로 라벨링하지 않는다.
+        core_seed = []
+    elif liquidity_seed_codes is not None:
         seed_order = {code: i for i, code in enumerate(liquidity_seed_codes)}
         core_seed = [by_code[code] for code in liquidity_seed_codes
                      if code in by_code
                      and by_code[code].get("band") in ("safe", "grey")]
         core_seed.sort(key=lambda r: (
-            -(_market_metric(market.get(r["stock_code"])) or {}).get(
-                "avg_trading_value_20d_krw") or 0,
+            -((_market_metric(market.get(r["stock_code"])) or {}).get(
+                "avg_trading_value_20d_krw") or 0),
             seed_order.get(r["stock_code"], len(seed_order)),
             r["stock_code"],
         ))
@@ -355,8 +385,8 @@ def build_candidates(rows: dict[str, dict] | list[dict],
         core_seed = sorted(
             safe_grey,
             key=lambda r: (
-                -(_market_metric(market.get(r["stock_code"])) or {}).get(
-                    "avg_trading_value_20d_krw") or 0,
+                -((_market_metric(market.get(r["stock_code"])) or {}).get(
+                    "avg_trading_value_20d_krw") or 0),
                 r["stock_code"],
             ))
         core_seed = [r for r in core_seed
@@ -388,6 +418,8 @@ def build_candidates(rows: dict[str, dict] | list[dict],
         SOURCE_LIQUIDITY_CORE: core_queue,
         SOURCE_HIDDEN_GEM: gem_queue,
     }
+    if snapshot_blocked:
+        queues = {source: [] for source in queues}
     seats = max(0, max_holdings - len(held_codes))
     capacity = min(seats, MAX_NEW_PER_DAY)
     priority = _source_priority(run_date)
@@ -453,6 +485,11 @@ def build_candidates(rows: dict[str, dict] | list[dict],
         "selected_by_source": dict(Counter(
             r["candidate_source"] for r in selected)),
         "selected": len(selected),
+        "liquidity_ranking_failed": liquidity_ranking_failed,
+        "snapshot_date": (snapshot_date.isoformat()
+                          if snapshot_date else None),
+        "snapshot_age_days": snapshot_age_days,
+        "snapshot_blocked": snapshot_blocked,
     }
     return {
         "rule_version": RULE_VERSION,
@@ -535,14 +572,21 @@ def collect_candidate_inputs(rows: dict[str, dict], client,
             fetch_counts["disclosure_failures"] += 1
 
     seed_codes: list[str] = []
+    ranking_failed = False
     if client is not None and hasattr(client, "trading_value_ranking"):
         try:
             ranking = client.trading_value_ranking()
             seed_codes = [str(r.get("stock_code") or "").lstrip("A").zfill(6)
                           for r in ranking if r.get("stock_code")]
             fetch_counts["ranking_rows"] = len(seed_codes)
+            if not seed_codes:
+                ranking_failed = True
+                fetch_counts["ranking_failures"] += 1
         except Exception:
+            ranking_failed = True
             fetch_counts["ranking_failures"] += 1
+    elif client is not None:
+        ranking_failed = True
 
     if client is not None:
         # 유동성 핵심 씨앗 60개와 관심 급증 검증용 순위 종목을 확인한다.
@@ -599,6 +643,7 @@ def collect_candidate_inputs(rows: dict[str, dict], client,
         "short_terms": short_terms,
         "disclosures": disclosures,
         "liquidity_seed_codes": seed_codes,
+        "liquidity_ranking_failed": ranking_failed,
         "fetch_counts": dict(fetch_counts),
     }
 
@@ -620,7 +665,8 @@ def main() -> None:
     result = build_candidates(
         rows, market=inputs["market"], disclosures=inputs["disclosures"],
         short_terms=inputs["short_terms"],
-        liquidity_seed_codes=inputs["liquidity_seed_codes"])
+        liquidity_seed_codes=inputs["liquidity_seed_codes"],
+        liquidity_ranking_failed=inputs["liquidity_ranking_failed"])
     print(json.dumps({
         "stage_counts": result["stage_counts"],
         "fetch_counts": inputs["fetch_counts"],

@@ -23,6 +23,10 @@ daily_run은 판단만 내려 계획 파일(logs/plan-YYYYMMDD.json)로 남기�
 - 무결성: 계획 항목의 핵심 필드(종목/목표/계획 금액/차수/날짜)에
   체크섬을 붙인다. 파일이 바뀌면(금액 수정, 종목 추가) 체크섬이
   어긋나 장중 층이 전체 실행을 거부한다.
+- 중복 방지: 주문을 내기 전에 항목 상태를 ordering으로 바꿔
+  계획 파일에 먼저 저장한다. 주문 후 저장 전에 중단돼도 파일에는
+  ordering이 남아 다시 주문하지 않는다. 주문 결과가 불확실하면
+  (예외/거부) ordering으로 남겨 중복 주문보다 미실행을 택한다.
 
 장중 실행 조건(사전 고정, 운영 중 바꾸지 않는다):
 - 10:00 전: 대기(WAIT). 장 초반 변동성 구간을 피한다.
@@ -44,6 +48,31 @@ import hashlib
 import json
 import os
 from datetime import datetime, time
+
+from kiwoom_client import allocatable_cash_from_detail  # noqa: E402
+
+# 계정 초기화 시점(2026-12-30 참가취소 후 재신청 완료). 이 시각
+# 전 로그/계획은 옛 계좌 기록이라 매수일·재진입 금지·분할 나머지
+# 같은 상태로 되살리지 않는다(유령 2차 방지). 시각이 없는 기록은
+# 초기화 날짜 당일이면 옛 기록으로 보고 버린다.
+ACCOUNT_EPOCH = "2026-12-30T11:50:00+09:00"
+
+
+def after_account_epoch(timestamp=None, date_str=None) -> bool:
+    """기록 시각이 계정 초기화 이후인가. 시각 우선, 없으면 날짜로 판정."""
+    epoch = datetime.fromisoformat(ACCOUNT_EPOCH)
+    if timestamp:
+        try:
+            ts = datetime.fromisoformat(str(timestamp))
+        except ValueError:
+            ts = None
+        if ts is not None:
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=epoch.tzinfo)
+            return ts >= epoch
+    if date_str:
+        return str(date_str)[:10] > ACCOUNT_EPOCH[:10]
+    return False
 
 WINDOW_START = time(10, 0)   # 실행 창 시작
 FORCE_AT = time(15, 0)       # 미실행 계획 강제 실행 시각
@@ -103,7 +132,10 @@ def _known_disclosures(record: dict) -> list[str]:
 
 def build_plan(decision_records: list[dict], plan_date: str,
                staged_state: dict | None = None,
-               created_at: str | None = None) -> dict:
+               created_at: str | None = None,
+               allocatable_cash_krw: int | None = None,
+               held_codes: set[str] | None = None,
+               capital_krw: int | None = None) -> dict:
     """아침 판단 기록으로 실행 계획을 만든다.
 
     decision_records: daily_run의 매수 판단 기록(record_type=decision).
@@ -129,16 +161,45 @@ def build_plan(decision_records: list[dict], plan_date: str,
                     and r.get("order_status") not in _INELIGIBLE_STATUSES)
         staged = staged_state.get(code)
         if staged and staged.get("remaining_amount_krw", 0) > 0:
-            if not eligible:
+            # 2차는 실제 보유 종목만. 옛 로그의 분할 나머지가
+            # 보유 없는 종목으로 되살아나면 유령 매수가 된다.
+            actually_held = bool(r.get("held")) or (
+                held_codes is not None and code in held_codes)
+            if not eligible or not actually_held:
                 continue  # 아래에서 취소로 기록
-            # 확인형 분할 2차: 재통과했으므로 나머지 전액.
+            # 확인형 분할 2차: 나머지 전액이 기본이지만, 오늘 판단이
+            # 제한한다. 오늘 목표 비중(공시 경고가 이미 반영된 값)이
+            # 있으면 오늘 목표 금액에서 1차로 산 금액을 뺀 만큼까지만,
+            # 목표가 없으면 오늘 공시 경고 배수(1/1.5/3)로 나눈 만큼만
+            # 산다. 제한으로 잘린 몫은 취소다(다음 날로 넘기지 않음).
+            remaining = int(staged["remaining_amount_krw"])
+            already = int(staged["target_amount_krw"]) - remaining
+            today_target_pct = r.get("target_weight_pct")
+            if today_target_pct is not None and capital_krw:
+                today_target = int(capital_krw * float(today_target_pct)
+                                   / 100)
+                planned = min(remaining, max(0, today_target - already))
+                limit_reason = (f"오늘 목표 {today_target:,}원"
+                                f"(목표 비중 {today_target_pct}%, "
+                                f"경고 {r.get('llm_warning', 0)}단계 반영)"
+                                f" - 1차 {already:,}원")
+            else:
+                warning = r.get("llm_warning") or 0
+                multiplier = {0: 1.0, 1: 1.5, 2: 3.0}.get(
+                    int(warning), 1.0)
+                planned = int(remaining / multiplier)
+                limit_reason = f"오늘 공시 경고 {warning}단계 배수 {multiplier}"
+            if planned <= 0:
+                continue  # 아래에서 취소로 기록
             items.append({
                 "stock_code": code,
                 "corp_name": r.get("corp_name"),
                 "band": r.get("band"),
                 "weight_pct": r.get("weight_pct"),
                 "target_amount_krw": int(staged["target_amount_krw"]),
-                "planned_amount_krw": int(staged["remaining_amount_krw"]),
+                "planned_amount_krw": planned,
+                "staged_limit_reason": limit_reason,
+                "staged_cancelled_krw": remaining - planned,
                 "remaining_after_krw": 0,
                 "tranche": 2,
                 "first_date": staged.get("first_date"),
@@ -167,6 +228,20 @@ def build_plan(decision_records: list[dict], plan_date: str,
             "known_disclosure_rcept_nos": _known_disclosures(r),
             "status": "pending",
         })
+
+    if allocatable_cash_krw is not None:
+        # 계획 총액이 배분 현금을 넘으면 비례 축소한다. 축소분은
+        # remaining_after로 넘겨 다음 날 재심사에서 다시 판단한다.
+        total_planned = sum(i["planned_amount_krw"] for i in items)
+        if total_planned > allocatable_cash_krw:
+            scale = allocatable_cash_krw / total_planned \
+                if total_planned > 0 else 0.0
+            for i in items:
+                scaled = int(i["planned_amount_krw"] * scale)
+                i["remaining_after_krw"] += i["planned_amount_krw"] - scaled
+                i["planned_amount_krw"] = scaled
+                i["cash_capped"] = True
+            items = [i for i in items if i["planned_amount_krw"] > 0]
 
     planned_codes = {i["stock_code"] for i in items}
     cancelled = [{"stock_code": code,
@@ -198,8 +273,12 @@ def plan_path(log_dir: str, plan_date: str) -> str:
 def save_plan(log_dir: str, plan: dict) -> str:
     os.makedirs(log_dir, exist_ok=True)
     path = plan_path(log_dir, plan["plan_date"])
-    with open(path, "w", encoding="utf-8") as f:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(plan, f, ensure_ascii=False, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)  # 중단돼도 반쪽 파일이 남지 않는다
     return path
 
 
@@ -236,6 +315,9 @@ def load_staged_state(log_dir: str | None, before_date: str) -> dict:
             continue
         if str(plan.get("plan_date") or "") >= before_date:
             continue
+        if not after_account_epoch(plan.get("created_at"),
+                                   plan.get("plan_date")):
+            continue  # 초기화 전 옛 계좌 계획은 나머지를 만들지 않는다
         for c in plan.get("cancelled_staged") or []:
             state.pop(c.get("stock_code"), None)
         for item in plan.get("items") or []:
@@ -332,13 +414,17 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
                  execute: bool = False, client=None,
                  urgent_blocks: dict | None = None,
                  run_date: str | None = None,
-                 run_at: str | None = None) -> list[dict]:
+                 run_at: str | None = None,
+                 available_cash_krw: int | None = None,
+                 persist_plan=None) -> list[dict]:
     """계획을 장중 판정해 실행/대기/건너뛰기 기록을 반환한다.
 
     plan 항목 상태는 제자리에서 갱신된다(executed/skipped).
     금액은 계획 금액을 넘기지 않고, 계획에 없는 종목은 만들지
     않으며, 체크섬이 어긋나면 전체를 거부한다. dry-run에서는
     주문하지 않고 상태도 바꾸지 않아 이후 실제 실행이 가능하다.
+    persist_plan(plan) 콜백이 있으면 주문 전에 ordering 상태를
+    먼저 저장한다. 저장에 실패하면 주문하지 않는다(fail-closed).
     """
     quotes = quotes or {}
     urgent_blocks = urgent_blocks or {}
@@ -350,6 +436,17 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
         if not getattr(client, "mock", False):
             raise RuntimeError("실계좌 주문은 비활성화되어 있습니다(모의투자만 허용).")
 
+    # 실행 시점 현금 상한: 계획이 아침에 만들어졌어도 지금 주문가능
+    # 현금을 넘는 주문은 내지 않는다. 남은 현금을 순서대로 차감한다.
+    cash_remaining = available_cash_krw
+    if execute and cash_remaining is None and client is not None \
+            and hasattr(client, "cash_detail"):
+        try:
+            # 아침 계획과 같은 현금 함수(D+2/미수불가 기준).
+            cash_remaining = allocatable_cash_from_detail(
+                client.cash_detail())
+        except Exception:
+            cash_remaining = 0  # 현금을 모르면 사지 않는다(fail-closed)
     plan_ok = verify_plan(plan)
     date_ok = plan.get("plan_date") == run_date
     records: list[dict] = []
@@ -403,7 +500,13 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
                 item["skip_reason_code"] = verdict["reason_code"]
         else:  # EXECUTE
             price = int(quotes[code]["price"])
-            qty = int(item["planned_amount_krw"]) // price
+            budget = int(item["planned_amount_krw"])
+            if cash_remaining is not None:
+                budget = min(budget, max(0, cash_remaining))
+                record["cash_capped"] = budget < int(
+                    item["planned_amount_krw"])
+                record["available_cash_krw"] = cash_remaining
+            qty = budget // price
             record["order_qty"] = qty
             if qty <= 0:
                 record["action"] = "SKIP"
@@ -417,6 +520,27 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
             elif not execute:
                 record["order_status"] = "dry_run"
             else:
+                # 주문 전에 ordering 상태를 먼저 저장한다. 주문 후
+                # 저장 전에 죽어도 파일에 ordering이 남아 중복
+                # 주문하지 않는다.
+                item["status"] = "ordering"
+                item["ordering_at"] = run_at
+                item["ordering_qty"] = qty
+                item["ordering_price"] = price
+                try:
+                    if persist_plan is not None:
+                        persist_plan(plan)
+                except Exception as e:
+                    # 저장 못 하면 주문하지 않는다(fail-closed).
+                    record["action"] = "SKIP"
+                    record["reason_code"] = "ordering_persist_failed"
+                    record["reasons"] = record["reasons"] + [
+                        f"ordering 상태 저장 실패로 주문하지 않음: {e}"]
+                    record["reason"] = " / ".join(record["reasons"])
+                    record["order_status"] = "ordering_persist_failed"
+                    record["order_error"] = str(e)
+                    records.append(record)
+                    continue
                 try:
                     resp = client.order(code, qty, price=0,
                                         side="buy", dry_run=False)
@@ -424,13 +548,19 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
                     record["order_status"] = resp.get("return_msg", "unknown")
                     record["ord_no"] = resp.get("ord_no")
                     if record["ordered"]:
+                        if cash_remaining is not None:
+                            cash_remaining -= qty * price
                         item["status"] = "executed"
                         item["executed_at"] = run_at
                         item["executed_qty"] = qty
                         item["executed_price"] = price
                         item["ord_no"] = record["ord_no"]
-                except Exception as e:  # 주문 실패는 pending으로 남겨 재시도
-                    record["order_status"] = "order_error"
+                    # 거부/불확실이면 ordering으로 남긴다. 같은 날
+                    # 재주문으로 중복 체결되는 쪽이 더 위험하다.
+                except Exception as e:
+                    # 응답을 못 받은 경우 체결 여부를 모른다.
+                    # ordering으로 남겨 중복 주문을 막는다.
+                    record["order_status"] = "order_error_ordering_kept"
                     record["order_error"] = str(e)
         records.append(record)
     return records

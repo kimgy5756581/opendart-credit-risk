@@ -2,7 +2,7 @@
 직전 스냅샷 대비 위험 구간에 새로 들어간 기업을 출력한다.
 
 매일 수집(daily_ingest) 뒤에 실행하는 것을 전제로 한다.
-구간: critical(자본잠식 50% 이상 또는 자본총계 음수) / distress / grey /
+구간: critical(자본잠식 50% 이상 또는 자본총계 음수, stale보다 먼저 판정) / distress / grey /
 safe / unknown(z2 없음) / stale(사업보고서 접수 후 456일 경과, 상폐·미제출 추정)
 """
 
@@ -51,8 +51,8 @@ def main():
         SELECT DISTINCT ON (s.corp_code)
                s.corp_code, CURRENT_DATE, s.bsns_year, s.z2, s.impairment_pct,
                s.current_ratio_pct, s.debt_ratio_pct,
-               CASE WHEN l.signal_dt IS NULL OR l.signal_dt < CURRENT_DATE - 456 THEN 'stale'
-                    WHEN s.impairment_pct >= 50 OR s.equity < 0 THEN 'critical'
+               CASE WHEN s.impairment_pct >= 50 OR s.equity < 0 THEN 'critical'
+                    WHEN l.signal_dt IS NULL OR l.signal_dt < CURRENT_DATE - 456 THEN 'stale'
                     WHEN s.z2 IS NULL THEN 'unknown'
                     WHEN s.z2 < %s THEN 'distress'
                     WHEN s.z2 < %s THEN 'grey'

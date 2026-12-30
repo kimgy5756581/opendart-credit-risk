@@ -6,9 +6,11 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from daily_run import run_daily  # noqa: E402
-from execution_window import (build_plan, evaluate_item, execute_plan,  # noqa: E402
+from execution_window import (ACCOUNT_EPOCH, after_account_epoch,  # noqa: E402
+                              build_plan, evaluate_item, execute_plan,
                               load_plan, load_staged_state, save_plan,
                               verify_plan)
+from kiwoom_client import allocatable_cash_from_detail  # noqa: E402
 from intraday_check import run_intraday  # noqa: E402
 from summary import load_logs, summarize  # noqa: E402
 
@@ -82,6 +84,32 @@ class BuildPlanTest(unittest.TestCase):
         self.assertEqual(item["planned_amount_krw"], 500_000)
         self.assertEqual(item["remaining_after_krw"], 0)
         self.assertEqual(plan["cancelled_staged"], [])
+
+    def test_second_tranche_limited_by_today_warning_and_target(self):
+        staged = {"005930": {"target_amount_krw": 666_000,
+                             "remaining_amount_krw": 333_000,
+                             "first_date": "2026-12-29"}}
+        # 오늘 목표 비중 3.33%(경고 반영)면 오늘 목표 333,000원에서
+        # 1차 333,000원을 이미 샀으므로 2차는 취소된다
+        rec = decision(status="skip_held", held=True, amount=0)
+        rec["target_weight_pct"] = 3.33
+        rec["llm_warning"] = 2
+        plan = build_plan([rec], DATE, staged_state=staged,
+                          capital_krw=10_000_000)
+        self.assertEqual(plan["items"], [])
+        self.assertEqual(plan["cancelled_staged"][0]["stock_code"],
+                         "005930")
+        # 목표 비중이 남아 있으면 그만큼만 2차로 산다
+        rec["target_weight_pct"] = 5.0
+        plan = build_plan([rec], DATE, staged_state=staged,
+                          capital_krw=10_000_000)
+        self.assertEqual(plan["items"][0]["planned_amount_krw"], 167_000)
+        self.assertEqual(plan["items"][0]["staged_cancelled_krw"], 166_000)
+        # 목표가 없으면 오늘 경고 배수로 나눈다(경고 2단계 -> 1/3)
+        rec2 = decision(status="skip_held", held=True, amount=0)
+        rec2["llm_warning"] = 2
+        plan = build_plan([rec2], DATE, staged_state=staged)
+        self.assertEqual(plan["items"][0]["planned_amount_krw"], 111_000)
 
     def test_second_tranche_cancelled_when_repass_fails(self):
         staged = {"005930": {"target_amount_krw": 1_000_001,
@@ -216,6 +244,60 @@ class ExecutePlanTest(unittest.TestCase):
                                run_date="2026-12-31")
         self.assertEqual(records[0]["reason_code"], "plan_date_mismatch")
         self.assertEqual(client.orders, [])
+
+    def test_ordering_saved_before_order(self):
+        saved_statuses = []
+
+        def persist(plan):
+            saved_statuses.append(plan["items"][0]["status"])
+            save_plan(self._tmp.name, plan)
+
+        client = FakeClient()
+        with tempfile.TemporaryDirectory() as d:
+            self._tmp = type("T", (), {"name": d})()
+            records = execute_plan(
+                self.plan, "10:30", quotes=self.quotes, execute=True,
+                client=client, run_date=DATE, persist_plan=persist)
+            self.assertTrue(records[0]["ordered"])
+            # 주문 전에 ordering이 먼저 저장됐다
+            self.assertEqual(saved_statuses, ["ordering"])
+            self.assertEqual(self.plan["items"][0]["status"], "executed")
+
+    def test_ordering_kept_on_order_exception_no_duplicate(self):
+        class BrokenOrder(FakeClient):
+            def order(self, code, qty, price=0, side="buy", dry_run=True):
+                self.orders.append((code, qty, side))
+                raise RuntimeError("응답 없음")
+
+        client = BrokenOrder()
+        saved = []
+        records = execute_plan(
+            self.plan, "10:30", quotes=self.quotes, execute=True,
+            client=client, run_date=DATE,
+            persist_plan=lambda p: saved.append(
+                p["items"][0]["status"]))
+        self.assertEqual(saved, ["ordering"])
+        self.assertEqual(records[0]["order_status"],
+                         "order_error_ordering_kept")
+        self.assertEqual(self.plan["items"][0]["status"], "ordering")
+        # 다시 실행해도 중복 주문하지 않는다
+        again = execute_plan(self.plan, "11:00", quotes=self.quotes,
+                             execute=True, client=client, run_date=DATE)
+        self.assertEqual(again[0]["reason_code"], "already_done")
+        self.assertEqual(len(client.orders), 1)
+
+    def test_ordering_persist_failure_blocks_order(self):
+        def broken_persist(plan):
+            raise OSError("디스크 오류")
+
+        client = FakeClient()
+        records = execute_plan(
+            self.plan, "10:30", quotes=self.quotes, execute=True,
+            client=client, run_date=DATE,
+            persist_plan=broken_persist)
+        self.assertEqual(client.orders, [])
+        self.assertEqual(records[0]["reason_code"],
+                         "ordering_persist_failed")
 
     def test_real_account_blocked(self):
         client = FakeClient()
@@ -381,6 +463,82 @@ class SummaryExecutionCountTest(unittest.TestCase):
             self.assertEqual(s["planned_count"], 1)
             self.assertEqual(s["execution_count"], 1)
             self.assertEqual(s["order_count"], 1)
+
+
+class CashBasisTest(unittest.TestCase):
+    """배분 기준은 D+2/미수불가, 아침·장중 같은 함수."""
+
+    def test_min_of_d2_and_no_receivable(self):
+        cash = {"deposit_krw": 10_000_000, "orderable_krw": 40_000_000,
+                "d2_deposit_krw": 9_000_000,
+                "no_receivable_orderable_krw": 8_500_000,
+                "cash_receivable_krw": 0}
+        # 예수금/일반 주문가능금액(증거금 부풀림)은 기준이 아니다
+        self.assertEqual(allocatable_cash_from_detail(cash), 8_500_000)
+        cash["no_receivable_orderable_krw"] = 9_500_000
+        self.assertEqual(allocatable_cash_from_detail(cash), 9_000_000)
+
+    def test_receivable_or_missing_fields_fail_closed(self):
+        base = {"d2_deposit_krw": 9_000_000,
+                "no_receivable_orderable_krw": 9_000_000}
+        self.assertEqual(allocatable_cash_from_detail(
+            dict(base, cash_receivable_krw=100_000)), 0)
+        self.assertEqual(allocatable_cash_from_detail(
+            {"deposit_krw": 10_000_000, "orderable_krw": 10_000_000}), 0)
+        self.assertEqual(allocatable_cash_from_detail(None), 0)
+
+    def test_intraday_uses_same_cash_basis(self):
+        class CashClient(FakeClient):
+            def cash_detail(self):
+                return {"deposit_krw": 10_000_000,
+                        "orderable_krw": 40_000_000,
+                        "d2_deposit_krw": 300_000,
+                        "no_receivable_orderable_krw": 250_000,
+                        "cash_receivable_krw": 0}
+        plan = build_plan([decision()], DATE)
+        client = CashClient()
+        records = execute_plan(
+            plan, "10:30",
+            quotes={"005930": {"price": 100_000, "change_pct": -1.0}},
+            execute=True, client=client, run_date=DATE)
+        # 계획 500,001원이어도 미수불가 현금 25만원 안에서만 2주
+        self.assertEqual(records[0]["order_qty"], 2)
+        self.assertTrue(records[0]["cash_capped"])
+
+
+class AccountEpochTest(unittest.TestCase):
+    """옛 로그 유령 2차 방지."""
+
+    def test_epoch_boundary(self):
+        self.assertFalse(after_account_epoch(
+            "2026-12-30T10:24:00+09:00", "2026-12-30"))
+        self.assertTrue(after_account_epoch(ACCOUNT_EPOCH, "2026-12-30"))
+        self.assertFalse(after_account_epoch(None, "2026-12-30"))
+        self.assertTrue(after_account_epoch(None, "2026-12-31"))
+
+    def test_old_plan_makes_no_staged_remainder(self):
+        with tempfile.TemporaryDirectory() as d:
+            plan = build_plan([decision()], "2026-12-30",
+                              created_at="2026-12-30T09:30:00+09:00")
+            plan["items"][0]["status"] = "executed"
+            save_plan(d, plan)
+            self.assertEqual(load_staged_state(d, "2026-12-31"), {})
+
+    def test_second_tranche_requires_actual_holding(self):
+        staged = {"005930": {"target_amount_krw": 1_000_001,
+                             "remaining_amount_krw": 500_000,
+                             "first_date": "2026-12-30"}}
+        # 재통과해도 실제 보유가 없으면 2차 없음(취소 기록)
+        plan = build_plan([decision(held=False)], DATE,
+                          staged_state=staged, held_codes=set())
+        self.assertEqual(plan["items"], [])
+        self.assertEqual(plan["cancelled_staged"][0]["stock_code"],
+                         "005930")
+        # 실제 보유면 2차 계획
+        plan = build_plan([decision(status="skip_held", held=True,
+                                    amount=0)], DATE,
+                          staged_state=staged, held_codes={"005930"})
+        self.assertEqual(plan["items"][0]["tranche"], 2)
 
 
 if __name__ == "__main__":

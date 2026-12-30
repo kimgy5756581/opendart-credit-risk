@@ -13,7 +13,7 @@ from datetime import date
 
 DEFAULT_SUPABASE_URL = "https://xncszelytoeesdaubtzz.supabase.co"
 BLOCK_BANDS = {"critical", "distress"}
-SNAPSHOT_STALE_DAYS = 7
+SNAPSHOT_STALE_DAYS = 3  # 3일 초과 스냅샷으로는 신규 매수하지 않는다
 
 
 def _get(path: str, base_url: str, anon_key: str) -> list[dict]:
@@ -48,7 +48,7 @@ def fetch_scores(stock_codes: list[str]) -> dict[str, dict]:
 
 
 def _snapshot_freshness(row: dict, today: date) -> dict:
-    """스냅샷 날짜 신선도. 7일 초과면 snapshot_stale 경고 필드를 단다."""
+    """스냅샷 날짜 신선도. 3일 초과면 snapshot_stale로 표시하고 신규 매수를 막는다."""
     raw = str(row.get("snapshot_date") or "")[:10]
     try:
         snap = date.fromisoformat(raw)
@@ -61,7 +61,7 @@ def _snapshot_freshness(row: dict, today: date) -> dict:
     return {"snapshot_date": raw, "snapshot_age_days": age,
             "snapshot_stale": stale,
             "snapshot_warning": (f"스냅샷이 {age}일 전({raw}) 자료: "
-                                 f"{SNAPSHOT_STALE_DAYS}일 초과, 판단 신뢰도 낮음"
+                                 f"{SNAPSHOT_STALE_DAYS}일 초과, 신규 매수 차단"
                                  if stale else None)}
 
 
@@ -71,7 +71,9 @@ def decide(stock_codes: list[str], scores: dict[str, dict],
 
     결과마다 reason_code를 분리해 단다: critical_impairment,
     critical_negative_equity, distress_score, stale, unknown, no_score,
-    pass_safe, pass_grey. 스냅샷이 오래됐으면 snapshot_stale 경고도 단다.
+    pass_safe, pass_grey, snapshot_too_old. 자본잠식 50% 이상은
+    band가 stale/unknown이어도 critical로 먼저 판정한다. 스냅샷이
+    3일을 넘으면 safe/grey여도 신규 매수를 차단한다.
     """
     today = today or date.today()
     passed, blocked = [], []
@@ -95,8 +97,14 @@ def decide(stock_codes: list[str], scores: dict[str, dict],
             "bsns_year": row.get("bsns_year"),
             **_snapshot_freshness(row, today),
         }
+        impairment = row.get("impairment_pct")
+        equity = row.get("equity")
+        # stale/unknown 표지가 자본잠식 critical을 가리지 않게 한다.
+        if band != "critical" and (
+                (impairment is not None and float(impairment) >= 50)
+                or (equity is not None and float(equity) < 0)):
+            info["band"] = band = "critical"
         if band == "critical":
-            impairment = row.get("impairment_pct")
             info["decision"] = "BLOCK"
             info["reason_code"] = (
                 "critical_impairment"
@@ -110,6 +118,13 @@ def decide(stock_codes: list[str], scores: dict[str, dict],
             info["reason_code"] = "distress_score"
             info["reason"] = (f"distress 구간 (Z\u2033={row.get('z2')}, "
                               f"자본잠식률={row.get('impairment_pct')}%)")
+            blocked.append(info)
+        elif band in ("grey", "safe") and info["snapshot_stale"]:
+            info["decision"] = "BLOCK"
+            info["reason_code"] = "snapshot_too_old"
+            info["reason"] = (f"스냅샷 {info['snapshot_age_days']}일 전"
+                              f"({info['snapshot_date']}) 자료라 "
+                              f"{SNAPSHOT_STALE_DAYS}일 초과, 신규 매수 차단")
             blocked.append(info)
         elif band in ("grey", "safe"):
             info["decision"] = "PASS"

@@ -50,7 +50,9 @@ from candidates import (  # noqa: E402
     collect_candidate_inputs, fetch_candidate_rows)
 from disclosure_check import (  # noqa: E402
     apply_llm_warnings_file, attach_warnings, check_disclosures)
-from execution_window import build_plan, load_staged_state, save_plan  # noqa: E402
+from execution_window import (  # noqa: E402
+    after_account_epoch, build_plan, load_staged_state, save_plan)
+from kiwoom_client import allocatable_cash_from_detail  # noqa: E402
 from guardrail import decide, fetch_scores  # noqa: E402
 from risk_budget import allocate  # noqa: E402
 from sell_rules import SEVERITY3_REENTRY_BAN_DAYS, plan_sells  # noqa: E402
@@ -124,7 +126,8 @@ UNIVERSE: list[tuple[str, str, str]] = [
 NAMES = {code: name for code, name, _band in UNIVERSE}
 
 DEFAULT_CAPITAL = 10_000_000       # 모의투자 원금(원)
-DEFAULT_MAX_PER_STOCK = 2_000_000  # 종목당 최대 주문 금액(원, 원금의 20%)
+# 종목당 최대 주문 금액(원). 최대 보유 30종목 자리 기준 약 3.3%.
+DEFAULT_MAX_PER_STOCK = 333_333
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 
 
@@ -202,6 +205,8 @@ def load_position_history(log_dir: str | None, run_date: str):
             rdate = str(r.get("date") or "")
             if not code or not rdate or rdate > run_date:
                 continue
+            if not after_account_epoch(r.get("run_at"), rdate):
+                continue  # 초기화 전 옛 계좌 기록은 상태로 되살리지 않음
             if r.get("record_type") != "sell" and r.get("ordered"):
                 if code not in purchase_dates or rdate < purchase_dates[code]:
                     purchase_dates[code] = rdate
@@ -249,6 +254,8 @@ def today_ordered_amount(log_dir: str | None, run_date: str) -> int:
                 continue
             if not r.get("ordered") or r.get("record_type") == "sell":
                 continue
+            if not after_account_epoch(r.get("run_at"), r.get("date")):
+                continue  # 옛 계좌 주문분이 새 계좌 현금을 깎지 않게
             qty, price = r.get("order_qty"), r.get("current_price")
             if qty and price:
                 total += int(qty) * int(price)
@@ -263,16 +270,16 @@ def allocatable_cash(capital: int, cash: dict | None,
                      injected_cash: int | None = None) -> int:
     """이번 실행에서 매수에 쓸 수 있는 현금 상한.
 
-    실제 계좌 조회가 있으면 예수금에서 오늘 주문분을 뺀 값과
-    주문가능금액(오늘 체결분 차감 완료) 중 작은 쪽이다. 증거금
-    기준이 아니므로 원금을 넘는 매수가 구조적으로 막힌다.
-    조회가 없으면(테스트/진단) 원금에서 오늘 주문분을 뺀다.
+    실제 계좌 조회가 있으면 장중 실행과 같은 함수
+    (allocatable_cash_from_detail)로 D+2 추정예수금과 미수불가
+    100% 주문가능금액 중 작은 쪽을 쓴다. 둘 다 오늘 체결분이
+    반영돼 있어 today_ordered를 다시 빼지 않는다. 조회가 없으면
+    (테스트/진단) 원금에서 오늘 주문분을 뺀다.
     """
     if injected_cash is not None:
         return max(0, int(injected_cash) - today_ordered)
     if cash is not None:
-        return max(0, min(cash["deposit_krw"] - today_ordered,
-                          cash["orderable_krw"]))
+        return allocatable_cash_from_detail(cash)
     return max(0, capital - today_ordered)
 
 
@@ -304,6 +311,7 @@ def run_daily(candidates: list[str] | None = None,
               candidate_disclosures: dict | None = None,
               candidate_short_terms: dict | None = None,
               liquidity_seed_codes: list[str] | None = None,
+              liquidity_ranking_failed: bool = False,
               available_cash_krw: int | None = None,
               today_ordered_krw: int | None = None) -> list[dict]:
     """하루치 판단을 수행하고 기록 목록을 반환한다. log_dir가 있으면 JSONL에 추가.
@@ -405,6 +413,9 @@ def run_daily(candidates: list[str] | None = None,
                     if candidate_short_terms is None else candidate_short_terms
                 if liquidity_seed_codes is None:
                     liquidity_seed_codes = inputs["liquidity_seed_codes"]
+                liquidity_ranking_failed = (
+                    liquidity_ranking_failed
+                    or inputs.get("liquidity_ranking_failed", False))
                 candidate_fetch_counts = inputs["fetch_counts"]
             else:
                 candidate_market = candidate_market or {}
@@ -416,6 +427,7 @@ def run_daily(candidates: list[str] | None = None,
             short_terms=candidate_short_terms,
             held_codes=held_codes, banned_codes=banned_codes,
             liquidity_seed_codes=liquidity_seed_codes,
+            liquidity_ranking_failed=liquidity_ranking_failed,
             run_date=run_date)
         selected_by_code = {r["stock_code"]: r
                             for r in candidate_result["selected"]}
@@ -441,7 +453,8 @@ def run_daily(candidates: list[str] | None = None,
         scores = fetch_scores(list(dict.fromkeys(
             candidates + sorted(held_codes))))
     scores = scores or {}
-    result = decide(candidates, scores)
+    result = decide(candidates, scores,
+                    today=date.fromisoformat(run_date))
 
     # --- 매도 판단 (매수보다 먼저) ---
     sell_records: list[dict] = []
@@ -634,7 +647,8 @@ def run_daily(candidates: list[str] | None = None,
                 print(f"경고: 예수금 조회 실패, 매수 금액 0으로 진행: {e}",
                       file=sys.stderr)
                 cash_detail = {"deposit_krw": 0, "orderable_krw": 0,
-                               "d2_deposit_krw": 0}
+                               "d2_deposit_krw": 0,
+                               "no_receivable_orderable_krw": 0}
             else:
                 print(f"경고: 예수금 조회 실패, 원금 기준으로 기록: {e}",
                       file=sys.stderr)
@@ -694,6 +708,8 @@ def run_daily(candidates: list[str] | None = None,
             "z2": item.get("z2"),
             "impairment_pct": item.get("impairment_pct"),
             "bsns_year": item.get("bsns_year"),
+            "snapshot_date": item.get("snapshot_date"),
+            "snapshot_age_days": item.get("snapshot_age_days"),
             "blocked": blocked,
             "decision": item["decision"],
             "reason": item.get("reason", ""),
@@ -872,7 +888,9 @@ def run_daily(candidates: list[str] | None = None,
                            if r.get("record_type") == "decision"],
                           run_date, staged_state=staged_state,
                           created_at=run_at,
-                          allocatable_cash_krw=allocatable)
+                          allocatable_cash_krw=allocatable,
+                          held_codes=held_codes,
+                          capital_krw=capital)
         plan_items = {i["stock_code"]: i for i in plan["items"]}
         for r in records:
             item = plan_items.get(r["stock_code"]) \

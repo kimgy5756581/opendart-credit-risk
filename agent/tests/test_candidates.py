@@ -130,6 +130,23 @@ class CandidateFunnelTest(unittest.TestCase):
         self.assertTrue(panel["328130"]["recovered"])
         self.assertTrue(panel["328130"]["watch_only"])
 
+    def test_missing_market_data_does_not_crash_sort(self):
+        # 시장 자료가 없는 종목의 거래대금은 0으로 취급한다.
+        # -(None) 연산으로 정렬이 죽던 버그의 회귀 테스트.
+        rows, markets, disclosures, shorts, seed = fixture()
+        markets["100001"] = {"price": 10_000,
+                             "avg_trading_value_20d_krw": None,
+                             "surge_ratio": None,
+                             "volatility_20d_pct": None}
+        result = build_candidates(
+            rows, market=markets, disclosures=disclosures,
+            short_terms=shorts, liquidity_seed_codes=seed,
+            run_date="2026-12-31")
+        self.assertEqual(result["stage_counts"]["selected"], 2)
+        core_queue = [r["stock_code"]
+                      for r in result["queues"][SOURCE_LIQUIDITY_CORE]]
+        self.assertNotIn("100001", core_queue)
+
     def test_no_fill_when_one_source_empty_and_seat_limit(self):
         rows, markets, disclosures, shorts, seed = fixture()
         for code in list(disclosures):
@@ -195,6 +212,72 @@ class CandidateFunnelTest(unittest.TestCase):
         self.assertIn("000001", inputs["market"])
         self.assertEqual(inputs["short_terms"]["000001"]["decision"], "DEFER")
         self.assertEqual(inputs["short_terms"]["000006"]["decision"], "PASS")
+
+    def test_ranking_failure_empties_liquidity_core_queue(self):
+        rows, markets, disclosures, shorts, seed = fixture()
+        # 순위 실패면 핵심 대기열은 비고, 숨은 진주만 선택된다.
+        result = build_candidates(
+            rows, market=markets, disclosures=disclosures,
+            short_terms=shorts, liquidity_seed_codes=[],
+            liquidity_ranking_failed=True, run_date="2026-12-31")
+        self.assertEqual(
+            result["queues"][SOURCE_LIQUIDITY_CORE], [])
+        self.assertEqual(
+            result["stage_counts"]["liquidity_core"]["queue"], 0)
+        self.assertTrue(
+            result["stage_counts"]["liquidity_ranking_failed"])
+        self.assertEqual(
+            {r["candidate_source"] for r in result["selected"]},
+            {SOURCE_HIDDEN_GEM})
+        # 수집 단계에서 순위 조회가 죽어도 같은 플래그가 선다.
+        class BrokenRanking:
+            def trading_value_ranking(self):
+                raise RuntimeError("순위 조회 실패")
+
+            def daily_bars(self, code):
+                start = date(2026, 11, 20)
+                return [{
+                    "date": (start + timedelta(days=i)).strftime("%Y%m%d"),
+                    "close": 10_000.0, "volume": 100_000.0,
+                    "trading_value": 1_000_000_000.0,
+                } for i in range(30)]
+
+        inputs = collect_candidate_inputs(
+            rows, BrokenRanking(),
+            disclosure_checker=lambda codes: {
+                code: {"warning": 0, "reason": "", "events": []}
+                for code in codes},
+            run_date="2026-12-31")
+        self.assertTrue(inputs["liquidity_ranking_failed"])
+        self.assertEqual(inputs["liquidity_seed_codes"], [])
+        result = build_candidates(
+            rows, market=inputs["market"],
+            disclosures=inputs["disclosures"],
+            short_terms=inputs["short_terms"],
+            liquidity_seed_codes=inputs["liquidity_seed_codes"],
+            liquidity_ranking_failed=inputs["liquidity_ranking_failed"],
+            run_date="2026-12-31")
+        self.assertEqual(result["queues"][SOURCE_LIQUIDITY_CORE], [])
+
+    def test_old_snapshot_blocks_new_selection(self):
+        rows, markets, disclosures, shorts, seed = fixture()
+        # 스냅샷 2026-12-30, 실행 2027-01-03 = 4일 초과라 선택 없음
+        result = build_candidates(
+            rows, market=markets, disclosures=disclosures,
+            short_terms=shorts, liquidity_seed_codes=seed,
+            run_date="2027-01-03")
+        self.assertEqual(result["selected"], [])
+        self.assertEqual(result["queues"][SOURCE_HIDDEN_GEM], [])
+        self.assertEqual(result["queues"][SOURCE_LIQUIDITY_CORE], [])
+        self.assertTrue(result["stage_counts"]["snapshot_blocked"])
+        self.assertEqual(result["stage_counts"]["snapshot_age_days"], 4)
+        # 정확히 3일이면 선택된다
+        result = build_candidates(
+            rows, market=markets, disclosures=disclosures,
+            short_terms=shorts, liquidity_seed_codes=seed,
+            run_date="2027-01-02")
+        self.assertEqual(len(result["selected"]), 2)
+        self.assertFalse(result["stage_counts"]["snapshot_blocked"])
 
     def test_ranking_client_parse(self):
         os.environ["KIWOOM_APP_KEY"] = "test"

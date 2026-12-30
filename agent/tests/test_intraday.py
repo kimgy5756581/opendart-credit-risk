@@ -160,7 +160,7 @@ class IntradayTriggerTest(unittest.TestCase):
 
 
 class IntradayFailSafeTest(unittest.TestCase):
-    def test_price_failure_blocks_sell(self):
+    def test_price_failure_does_not_block_mandatory_sell(self):
         class BrokenPrice(FakeClient):
             def stock_info(self, code):
                 raise RuntimeError("HTTP 429 재시도 소진")
@@ -171,12 +171,14 @@ class IntradayFailSafeTest(unittest.TestCase):
             disclosures={"005930": disclosure()},
             log_dir=None, run_date=RUN_DATE)
         r = records[0]
-        self.assertEqual(client.orders, [])
-        self.assertEqual(r["decision"], "HOLD")
-        self.assertEqual(r["reason_code"], "no_sell_data_error")
+        # 현재가를 못 봐도 critical 의무 매도는 시장가로 나간다
+        self.assertEqual(client.orders, [("005930", 10, "sell")])
+        self.assertEqual(r["decision"], "SELL_ALL")
+        self.assertEqual(r["trigger"], "sell_critical")
+        self.assertTrue(r["sold"])
         self.assertIn("429", r["price_error"])
 
-    def test_no_score_blocks_sell_even_with_severity3(self):
+    def test_no_score_severity3_still_sells(self):
         client = FakeClient()
         records = run_intraday(
             holdings=[dict(HOLDING)], execute=True, client=client,
@@ -184,9 +186,11 @@ class IntradayFailSafeTest(unittest.TestCase):
             disclosures={"005930": disclosure(2, [sev3_event(0)])},
             prices={"005930": 100_000},
             log_dir=None, run_date=RUN_DATE)
-        self.assertEqual(client.orders, [])
-        self.assertEqual(records[0]["decision"], "HOLD")
-        self.assertEqual(records[0]["reason_code"], "no_sell_no_data")
+        # 점수가 없어도 severity 3 공시는 의무 매도
+        self.assertEqual(client.orders, [("005930", 10, "sell")])
+        self.assertEqual(records[0]["decision"], "SELL_ALL")
+        self.assertEqual(records[0]["trigger"], "sell_severity3")
+        self.assertTrue(records[0]["sold"])
 
     def test_holdings_failure_records_error_without_sell(self):
         class BrokenHoldings(FakeClient):

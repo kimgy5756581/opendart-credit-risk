@@ -24,11 +24,16 @@
 - 손절/익절 가격 규칙은 없다. 평가손익 -20% 이하는 매도 사유가
   아니라 검토 기록(review_required)만 남긴다. 가격만으로 팔면
   체력 필터와 단기 층의 역할이 섞이고 패닉 매도가 된다.
-- 데이터 조회 실패(점수 없음/unknown, 공시 조회 실패) 시
-  매도 금지(fail-safe). 정보가 없다고 강제 매도하지 않는다.
-  단, 점수가 stale이어도 매수일 이후 severity 3 공시가 확인되면
-  의무 전량 매도한다. 재무 점수의 신선도와 공시 사건은 별개
-  신호라, 오래된 점수를 이유로 회생·부도 공시를 무시하지 않는다.
+- 데이터 조회 실패(공시/현재가 조회 실패) 시 축소 매도는
+  금지(fail-safe)하지만, 의무 전량 매도는 멈추지 않는다. 구간이
+  critical/distress로 확인됐거나 매수일 이후 severity 3 공시가
+  확인되면 현재가를 못 봐도 시장가 전량 매도 수량은 정해지기
+  때문이다.
+  점수가 없거나 unknown/stale이어도 severity 3 공시가 확인되면
+  의무 전량 매도한다. 재무 점수의 유무·신선도와 공시 사건은
+  별개 신호라, 점수가 없다고 회생·부도 공시를 무시하지 않는다.
+  자본잠식 50% 이상이면 band 표지가 stale/unknown이어도
+  critical로 먼저 판정한다.
   단기 지표 조회 실패는 낙폭 규칙만 끄고, 체력/공시 규칙은 그대로
   적용한다(가격을 못 봤다고 회생 공시를 무시하면 안 된다).
 - 정상 목표 비중을 모르면 축소하지 않는다. 현재 비중을 정상
@@ -65,7 +70,8 @@ NO_TRADE_WEIGHT_GAP_PCT = 1.0     # 목표와 차이 1%p 미만이면 거래 없
 NO_TRADE_MIN_AMOUNT_KRW = 200_000  # 매도 금액 20만원 미만이면 거래 없음
 REVIEW_LOSS_PCT = -20.0           # 검토 기록만, 매도 사유 아님
 # 이 구간이면 판단 자료가 없어 매도하지 않는다(fail-safe).
-# 예외: stale이어도 severity 3 공시가 확인되면 의무 매도한다.
+# 예외: 점수 없음/unknown/stale이어도 severity 3 공시가 확인되면
+# 의무 매도한다.
 NO_DATA_BANDS = {None, "stale", "unknown"}
 MANDATORY_REASONS = {"sell_critical", "sell_distress", "sell_severity3"}
 
@@ -124,6 +130,7 @@ def evaluate_holding(holding: dict, score: dict | None,
                      disclosure: dict | None = None,
                      short_term: dict | None = None,
                      data_error: str | None = None,
+                     data_error_blocks_mandatory: bool = False,
                      today: date | None = None,
                      capital_krw: float | None = None,
                      normal_target_weight_pct: float | None = None) -> dict:
@@ -145,6 +152,12 @@ def evaluate_holding(holding: dict, score: dict | None,
     code = holding.get("stock_code")
     qty = int(holding.get("qty") or 0)
     band = (score or {}).get("band")
+    _impairment = _num((score or {}).get("impairment_pct"))
+    _equity = _num((score or {}).get("equity"))
+    if band != "critical" and ((_impairment is not None
+                                and _impairment >= 50)
+                               or (_equity is not None and _equity < 0)):
+        band = "critical"  # stale/unknown 표지가 critical을 가리지 않게
     warning = normalize_warning((disclosure or {}).get("warning", 0))
     purchase_dt = _purchase_date(holding)
     profit_rate = _num(holding.get("profit_rate_pct"))
@@ -195,15 +208,14 @@ def evaluate_holding(holding: dict, score: dict | None,
     if qty <= 0:
         base["reasons"] = ["보유 수량 없음"]
         return base
-    # fail-safe: 자료가 없으면 팔지 않는다. 강제 매도 없음.
-    if data_error:
-        base["reason_code"] = "no_sell_data_error"
-        base["reasons"] = [f"데이터 조회 실패로 매도 금지(fail-safe): {data_error}"]
-        return base
     sev3 = _severity3_after_purchase(disclosure, today, purchase_dt)
-    # stale 점수여도 severity 3 공시는 의무 매도한다. 점수 신선도와
-    # 공시 사건은 별개 신호다. 점수 없음/unknown은 여전히 fail-safe.
-    if band in NO_DATA_BANDS and not (band == "stale" and sev3 is not None):
+    # 점수 없음/unknown/stale이어도 severity 3 공시는 의무 매도한다.
+    # 점수 유무·신선도와 공시 사건은 별개 신호다. 공시/현재가 조회
+    # 실패(data_error)도 의무 매도를 막지 않는다. 시장가 전량 매도
+    # 수량은 현재가 없이도 정해진다. data_error_blocks_mandatory는
+    # 옛 호출 호환용으로 받기만 하고 의무 매도를 막지 않는다.
+    _ = data_error_blocks_mandatory
+    if band in NO_DATA_BANDS and sev3 is None:
         base["reason_code"] = "no_sell_no_data"
         base["reasons"] = [f"구간 판단 불가({band}): 정보 없음으로 강제 매도하지 않음"]
         return base
@@ -221,8 +233,8 @@ def evaluate_holding(holding: dict, score: dict | None,
                  if purchase_dt else "매수일 미상, 최근 30일 안")
         reasons = [f"{basis} severity 3 공시: "
                    f"{str(sev3.get('event_dt'))[:10]} {name} 의무 전량 매도"
-                   + (" (점수 stale이어도 공시 사건으로 매도)"
-                      if band == "stale" else "")]
+                   + (f" (점수 {band}이어도 공시 사건으로 매도)"
+                      if band in NO_DATA_BANDS else "")]
     elif band == "distress":
         code_r = "sell_distress"
         reasons = [f"distress 구간 전환 (Z″={(score or {}).get('z2')}) "
@@ -245,7 +257,19 @@ def evaluate_holding(holding: dict, score: dict | None,
             "sell_qty": qty,
             "estimated_sell_amount_krw": int(price * qty) if price else None,
             "reentry_ban_until": ban_until.isoformat() if ban_until else None,
-            "reason_code": code_r, "reasons": reasons + review_reasons})
+            "reason_code": code_r,
+            "reasons": reasons + ([f"데이터 조회 실패({data_error})에도 "
+                                   "의무 매도는 실행"]
+                                  if data_error else [])
+                       + review_reasons})
+        return base
+
+    # 의무 매도(critical/distress/severity 3)는 위에서 이미 반환됐다.
+    # 공시 조회 실패는 여기 축소 판단만 막는다(fail-safe).
+    if data_error:
+        base["reason_code"] = "no_sell_data_error"
+        base["reasons"] = [f"데이터 조회 실패로 축소 매도 금지(fail-safe): "
+                           f"{data_error} (의무 매도 사유는 없음)"]
         return base
 
     # --- 축소(목표 비중 방식) ---

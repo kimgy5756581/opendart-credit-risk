@@ -47,19 +47,41 @@ class GuardrailTest(unittest.TestCase):
 
     def test_snapshot_stale_warning(self):
         from datetime import date
+        # 3일 초과 스냅샷으로는 신규 매수하지 않는다.
         scores = {"005930": dict(SCORES["005930"],
                                  snapshot_date="2026-12-20")}
         r = decide(["005930"], scores, today=date(2026, 12, 30))
-        item = r["pass"][0]
+        self.assertEqual(r["pass"], [])
+        item = r["block"][0]
+        self.assertEqual(item["reason_code"], "snapshot_too_old")
         self.assertTrue(item["snapshot_stale"])
         self.assertEqual(item["snapshot_age_days"], 10)
         self.assertIn("10일 전", item["snapshot_warning"])
+        # 정확히 3일은 통과, 4일은 차단
+        three = decide(["005930"],
+                       {"005930": dict(SCORES["005930"],
+                                       snapshot_date="2026-12-27")},
+                       today=date(2026, 12, 30))
+        self.assertEqual(len(three["pass"]), 1)
+        four = decide(["005930"],
+                      {"005930": dict(SCORES["005930"],
+                                      snapshot_date="2026-12-26")},
+                      today=date(2026, 12, 30))
+        self.assertEqual(four["pass"], [])
         fresh = decide(["005930"],
                        {"005930": dict(SCORES["005930"],
                                        snapshot_date="2026-12-29")},
                        today=date(2026, 12, 30))["pass"][0]
         self.assertFalse(fresh["snapshot_stale"])
         self.assertIsNone(fresh["snapshot_warning"])
+
+    def test_stale_band_with_impairment_is_critical(self):
+        # stale 표지가 자본잠식 critical을 가리지 않는다.
+        scores = {"000002": dict(SCORES["000002"], impairment_pct=80.0)}
+        r = decide(["000002"], scores)
+        self.assertEqual(r["block"][0]["band"], "critical")
+        self.assertEqual(r["block"][0]["reason_code"],
+                         "critical_impairment")
 
 
 class KiwoomTest(unittest.TestCase):
@@ -180,8 +202,9 @@ class RiskBudgetTest(unittest.TestCase):
         items = [{"stock_code": str(i), "band": "safe", "z2": 8.0}
                  for i in range(10)]
         out = allocate(items)
-        self.assertTrue(all(o["weight_pct"] <= 20.0 for o in out))
-        self.assertAlmostEqual(sum(o["weight_pct"] for o in out), 100.0, places=1)
+        # 상한은 최대 보유 30종목 자리 기준 약 3.33%
+        self.assertTrue(all(o["weight_pct"] <= 3.33 for o in out))
+        self.assertAlmostEqual(sum(o["weight_pct"] for o in out), 33.3, places=1)
         self.assertLessEqual(sum(o["budget_used"] for o in out), 100.01)
 
     def test_allocate_riskier_gets_less(self):
@@ -195,11 +218,11 @@ class RiskBudgetTest(unittest.TestCase):
 
     def test_allocate_few_stocks_leaves_cash(self):
         out = allocate([{"stock_code": "A", "band": "safe", "z2": 8.0}])
-        self.assertEqual(out[0]["weight_pct"], 20.0)
+        self.assertEqual(out[0]["weight_pct"], 3.33)
 
     def test_warning_reduces_single_capped_stock(self):
-        # 상한 20%에 걸린 종목 1개라도 경고가 비중을 실제로 줄이고
-        # 축소분은 현금으로 남는다: 20 -> 13.33 -> 6.67
+        # 상한 3.33%에 걸린 종목 1개라도 경고가 비중을 실제로 줄이고
+        # 축소분은 현금으로 남는다: 3.33 -> 2.22 -> 1.11
         weights = []
         for w in (0, 1, 2):
             out = allocate([{"stock_code": "A", "band": "safe", "z2": 8.0,
@@ -207,8 +230,8 @@ class RiskBudgetTest(unittest.TestCase):
             weights.append(out[0]["weight_pct"])
             self.assertAlmostEqual(
                 out[0]["weight_pct"] + out[0]["cash_reserved_pct"],
-                20.0, places=1)
-        self.assertEqual(weights, [20.0, 13.33, 6.67])
+                3.33, places=1)
+        self.assertEqual(weights, [3.33, 2.22, 1.11])
 
     def test_warning_reduction_not_redistributed(self):
         items = [{"stock_code": "A", "band": "safe", "z2": 8.0},
@@ -217,18 +240,25 @@ class RiskBudgetTest(unittest.TestCase):
                 [{"stock_code": str(i), "band": "safe", "z2": 8.0}
                  for i in range(8)]
         out = {o["stock_code"]: o for o in allocate(items)}
-        self.assertEqual(out["A"]["weight_pct"], 10.0)  # 다른 종목 무영향
-        self.assertEqual(out["B"]["weight_pct"], 3.33)
+        self.assertEqual(out["A"]["weight_pct"], 3.33)  # 다른 종목 무영향
+        self.assertEqual(out["B"]["weight_pct"], 1.11)
         self.assertAlmostEqual(sum(o["weight_pct"] for o in out.values()),
-                               93.33, places=1)  # 축소분 6.67은 현금
+                               31.08, places=1)  # 축소분은 현금
 
     def test_per_stock_risk_cap(self):
-        # 종목당 위험량 상한: grey(z2=0, 기본 위험량 3.3)는 비중 상한
-        # 20%가 아니라 위험량 상한 20/3.3=6.06%까지만 실린다
-        out = allocate([{"stock_code": "G", "band": "grey", "z2": 0.0}])
-        self.assertEqual(out[0]["weight_pct"], 6.06)
-        self.assertLessEqual(out[0]["budget_used"], 20.01)
-        self.assertEqual(out[0]["weight_cap_pct"], 6.06)
+        # 종목당 위험량 상한은 비중 상한(3.33%)과 맞춘다. grey(z2=0,
+        # 기본 위험량 3.3)는 3.33/3.3=1.01%까지만 실리고, 종목이
+        # 적어도 grey가 safe(3.33%)와 같은 비중을 받지 않는다.
+        out = allocate([{"stock_code": "G", "band": "grey", "z2": 0.0}],
+                       cap_pct=20.0)
+        self.assertEqual(out[0]["weight_pct"], 1.01)
+        self.assertLessEqual(out[0]["budget_used"], 3.34)
+        self.assertEqual(out[0]["weight_cap_pct"], 1.01)
+        pair = {o["stock_code"]: o for o in allocate([
+            {"stock_code": "S", "band": "safe", "z2": 8.0},
+            {"stock_code": "G", "band": "grey", "z2": 1.0}])}
+        self.assertEqual(pair["S"]["weight_pct"], 3.33)
+        self.assertLess(pair["G"]["weight_pct"], pair["S"]["weight_pct"])
 
     def test_warning_input_safety(self):
         self.assertEqual(normalize_warning(None), 0)
@@ -244,7 +274,7 @@ class RiskBudgetTest(unittest.TestCase):
         out = allocate([{"stock_code": "A", "band": "safe", "z2": 8.0,
                          "llm_warning": None}])
         self.assertEqual(out[0]["llm_warning"], 0)
-        self.assertEqual(out[0]["weight_pct"], 20.0)
+        self.assertEqual(out[0]["weight_pct"], 3.33)
 
 
 if __name__ == "__main__":
