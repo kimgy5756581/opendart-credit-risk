@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from daily_run import run_daily  # noqa: E402
 from export_ops import export  # noqa: E402
 from kiwoom_client import KiwoomClient  # noqa: E402
-from short_term import apply_short_term, evaluate, parse_bars  # noqa: E402
+from short_term import apply_short_term, drop_today_bar, evaluate, parse_bars  # noqa: E402
 from summary import load_logs, summarize  # noqa: E402
 
 
@@ -107,6 +107,27 @@ class EvaluateTest(unittest.TestCase):
     def test_failure_is_defer_fail_closed(self):
         self.assertEqual(evaluate(None, error="429")["decision"], "DEFER")
         self.assertEqual(evaluate(flat(10))["decision"], "DEFER")  # 일봉 부족
+
+
+    def test_today_incomplete_bar_removed(self):
+        from datetime import date
+        rows = flat(70) + [{"date": "20261230", "close": 5000.0,
+                            "volume": 1.0, "trading_value": 5000.0}]
+        kept = drop_today_bar(rows, today=date(2026, 12, 30))
+        self.assertEqual(len(kept), 70)
+        v = evaluate(rows, today=date(2026, 12, 30))
+        # 오늘 -50% 미완성 봉이 판정에 들어가지 않는다
+        self.assertEqual(v["decision"], "PASS")
+        self.assertEqual(v["indicators"]["bars"], 70)
+
+    def test_60d_indicators_none_below_61_bars(self):
+        v = evaluate(flat(40))
+        self.assertIsNone(v["indicators"]["volatility_60d_pct"])
+        self.assertIsNone(v["indicators"]["volatility_ratio"])
+        self.assertIsNone(v["indicators"]["drawdown_60d_pct"])
+        self.assertIsNotNone(v["indicators"]["volatility_20d_pct"])
+        v61 = evaluate(flat(61))
+        self.assertIsNotNone(v61["indicators"]["drawdown_60d_pct"])
 
     def test_apply_only_shrinks(self):
         defer = {"decision": "DEFER", "multiplier": 1.0, "order_cap_krw": None}

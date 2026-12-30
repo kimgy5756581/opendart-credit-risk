@@ -17,6 +17,9 @@
 - 종가 1000원 미만 연속 10일 이상 -> 제외. 2026년 저가주 상장폐지
   규정 강화에 대응하는 규정 거리 신호다.
 - 데이터 조회 실패/부족 -> DEFER(fail-closed). 정보 없음 != 안전.
+- 오늘 일봉은 장중 미완성이라 제거하고 전일 완성 일봉까지만 쓴다.
+  60일 지표(변동성 60일/비율, 60일 낙폭)는 일봉 61개 미만이면
+  계산하지 않는다(None). 짧은 표본으로 60일인 척하지 않는다.
 
 단기 층은 줄이거나 미룰 수만 있다. 차단 종목을 되살리거나 비중을
 늘리지 못한다. 지표는 전일 완성 일봉 기준이라 장중 가격에 흔들리지
@@ -25,6 +28,7 @@
 from __future__ import annotations
 
 import statistics
+from datetime import date
 
 # 사전 고정 임계값
 SHOCK_DOWN_1D = -0.07
@@ -39,6 +43,7 @@ LIQUIDITY_CAP_RATIO = 0.001  # 20일 평균 거래대금의 0.1%
 PENNY_PRICE = 1000
 PENNY_STREAK_EXCLUDE = 10
 MIN_BARS = 21  # 20일 지표 계산 최소 일봉 수
+MIN_BARS_60D = 61  # 60일 지표는 수익률 60개가 필요해 일봉 61개부터
 
 
 def _num(value) -> float | None:
@@ -103,8 +108,9 @@ def indicators(bars: list[dict]) -> dict:
     closes = [b["close"] for b in bars]
     rets = _returns(closes)
     vol20 = _volatility(rets[-20:])
-    vol60 = _volatility(rets[-60:])
-    high60 = max(closes[-60:]) if closes else None
+    enough_60d = len(bars) >= MIN_BARS_60D
+    vol60 = _volatility(rets[-60:]) if enough_60d else None
+    high60 = max(closes[-60:]) if enough_60d else None
     streak = 0
     for c in reversed(closes):
         if c < PENNY_PRICE:
@@ -133,12 +139,28 @@ def indicators(bars: list[dict]) -> dict:
     }
 
 
-def evaluate(bars: list[dict] | None, error: str | None = None) -> dict:
+def _bar_date_key(value) -> str:
+    return str(value or "").replace("-", "")[:8]
+
+
+def drop_today_bar(bars: list[dict] | None,
+                   today: date | None = None) -> list[dict]:
+    """오늘(미완성) 일봉과 미래 날짜 일봉을 제거한다."""
+    today_key = (today or date.today()).strftime("%Y%m%d")
+    return [b for b in (bars or [])
+            if _bar_date_key(b.get("date")) < today_key
+            or not _bar_date_key(b.get("date"))]
+
+
+def evaluate(bars: list[dict] | None, error: str | None = None,
+             today: date | None = None) -> dict:
     """단기 판정. decision: PASS / DEFER / EXCLUDE.
 
     multiplier는 비중에 역수를 곱하는 익스포저 통제 계수(1.0 이상만).
     order_cap_krw는 유동성 상한(None이면 기존 상한만 적용).
+    오늘 미완성 일봉은 제거하고 전일 완성 일봉까지만 본다.
     """
+    bars = drop_today_bar(bars, today=today)
     if error or not bars or len(bars) < MIN_BARS:
         reason = error or f"일봉 부족({len(bars) if bars else 0}개)"
         return {"decision": "DEFER", "multiplier": 1.0,
@@ -196,7 +218,7 @@ def check_short_term(client, codes: list[str]) -> dict[str, dict]:
     for code in codes:
         try:
             bars = client.daily_bars(code)
-            results[code] = evaluate(bars)
+            results[code] = evaluate(bars, today=date.today())
         except Exception as e:  # 한 종목 실패가 전체 판단을 막으면 안 된다
             results[code] = evaluate(None, error=str(e))
     return results

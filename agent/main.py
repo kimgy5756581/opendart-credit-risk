@@ -11,7 +11,8 @@ from __future__ import annotations
 import json
 import sys
 
-from disclosure_check import attach_warnings, check_disclosures
+from disclosure_check import (DEFAULT_LLM_WARNINGS_PATH, attach_warnings,
+                              check_disclosures)
 from guardrail import check
 from risk_budget import allocate
 
@@ -32,7 +33,8 @@ def run(candidates: list[str], warnings: dict | None = None) -> dict:
         try:
             warnings = check_disclosures(
                 [p["stock_code"] for p in passed],
-                items={p["stock_code"]: p for p in passed})
+                items={p["stock_code"]: p for p in passed},
+                llm_warnings_path=DEFAULT_LLM_WARNINGS_PATH)
         except Exception as e:  # 공시 조회 실패가 판단을 막으면 안 된다
             print(f"경고: 공시 확인 실패, 경고 0으로 진행: {e}", file=sys.stderr)
             warnings = {}

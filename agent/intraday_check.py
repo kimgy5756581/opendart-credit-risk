@@ -1,0 +1,445 @@
+"""장중 감시: 보유 종목의 긴급 신호만 앞당겨 확인한다.
+
+매일 아침 daily_run이 전체 판단(매수/매도/비중)을 내리지만, 장중에
+회생·부도 같은 severity 3 공시가 새로 뜨거나 보유 종목이 critical
+구간으로 바뀌면 다음 날 아침까지 기다릴 이유가 없다. 이 모듈은
+장중(예: 1시간 간격)에 보유 종목만 가볍게 확인해 그 두 가지 긴급
+신호에서만 매도 판단을 앞당긴다.
+
+사전 고정 규칙(운영 중 바꾸지 않는다):
+- 트리거는 두 가지뿐이다: 매수일 이후 발생한 severity 3 공시,
+  critical 구간 전환. 둘 다 sell_rules의 의무 전량 매도 판정을
+  그대로 쓴다(판단 로직을 따로 만들지 않는다).
+- 그 외(distress 전환, 경고 2단계, 낙폭, 가격 급락 등)는 기록만
+  남기고 팔지 않는다. 비중 조정과 distress 매도는 매일 아침
+  daily_run의 몫이다. 장중 가격 움직임만으로 패닉 매도하지 않는다.
+- 조회 실패 시 매도 금지(fail-safe). 잔고/점수/공시/현재가 중
+  하나라도 못 가져오면 그 종목은 팔지 않고 실패를 기록한다.
+  정보가 없다고 강제 매도하지 않는다.
+- 이미 판 신호는 다시 팔지 않는다. 같은 severity 3 공시
+  (접수번호)나 같은 날 critical 전환으로 이미 매도한 기록이
+  장중 로그에 있으면 중복 매도하지 않는다.
+- 주문은 dry-run이 기본이다. --execute일 때만 모의 매도 주문을
+  넣고, 실계좌 주문은 코드에서 막는다.
+
+로그는 logs/intraday-YYYYMMDD.jsonl에 쌓인다. 매도 대금은
+현금으로 남아 다음 daily_run에서 재배분된다.
+
+실행 창 매수: 아침 daily_run --plan-only가 남긴 계획 파일
+(logs/plan-YYYYMMDD.json)이 있으면, 보유 종목 감시와 함께 계획
+항목을 10:00~15:20 실행 창에서 판정한다(execution_window).
+장중 층의 권한은 실행/대기/건너뛰기뿐이다. 계획 금액을 바꾸거나
+종목을 추가하거나, 장중 긴급 차단(critical/distress 전환,
+severity 3 공시)이 확인된 종목을 통과시키지 못한다. 15:00까지
+실행되지 않은 계획은 안전 게이트(당일 -5%/+7%, 새 공시 긴급
+차단, 조회 실패)를 통과한 경우에만 그때 실행한다. 강제 실행이
+안전 게이트를 풀지 못하며, 게이트에 걸린 계획은 그날 만료된다.
+실행 기록은 record_type="execution"으로 같은 로그에 쌓이고,
+계획 파일 상태(executed/skipped)가 갱신돼 중복 실행을 막는다.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from datetime import date, datetime
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from daily_run import LOG_DIR, NAMES, load_env, load_position_history  # noqa: E402
+from disclosure_check import (  # noqa: E402
+    apply_llm_warnings_file, check_disclosures)
+from guardrail import fetch_scores  # noqa: E402
+from execution_window import execute_plan, load_plan, save_plan  # noqa: E402
+from sell_rules import evaluate_holding  # noqa: E402
+
+# 장중 매도를 앞당기는 긴급 트리거(sell_rules reason_code 기준).
+# distress/경고 축소는 여기 없다: 매일 아침 판단의 몫이다.
+INTRADAY_TRIGGER_REASONS = {"sell_critical", "sell_severity3"}
+
+
+def _price(client, code: str) -> int:
+    info = client.stock_info(code)
+    return abs(int(str(info.get("cur_prc", "0")).replace(",", "") or 0))
+
+
+def _quote(client, code: str) -> dict:
+    """현재가와 전일 대비 등락률(%). 등락률 필드는 후보 키를 시도한다."""
+    info = client.stock_info(code)
+    price = abs(int(str(info.get("cur_prc", "0")).replace(",", "") or 0))
+    change = None
+    for key in ("flu_rt", "fluc_rt", "prdy_ctrt", "change_pct"):
+        raw = info.get(key)
+        if raw not in (None, ""):
+            try:
+                change = float(str(raw).replace(",", "").replace("+", ""))
+            except ValueError:
+                change = None
+            break
+    return {"price": price or None, "change_pct": change}
+
+
+def _trigger_key(record: dict) -> str | None:
+    """중복 매도 방지 키. severity 3은 접수번호, critical은 날짜+종목."""
+    code = record.get("stock_code")
+    if record.get("reason_code") == "sell_severity3":
+        rcept = record.get("trigger_rcept_no")
+        return f"sev3:{code}:{rcept}" if rcept else f"sev3:{code}:{record.get('date')}"
+    if record.get("reason_code") == "sell_critical":
+        return f"critical:{code}:{record.get('date')}"
+    return None
+
+
+def load_sold_trigger_keys(log_dir: str | None) -> set[str]:
+    """과거 장중 로그에서 이미 매도 완료한 트리거 키 집합.
+
+    dry-run 계획 기록은 제외한다. 실제로 판(sold=True) 신호만
+    다시 팔지 않기 위해서다.
+    """
+    keys: set[str] = set()
+    if not log_dir or not os.path.isdir(log_dir):
+        return keys
+    for name in sorted(os.listdir(log_dir)):
+        if not (name.startswith("intraday-") and name.endswith(".jsonl")):
+            continue
+        try:
+            with open(os.path.join(log_dir, name), encoding="utf-8") as f:
+                lines = f.readlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if r.get("sold"):
+                key = _trigger_key(r)
+                if key:
+                    keys.add(key)
+    return keys
+
+
+def _sev3_rcept_no(disclosure: dict | None) -> str | None:
+    """의무 매도 사유가 된 severity 3 이벤트의 접수번호(최신 것)."""
+    found = None
+    for ev in (disclosure or {}).get("events") or []:
+        if int(ev.get("severity") or 0) >= 3 and ev.get("rcept_no"):
+            if found is None or str(ev.get("event_dt")) > str(found.get("event_dt")):
+                found = ev
+    return str(found["rcept_no"]) if found else None
+
+
+def run_intraday(holdings: list[dict] | None = None,
+                 scores: dict | None = None,
+                 disclosures: dict | None = None,
+                 prices: dict | None = None,
+                 execute: bool = False,
+                 client=None,
+                 log_dir: str | None = LOG_DIR,
+                 run_date: str | None = None,
+                 purchase_dates: dict | None = None,
+                 sold_trigger_keys: set[str] | None = None,
+                 plan: dict | None = None,
+                 plan_quotes: dict | None = None,
+                 now_time=None,
+                 llm_warnings_path: str | None = None) -> list[dict]:
+    """장중 감시 1회. 보유 종목별 기록 목록을 반환하고 JSONL에 추가한다.
+
+    holdings/scores/disclosures/prices를 주입하면 네트워크 없이
+    테스트할 수 있다. 실제 실행에서는 잔고(kt00018), risk_scores
+    최신 스냅샷, 최근 credit_events, 현재가(ka10001)를 조회한다.
+    조회가 실패한 종목은 매도하지 않고 실패 사유를 기록한다.
+    execute=True일 때만 긴급 트리거 종목에 모의 매도 주문을 넣는다.
+    오늘 계획 파일이 있으면 실행 창 매수 판정 기록(record_type=
+    "execution")이 뒤에 붙는다. plan/plan_quotes/now_time을 주입하면
+    네트워크와 실제 시각 없이 테스트할 수 있다. 잔고 조회가 실패하면
+    보유를 모르므로 계획 매수도 실행하지 않는다(fail-safe).
+    """
+    run_date = run_date or date.today().isoformat()
+    run_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    today = date.fromisoformat(run_date)
+    if llm_warnings_path is None and log_dir:
+        llm_warnings_path = os.path.join(log_dir, "llm_warnings.json")
+
+    if execute:
+        if client is None:
+            raise RuntimeError("--execute에는 키움 클라이언트가 필요합니다.")
+        if not getattr(client, "mock", False):
+            raise RuntimeError("실계좌 주문은 비활성화되어 있습니다(모의투자만 허용).")
+
+    # 잔고 조회 실패: 보유를 모르니 아무것도 팔지 않고 기록만 남긴다.
+    if holdings is None:
+        if client is None:
+            raise RuntimeError("보유 종목 조회에는 키움 클라이언트가 필요합니다.")
+        try:
+            holdings = client.holdings_detail()
+        except Exception as e:
+            records = [{
+                "record_type": "intraday_error",
+                "date": run_date, "run_at": run_at,
+                "stock_code": None, "corp_name": None,
+                "decision": "HOLD", "trigger": None,
+                "reason_code": "no_sell_holdings_error",
+                "reasons": [f"잔고 조회 실패로 매도 금지(fail-safe): {e}"],
+                "data_error": str(e),
+                "sell_qty": 0, "sold": False,
+                "sell_status": "hold", "ord_no": None,
+            }]
+            _append_log(log_dir, run_date, records)
+            return records
+    holdings = holdings or []
+    codes = [h["stock_code"] for h in holdings]
+    if plan is None:
+        plan = load_plan(log_dir, run_date)
+    plan_codes = [i["stock_code"] for i in (plan or {}).get("items") or []
+                  if i.get("status") == "pending"]
+    watch_codes = list(dict.fromkeys(codes + plan_codes))
+
+    if purchase_dates is None:
+        purchase_dates, _bans = load_position_history(log_dir, run_date)
+    for h in holdings:
+        if not h.get("purchase_date") and purchase_dates.get(h["stock_code"]):
+            h["purchase_date"] = purchase_dates[h["stock_code"]]
+    if sold_trigger_keys is None:
+        sold_trigger_keys = load_sold_trigger_keys(log_dir)
+
+    # 점수/공시 조회 실패는 종목별 data_error로 바꿔 매도를 막는다.
+    data_errors: dict[str, str] = {}
+    if scores is None and watch_codes:
+        try:
+            scores = fetch_scores(watch_codes)
+        except Exception as e:
+            data_errors.update({c: f"점수 조회 실패: {e}"
+                                for c in watch_codes})
+            scores = {}
+    scores = scores or {}
+    if disclosures is None and watch_codes:
+        try:
+            disclosures = check_disclosures(
+                watch_codes, llm_warnings_path=llm_warnings_path,
+                today=today)
+        except Exception as e:
+            for c in watch_codes:
+                data_errors.setdefault(c, f"공시 조회 실패: {e}")
+            disclosures = {}
+    disclosures = disclosures or {}
+    if llm_warnings_path and disclosures:
+        disclosures = apply_llm_warnings_file(
+            disclosures, llm_warnings_path, today=today)
+
+    records: list[dict] = []
+    for h in holdings:
+        code = h["stock_code"]
+        row = scores.get(code)
+        score = None
+        if row is not None:
+            score = {"band": row.get("band"), "z2": row.get("z2"),
+                     "impairment_pct": row.get("impairment_pct"),
+                     "corp_name": (row.get("companies") or {}).get("corp_name")
+                                  or row.get("corp_name")}
+        disclosure = disclosures.get(code)
+
+        # 현재가 조회 실패도 매도 금지 사유다(조회 실패 시 매도 금지).
+        current_price = None
+        price_error = None
+        if prices is not None:
+            current_price = prices.get(code)
+            if current_price is None:
+                price_error = "현재가 없음"
+        elif client is not None:
+            try:
+                current_price = _price(client, code)
+            except Exception as e:
+                price_error = str(e)
+        data_error = data_errors.get(code)
+        if price_error and not data_error:
+            data_error = f"현재가 조회 실패: {price_error}"
+
+        plan = evaluate_holding(h, score, disclosure,
+                                data_error=data_error, today=today)
+        trigger = (plan["reason_code"]
+                   if plan["reason_code"] in INTRADAY_TRIGGER_REASONS
+                   and plan["sell_qty"] > 0 else None)
+        record = {
+            "record_type": "intraday",
+            "date": run_date,
+            "run_at": run_at,
+            "stock_code": code,
+            "corp_name": plan.get("corp_name") or h.get("corp_name")
+                         or NAMES.get(code),
+            "band": plan.get("band"),
+            "z2": (score or {}).get("z2"),
+            "impairment_pct": (score or {}).get("impairment_pct"),
+            "warning": plan.get("warning"),
+            "disclosure_source": (disclosure or {}).get("source", "rule"),
+            "alert": plan.get("alert", False),
+            "alert_reasons": plan.get("alert_reasons", []),
+            "disclosure_events": (disclosure or {}).get("events", []),
+            "held_qty": plan.get("held_qty"),
+            "current_price": current_price,
+            "price_error": price_error,
+            "data_error": data_error,
+            "trigger": trigger,
+            "trigger_rcept_no": (_sev3_rcept_no(disclosure)
+                                 if trigger == "sell_severity3" else None),
+            "decision": plan["decision"] if trigger else "HOLD",
+            "daily_decision": plan["decision"],
+            "reason_code": plan["reason_code"],
+            "reasons": plan["reasons"],
+            "reason": " / ".join(plan["reasons"]),
+            "purchase_date": plan.get("purchase_date"),
+            "reentry_ban_until": plan.get("reentry_ban_until"),
+            "review_required": plan.get("review_required", False),
+            "sell_qty": 0,
+            "planned_sell_qty": plan["sell_qty"] if trigger else 0,
+            "sold": False,
+            "sell_status": "hold",
+            "sell_error": None,
+            "ord_no": None,
+        }
+        if trigger:
+            # 매도 가능 수량을 넘기지 않는다(미체결/결제 전 수량 보호).
+            tradeable = h.get("tradeable_qty")
+            qty = plan["sell_qty"]
+            if tradeable is not None:
+                qty = min(qty, int(tradeable))
+            record["sell_qty"] = qty
+            key = _trigger_key(record)
+            if key in sold_trigger_keys:
+                record["sell_qty"] = 0
+                record["sell_status"] = "already_sold_trigger"
+                record["reasons"] = record["reasons"] + [
+                    "같은 신호로 이미 매도한 기록이 있어 중복 매도하지 않음"]
+                record["reason"] = " / ".join(record["reasons"])
+            elif qty <= 0:
+                record["sell_status"] = "no_tradeable_qty"
+            elif execute:
+                try:
+                    resp = client.order(code, qty, price=0,
+                                        side="sell", dry_run=False)
+                    record["sold"] = str(resp.get("return_code")) == "0"
+                    record["sell_status"] = resp.get("return_msg", "unknown")
+                    record["ord_no"] = resp.get("ord_no")
+                    if record["sold"] and key:
+                        sold_trigger_keys.add(key)
+                except Exception as e:  # 매도 실패 종목만 기록하고 계속
+                    record["sell_status"] = "sell_error"
+                    record["sell_error"] = str(e)
+            else:
+                record["sell_status"] = "dry_run"
+        elif plan["sell_qty"] > 0:
+            # distress/축소 등 긴급 트리거가 아닌 매도 계획은
+            # 장중에는 실행하지 않고 다음 daily_run 판단으로 넘긴다.
+            record["sell_status"] = "deferred_to_daily"
+            record["reasons"] = record["reasons"] + [
+                "장중 긴급 트리거(severity 3/critical)가 아니라 "
+                "기록만 남기고 매일 아침 판단에서 처리"]
+            record["reason"] = " / ".join(record["reasons"])
+        records.append(record)
+
+    # --- 실행 창 매수: 아침 계획 파일을 실행/대기/건너뛰기만 한다 ---
+    if plan and plan.get("items"):
+        urgent_blocks: dict[str, str] = {}
+        for code in plan_codes:
+            band = (scores.get(code) or {}).get("band")
+            if band in ("critical", "distress"):
+                urgent_blocks[code] = f"{band} 구간 전환"
+                continue
+            item = next(i for i in plan["items"]
+                        if i["stock_code"] == code)
+            # 안전 게이트: 아침 이후 새 공시(신용 이벤트)는 강제
+            # 실행에서도 통과시키지 않는다. 아침에 이미 알고 있던
+            # 공시는 다시 세지 않는다. 옛 계획 파일(전체 목록 없음)은
+            # severity 3 신규만으로 판정한다.
+            known_all = item.get("known_disclosure_rcept_nos")
+            known = set(known_all if known_all is not None
+                        else item.get("known_sev3_rcept_nos") or [])
+            new_events = []
+            for ev in (disclosures.get(code) or {}).get("events") or []:
+                sev = int(ev.get("severity") or 0)
+                rcept = str(ev.get("rcept_no")) if ev.get("rcept_no") else None
+                if known_all is not None:
+                    if sev >= 1 and rcept not in known:
+                        new_events.append(ev)
+                elif sev >= 3 and rcept not in known:
+                    new_events.append(ev)
+            if new_events:
+                top = max(new_events,
+                          key=lambda e: int(e.get("severity") or 0))
+                urgent_blocks[code] = (
+                    "아침 판단 이후 새 공시 발생"
+                    f"(심각도 {top.get('severity')}, "
+                    f"접수번호 {top.get('rcept_no')})")
+        quotes = dict(plan_quotes or {})
+        for code in plan_codes:
+            if code in data_errors:
+                # 점수/공시 조회 실패는 안전 게이트다. 주입된 시세가
+                # 있어도 게이트 통과로 치지 않는다(강제 실행도 못 풂).
+                quotes[code] = {"price": None, "change_pct": None}
+                continue
+            if code in quotes:
+                continue
+            if client is not None:
+                try:
+                    quotes[code] = _quote(client, code)
+                except Exception:
+                    quotes[code] = {"price": None, "change_pct": None}
+        records.extend(execute_plan(
+            plan, now_time if now_time is not None
+            else datetime.now().time(), quotes=quotes,
+            execute=execute, client=client,
+            urgent_blocks=urgent_blocks,
+            run_date=run_date, run_at=run_at))
+        if log_dir:
+            save_plan(log_dir, plan)
+
+    _append_log(log_dir, run_date, records)
+    return records
+
+
+def _append_log(log_dir: str | None, run_date: str,
+                records: list[dict]) -> None:
+    if not log_dir:
+        return
+    os.makedirs(log_dir, exist_ok=True)
+    path = os.path.join(log_dir,
+                        f"intraday-{run_date.replace('-', '')}.jsonl")
+    with open(path, "a", encoding="utf-8") as f:
+        for r in records:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="장중 보유 종목 긴급 감시")
+    ap.add_argument("--execute", action="store_true",
+                    help="긴급 트리거 시 실제 모의 매도 주문 전송(기본 dry-run)")
+    ap.add_argument("--log-dir", default=LOG_DIR)
+    ap.add_argument("--date", default=None, help="기록 날짜 YYYY-MM-DD(기본 오늘)")
+    args = ap.parse_args()
+
+    load_env()
+    from kiwoom_client import KiwoomClient
+    client = KiwoomClient()
+    records = run_intraday(execute=args.execute, client=client,
+                           log_dir=args.log_dir, run_date=args.date)
+    triggered = [r for r in records if r.get("trigger")]
+    sold = [r for r in records if r.get("sold")]
+    executions = [r for r in records if r.get("record_type") == "execution"]
+    print(f"{records[0]['date'] if records else args.date} 장중 감시 "
+          f"보유 {len([r for r in records if r.get('stock_code')])}종목, "
+          f"긴급 트리거 {len(triggered)}건, 매도 {len(sold)}건, "
+          f"계획 실행 {len([r for r in executions if r.get('ordered')])}/"
+          f"{len(executions)}건"
+          f"{'' if args.execute else ' (dry-run)'}")
+    for r in records:
+        if r.get("record_type") == "execution":
+            print(f"  [계획] {r['stock_code']} {r.get('corp_name') or ''} "
+                  f"{r['tranche']}차 {r['action']} {r['order_status']} - "
+                  f"{r['reason']}")
+        else:
+            print(f"  {r.get('stock_code') or '-'} {r.get('corp_name') or ''} "
+                  f"{r['decision']} {r['sell_status']} - {r['reason']}")
+
+
+if __name__ == "__main__":
+    main()

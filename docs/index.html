@@ -55,6 +55,20 @@
   <div class="note" id="ops-meta"></div>
   </section>
 
+
+  <section id="shadow">
+  <h2 style="font-size:17px;margin-top:36px">그림자 포트폴리오</h2>
+  <div class="sub">같은 판단으로 위험 성향만 바꿔 기록으로만 굴리는 비교 실험입니다.
+  대담한 놈은 위험 예산 2배, 소극적인 놈은 절반에 safe 구간만 삽니다.
+  중도는 실제 운영 중인 모의 계좌입니다. 그림자는 실제 주문이 나가지 않습니다.</div>
+  <div class="cards" id="shadow-cards">
+    <div class="card"><div class="n" style="font-size:19px">기록 시작 전</div><div class="l">대담한 놈 (그림자)</div></div>
+    <div class="card"><div class="n" style="font-size:19px">운영 중</div><div class="l">중도 (실제 운영, 비공개)</div></div>
+    <div class="card"><div class="n" style="font-size:19px">기록 시작 전</div><div class="l">소극적인 놈 (그림자)</div></div>
+  </div>
+  <div class="note" id="shadow-meta"></div>
+  </section>
+
   <h2 style="font-size:17px;margin-top:36px">부실 이벤트 라벨 (최근)</h2>
   <div class="sub">공시에서 뽑은 실제 부실 이벤트입니다. 위험점수가 맞았는지 채점하는 정답표로 씁니다.
   기업명을 누르면 DART 원문 공시가 열립니다.</div>
@@ -65,7 +79,7 @@
 
   <h2 style="font-size:17px;margin-top:36px">검증: Z″ 10분위별 1년 내 신용 이벤트율</h2>
   <div class="sub">2021~2024 사업보고서 기준, 이미 부실했던 기업 제외. 막대는 이벤트율, 숫자는 95% 신뢰구간입니다.
-  하위 10%(1분위) 8.78%는 전체 평균 2.36%의 3.72배이고, 영업손실 단일 플래그 기준선(1.76배)보다 높습니다.
+  하위 10%(1분위) 8.78%는 전체 평균 2.36%의 3.72배이고, 영업손실 단일 플래그 기준선(1.81배)보다 높습니다.
   스팩은 합병 실패 시 해산이 예정된 구조라 분석 대상에서 제외했습니다.</div>
   <div id="chart" style="margin-top:14px"></div>
 <div class="note" id="meta"></div>
@@ -140,6 +154,17 @@ function render(list) {
         document.getElementById("ops-meta").textContent =
           `${o.first_date} ~ ${o.last_date} · 차단 비율 ${o.blocked_ratio_pct}% · ` +
           `기록 생성 ${new Date(o.generated_at).toLocaleString("ko-KR")}`;
+      }
+      const sp = o.shadow_profiles || {};
+      const won = v => v == null ? "기록 시작 전" : Math.round(v).toLocaleString("ko-KR") + "원";
+      const pct = v => v == null ? "" : ` (${v >= 0 ? "+" : ""}${Number(v).toFixed(2)}%)`;
+      const card = (label, p) => `<div class="card"><div class="n" style="font-size:19px">${p ? won(p.equity_krw) + pct(p.return_pct) : "기록 시작 전"}</div><div class="l">${label}${p && p.last_date ? " · " + esc(p.last_date) : ""}</div></div>`;
+      document.getElementById("shadow-cards").innerHTML =
+        card("대담한 놈 (그림자)", sp.bold) +
+        `<div class="card"><div class="n" style="font-size:19px">운영 중</div><div class="l">중도 (실제 운영, 비공개)</div></div>` +
+        card("소극적인 놈 (그림자)", sp.cautious);
+      if (!sp.bold && !sp.cautious) {
+        document.getElementById("shadow-meta").textContent = "그림자 기록 시작 전입니다. 다음 운영일부터 매일 기록됩니다.";
       }
     }
   } catch {}

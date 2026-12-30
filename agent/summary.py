@@ -1,6 +1,11 @@
-"""운영 기록 요약: agent/logs/decisions-*.jsonl을 읽어 기획서 인용 숫자를 낸다.
+"""운영 기록 요약: agent/logs의 판단/장중 로그를 읽어 기획서 숫자를 낸다.
 
-운영 일수, 총 판단 수, 차단 수/비율, 차단 종목 목록, 주문 수를 출력한다.
+운영 일수, 총 판단 수, 차단 수/비율, 차단 종목 목록, 주문 수,
+매도 수(계획/실행)를 출력한다. 매도 기록(record_type="sell")과
+장중 실행 기록(record_type="execution")은 매수 판단 수에 세지
+않고, 주문 수는 아침 즉시 주문과 실행 창 주문을 합친다.
+그림자 기록(record_type="shadow")은 판단/주문 수에 세지 않고
+프로필별 최신 가상 평가액/수익률만 따로 집계한다.
 """
 from __future__ import annotations
 
@@ -15,7 +20,9 @@ LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 
 def load_logs(log_dir: str = LOG_DIR) -> list[dict]:
     records = []
-    for path in sorted(glob.glob(os.path.join(log_dir, "decisions-*.jsonl"))):
+    paths = sorted(glob.glob(os.path.join(log_dir, "decisions-*.jsonl"))
+                   + glob.glob(os.path.join(log_dir, "intraday-*.jsonl")))
+    for path in paths:
         with open(path, encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
@@ -26,27 +33,70 @@ def load_logs(log_dir: str = LOG_DIR) -> list[dict]:
 
 def summarize(records: list[dict]) -> dict:
     dates = sorted({r["date"] for r in records})
-    blocked = [r for r in records if r.get("blocked")]
-    ordered = [r for r in records if r.get("ordered")]
-    deferred = [r for r in records if r.get("order_status") == "deferred"
+    decisions = [r for r in records
+                 if r.get("record_type") in (None, "decision")]
+    sells = [r for r in records if r.get("record_type") == "sell"]
+    executions = [r for r in records
+                  if r.get("record_type") == "execution"]
+    shadow_latest: dict[str, dict] = {}
+    for r in records:
+        if r.get("record_type") != "shadow" or not r.get("profile"):
+            continue
+        prev = shadow_latest.get(r["profile"])
+        if prev is None or str(r.get("date") or "") >= str(prev.get("date") or ""):
+            shadow_latest[r["profile"]] = r
+    shadow_profiles = {
+        name: {
+            "profile_label": r.get("profile_label"),
+            "last_date": r.get("date"),
+            "status": r.get("status"),
+            "equity_krw": r.get("equity_krw"),
+            "return_pct": r.get("return_pct"),
+            "daily_return_pct": r.get("daily_return_pct"),
+            "invested_pct": r.get("invested_pct"),
+            "cash_pct": r.get("cash_pct"),
+            "position_count": r.get("position_count"),
+            "max_drawdown_pct": r.get("max_drawdown_pct"),
+        }
+        for name, r in shadow_latest.items()
+    }
+    blocked = [r for r in decisions if r.get("blocked")]
+    ordered = [r for r in decisions + executions if r.get("ordered")]
+    deferred = [r for r in decisions if r.get("order_status") == "deferred"
                 or (r.get("short_term") or {}).get("decision") == "DEFER"]
-    excluded_st = [r for r in records
+    excluded_st = [r for r in decisions
                    if r.get("order_status") == "excluded_short_term"
                    or (r.get("short_term") or {}).get("decision") == "EXCLUDE"]
     blocked_counter = Counter(
         (r["stock_code"], r.get("corp_name") or "") for r in blocked)
+    sold_counter = Counter(
+        (r["stock_code"], r.get("corp_name") or "")
+        for r in sells if r.get("sold"))
     return {
         "operating_days": len(dates),
         "first_date": dates[0] if dates else None,
         "last_date": dates[-1] if dates else None,
-        "total_decisions": len(records),
+        "total_decisions": len(decisions),
         "blocked_count": len(blocked),
-        "blocked_ratio_pct": round(100 * len(blocked) / len(records), 1)
-                             if records else 0.0,
-        "passed_count": len(records) - len(blocked),
+        "blocked_ratio_pct": round(100 * len(blocked) / len(decisions), 1)
+                             if decisions else 0.0,
+        "passed_count": len(decisions) - len(blocked),
         "order_count": len(ordered),
+        "planned_count": len([r for r in decisions
+                              if r.get("order_status") == "planned"]),
+        "execution_count": len([r for r in executions
+                                if r.get("ordered")]),
         "deferred_count": len(deferred),
         "excluded_short_term_count": len(excluded_st),
+        "sell_check_count": len(sells),
+        "sell_planned_count": len([r for r in sells
+                                   if (r.get("sell_qty") or 0) > 0]),
+        "sell_count": len([r for r in sells if r.get("sold")]),
+        "sold_stocks": [
+            {"stock_code": code, "corp_name": name, "times_sold": n}
+            for (code, name), n in sold_counter.most_common()
+        ],
+        "shadow_profiles": shadow_profiles,
         "blocked_stocks": [
             {"stock_code": code, "corp_name": name, "times_blocked": n}
             for (code, name), n in blocked_counter.most_common()
@@ -64,9 +114,22 @@ def format_summary(s: dict) -> str:
         f"차단 비율 {s['blocked_ratio_pct']}%)",
         f"단기 연기: {s.get('deferred_count', 0)}건, "
         f"단기 제외: {s.get('excluded_short_term_count', 0)}건",
-        f"모의 주문: {s['order_count']}건",
-        "차단 종목:",
+        f"모의 주문: {s['order_count']}건 "
+        f"(실행 창 주문 {s.get('execution_count', 0)}건, "
+        f"계획 {s.get('planned_count', 0)}건)",
+        f"매도 점검: {s.get('sell_check_count', 0)}건, "
+        f"매도 계획: {s.get('sell_planned_count', 0)}건, "
+        f"모의 매도: {s.get('sell_count', 0)}건",
     ]
+    for name in ("bold", "cautious"):
+        p = (s.get("shadow_profiles") or {}).get(name)
+        if p:
+            lines.append(
+                f"그림자 {p['profile_label']}: 평가액 {p['equity_krw']:,}원, "
+                f"누적 {p['return_pct']:+.2f}%, 당일 {p['daily_return_pct']:+.2f}%, "
+                f"투자 {p['invested_pct']}%, 현금 {p['cash_pct']}% "
+                f"({p['last_date']}, 실제 주문 없음)")
+    lines.append("차단 종목:")
     if s["blocked_stocks"]:
         for b in s["blocked_stocks"]:
             lines.append(f"  {b['stock_code']} {b['corp_name']} "

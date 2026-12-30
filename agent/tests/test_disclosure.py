@@ -1,13 +1,16 @@
+import json
 import os
 import sys
+import tempfile
 import unittest
 from datetime import date, timedelta
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from daily_run import run_daily  # noqa: E402
 from disclosure_check import (  # noqa: E402
-    apply_llm_uplift, assess_events, attach_warnings, build_llm_prompt,
-    check_disclosures, parse_llm_warning, warning_level)
+    apply_llm_uplift, apply_llm_warnings_file, assess_events,
+    attach_warnings, build_llm_prompt, check_disclosures,
+    load_llm_warnings, parse_llm_warning, warning_level)
 from risk_budget import allocate  # noqa: E402
 
 TODAY = date(2026, 12, 30)
@@ -129,6 +132,93 @@ class LlmUpliftTest(unittest.TestCase):
             '{"warning": 0, "reason": "괜찮음", '
             '"cited_rcept_no": "20261230000001"}')
         self.assertEqual(out["warning"], 1)
+
+
+class LlmWarningsFileTest(unittest.TestCase):
+    def _write(self, d, data):
+        path = os.path.join(d, "llm_warnings.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        return path
+
+    def test_missing_file_keeps_rule_level(self):
+        assessment = assess_events([ev("admin_issue", 2, 5)], TODAY)
+        out = apply_llm_warnings_file(
+            {"005930": assessment}, "/nonexistent/llm_warnings.json",
+            today=TODAY)
+        self.assertEqual(out["005930"]["warning"], 1)
+        self.assertEqual(out["005930"]["source"], "rule")
+        self.assertEqual(load_llm_warnings("/nonexistent/x.json",
+                                           today=TODAY), {})
+
+    def test_file_uplift_citation_required_max_plus_one(self):
+        # 규칙 0 (거래정지 60일 전), 파일이 2단계 주장 + 실제 접수번호
+        # 인용 -> 최대 +1이라 1단계, 출처는 llm_file
+        assessment = assess_events([ev("trading_halt", 1, 60)], TODAY)
+        with tempfile.TemporaryDirectory() as d:
+            path = self._write(d, {
+                "date": TODAY.isoformat(),
+                "warnings": {"005930": {
+                    "warning": 2, "reason": "맥락상 위험",
+                    "cited_rcept_no": "20261230000001"}}})
+            out = apply_llm_warnings_file({"005930": assessment}, path,
+                                          today=TODAY)
+            self.assertEqual(out["005930"]["warning"], 1)
+            self.assertEqual(out["005930"]["source"], "llm_file")
+            self.assertEqual(out["005930"]["cited_rcept_no"],
+                             "20261230000001")
+
+    def test_file_without_citation_rejected_and_cannot_lower(self):
+        assessment = assess_events([ev("admin_issue", 2, 5)], TODAY)
+        self.assertEqual(assessment["warning"], 1)
+        with tempfile.TemporaryDirectory() as d:
+            # 인용 없이 상향 -> 거부
+            path = self._write(d, {"005930": {"warning": 2}})
+            out = apply_llm_warnings_file({"005930": assessment}, path,
+                                          today=TODAY)
+            self.assertEqual(out["005930"]["warning"], 1)
+            self.assertIn("llm_uplift_rejected", out["005930"])
+            # 낮게 매겨도 규칙 단계 아래로 내리지 않는다
+            path = self._write(d, {"005930": {
+                "warning": 0, "cited_rcept_no": "20261230000001"}})
+            out = apply_llm_warnings_file({"005930": assessment}, path,
+                                          today=TODAY)
+            self.assertEqual(out["005930"]["warning"], 1)
+
+    def test_stale_dated_file_ignored(self):
+        assessment = assess_events([ev("trading_halt", 1, 60)], TODAY)
+        with tempfile.TemporaryDirectory() as d:
+            path = self._write(d, {
+                "date": "2026-12-29",
+                "warnings": {"005930": {
+                    "warning": 2,
+                    "cited_rcept_no": "20261230000001"}}})
+            out = apply_llm_warnings_file({"005930": assessment}, path,
+                                          today=TODAY)
+            self.assertEqual(out["005930"]["warning"], 0)
+
+    def test_check_disclosures_reads_file_and_daily_run_applies(self):
+        events = [ev("trading_halt", 1, 60)]
+        with tempfile.TemporaryDirectory() as d:
+            path = self._write(d, {"005930": {
+                "warning": 2, "cited_rcept_no": "20261230000001"}})
+            result = check_disclosures(["005930"], events=events,
+                                       today=TODAY,
+                                       llm_warnings_path=path)
+            self.assertEqual(result["005930"]["warning"], 1)
+            self.assertEqual(result["005930"]["source"], "llm_file")
+            # daily_run: log_dir/llm_warnings.json을 읽어 기록에 반영
+            scores = {"005930": {"band": "safe", "z2": 7.97,
+                                 "impairment_pct": -10.0, "bsns_year": 2025,
+                                 "companies": {"corp_name": "삼성전자"}}}
+            warnings = {"005930": assess_events(events, TODAY)}
+            records = run_daily(["005930"], scores=scores,
+                                disclosure_warnings=warnings, log_dir=d,
+                                run_date=TODAY.isoformat())
+            record = records[0]
+            self.assertEqual(record["llm_warning"], 1)
+            self.assertEqual(record["disclosure_source"], "llm_file")
+            self.assertEqual(record["cited_rcept_no"], "20261230000001")
 
 
 class IntegrationTest(unittest.TestCase):

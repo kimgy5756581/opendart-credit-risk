@@ -108,8 +108,12 @@ class KiwoomClient:
             rows = max(lists, key=len) if lists else []
         return parse_bars(rows)
 
-    def holdings(self) -> set[str]:
-        """보유 종목코드 집합 (계좌평가잔고내역 kt00018)."""
+    def holdings_detail(self) -> list[dict]:
+        """보유 종목 상세 목록 (계좌평가잔고내역 kt00018).
+
+        [{stock_code, corp_name, qty, purchase_price, eval_amount,
+        profit_rate_pct}] 수량 0인 행은 뺀다. 매도 판단의 입력이다.
+        """
         if not self.token:
             self.issue_token()
         data = self._post("/api/dostk/acnt",
@@ -117,16 +121,32 @@ class KiwoomClient:
                           api_id="kt00018")
         if str(data.get("return_code")) != "0":
             raise RuntimeError(f"잔고 조회 실패: {data.get('return_msg', data)}")
-        codes = set()
+
+        def num(row, key):
+            try:
+                return float(str(row.get(key, "0")).replace(",", "") or 0)
+            except ValueError:
+                return 0.0
+
+        out = []
         for row in data.get("acnt_evlt_remn_indv_tot") or []:
             code = str(row.get("stk_cd", "")).lstrip("A")
-            try:
-                qty = int(str(row.get("rmnd_qty", "0")).replace(",", "") or 0)
-            except ValueError:
-                qty = 0
+            qty = int(num(row, "rmnd_qty"))
             if code and qty > 0:
-                codes.add(code)
-        return codes
+                out.append({
+                    "stock_code": code,
+                    "corp_name": row.get("stk_nm"),
+                    "qty": qty,
+                    "tradeable_qty": int(num(row, "trde_able_qty")) or qty,
+                    "purchase_price": int(num(row, "pur_pric")),
+                    "eval_amount": int(abs(num(row, "evlt_amt"))),
+                    "profit_rate_pct": num(row, "prft_rt"),
+                })
+        return out
+
+    def holdings(self) -> set[str]:
+        """보유 종목코드 집합 (계좌평가잔고내역 kt00018)."""
+        return {h["stock_code"] for h in self.holdings_detail()}
 
     def order(self, stock_code: str, qty: int, price: int = 0,
               side: str = "buy", dry_run: bool = True) -> dict:

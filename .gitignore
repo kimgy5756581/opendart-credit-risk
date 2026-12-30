@@ -6,4 +6,5 @@ step1_samples/*.json
 dump_*.json
 dump_*.jsonl
 diag_db.py
-*.txt 
+*.txt
+agent/logs/

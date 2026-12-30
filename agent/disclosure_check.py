@@ -16,6 +16,22 @@
 
 LLM 호출은 환경변수 LLM_API_KEY가 있을 때만 시도한다. 없거나 실패하면
 규칙 기반 단계를 그대로 쓴다. 본선에서는 주최 측 LLM 키를 여기에 꽂는다.
+
+LLM 경고 파일(logs/llm_warnings.json)도 같은 규칙으로 연결한다.
+API 키 없이 LLM(Muse 등)이 판단 기록을 읽고 파일로 경고를 남기면,
+daily_run/intraday_check가 그 파일을 읽어 경고 단계를 올린다.
+파일이 없거나 깨졌으면 규칙 단계만 쓴다. 파일 경고도 규칙 단계를
+내릴 수 없고, 근거 접수번호가 실제 이벤트 목록에 있을 때만,
+규칙 단계에서 최대 +1단계까지만 인정된다.
+
+파일 형식(셋 중 하나):
+  {"date": "2026-12-30",
+   "warnings": {"005930": {"warning": 2, "reason": "한 줄 이유",
+                            "cited_rcept_no": "20261230000001"}}}
+  {"005930": {"warning": 2, "cited_rcept_no": "20261230000001"}}
+  [{"stock_code": "005930", "warning": 2,
+    "cited_rcept_no": "20261230000001"}]
+date가 있으면 오늘 날짜와 같을 때만 적용한다(오래된 경고 재사용 방지).
 """
 from __future__ import annotations
 
@@ -44,6 +60,10 @@ EVENT_TYPE_KO = {
 }
 WINDOW_DAYS = 90
 HALT_WINDOW_DAYS = 30
+# LLM이 경고 판단을 남기는 파일. daily_run/intraday_check는 각자의
+# log_dir 아래 같은 이름 파일을 읽는다.
+DEFAULT_LLM_WARNINGS_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "logs", "llm_warnings.json")
 
 
 def dart_url(rcept_no: str) -> str:
@@ -134,7 +154,8 @@ def assess_events(events: list[dict], today: date | None = None) -> dict:
             "rcept_no": ev.get("rcept_no"),
             "url": dart_url(ev["rcept_no"]) if ev.get("rcept_no") else None,
         })
-    return {"warning": level, "reason": _reason(level, events, today),
+    return {"warning": level, "rule_warning": level,
+            "reason": _reason(level, events, today),
             "events": enriched, "source": "rule"}
 
 
@@ -220,30 +241,131 @@ def parse_llm_response(text: str) -> dict:
     return result
 
 
-def apply_llm_uplift(assessment: dict, llm_text: str) -> dict:
-    """LLM 상향 적용 규칙(순수 로직).
+def _apply_llm_level(assessment: dict, llm_level, cited,
+                     reason_text: str = "", source: str = "llm") -> dict:
+    """LLM 상향 공통 규칙(API 응답과 경고 파일이 같은 경계를 쓴다).
 
-    - 규칙 단계가 하한: LLM이 낮게 매겨도 내리지 않는다.
+    - 규칙 단계(rule_warning)가 하한: LLM이 낮게 매겨도 내리지 않는다.
     - 상향은 근거 접수번호가 실제 이벤트 목록에 있을 때만 인정한다.
-    - 상향 폭은 최대 +1단계. 규칙 0에서 LLM 2를 불러도 1까지만.
+    - 상향 폭은 규칙 단계에서 최대 +1. 파일과 API가 겹쳐도 합쳐서
+      +1을 넘지 않는다(rule_warning 기준 상한).
     """
-    parsed = parse_llm_response(llm_text)
-    llm_level = parsed["warning"]
-    rule_level = int(assessment.get("warning") or 0)
-    if llm_level is None or llm_level <= rule_level:
+    rule_level = int(assessment.get("rule_warning",
+                                    assessment.get("warning") or 0))
+    current = int(assessment.get("warning") or 0)
+    if llm_level is None or isinstance(llm_level, bool):
         return assessment
+    try:
+        llm_level = int(llm_level)
+    except (TypeError, ValueError):
+        return assessment
+    if llm_level not in (0, 1, 2):
+        return dict(assessment, llm_uplift_rejected=(
+            f"LLM 경고 단계 {llm_level} 거부: 0/1/2만 허용"))
+    if llm_level <= current:
+        # 내릴 수 없다. 파일/API 판단 자체는 기록으로 남긴다.
+        return dict(assessment, rule_warning=rule_level,
+                    llm_file_warning=llm_level if source == "llm_file"
+                    else assessment.get("llm_file_warning"))
     known = {str(ev.get("rcept_no")) for ev in assessment.get("events", [])
              if ev.get("rcept_no")}
-    cited = parsed["cited_rcept_no"]
+    cited = str(cited).strip() if cited else None
     if not cited or cited not in known:
-        return dict(assessment, llm_uplift_rejected=(
-            f"LLM {llm_level}단계 상향 거부: 근거 접수번호 인용 없음/불일치"))
+        return dict(assessment, rule_warning=rule_level,
+                    llm_uplift_rejected=(
+                        f"LLM {llm_level}단계 상향 거부: "
+                        "근거 접수번호 인용 없음/불일치"))
     new_level = min(llm_level, rule_level + 1, 2)
-    return dict(assessment, warning=new_level, source="llm",
-                cited_rcept_no=cited,
-                reason=assessment["reason"]
-                + f" / LLM이 접수번호 {cited} 인용해 {new_level}단계로 상향"
-                + (f" ({parsed['reason']})" if parsed["reason"] else ""))
+    if new_level <= current:
+        return dict(assessment, rule_warning=rule_level)
+    label = "LLM 경고 파일이" if source == "llm_file" else "LLM이"
+    return dict(assessment, warning=new_level, rule_warning=rule_level,
+                source=source, cited_rcept_no=cited,
+                reason=assessment.get("reason", "")
+                + f" / {label} 접수번호 {cited} 인용해 {new_level}단계로 상향"
+                + (f" ({reason_text})" if reason_text else ""))
+
+
+def apply_llm_uplift(assessment: dict, llm_text: str) -> dict:
+    """LLM API 응답 상향 적용(순수 로직). 경계는 _apply_llm_level 참조."""
+    parsed = parse_llm_response(llm_text)
+    return _apply_llm_level(assessment, parsed["warning"],
+                            parsed["cited_rcept_no"], parsed["reason"],
+                            source="llm")
+
+
+def _normalize_llm_warning_entries(data, today: date) -> dict[str, dict]:
+    """경고 파일 내용 -> {종목코드: entry}. 형식이 달라도 받아준다."""
+    if isinstance(data, dict) and isinstance(data.get("warnings"),
+                                             (dict, list)):
+        file_date = str(data.get("date") or data.get("generated_at")
+                        or "")[:10]
+        if file_date and file_date != today.isoformat():
+            return {}  # 오래된 경고 파일은 재사용하지 않는다
+        data = data["warnings"]
+    entries: dict[str, dict] = {}
+    if isinstance(data, dict):
+        items = data.items()
+    elif isinstance(data, list):
+        items = [(e.get("stock_code") or e.get("code"), e)
+                 for e in data if isinstance(e, dict)]
+    else:
+        return {}
+    for code, entry in items:
+        if not code:
+            continue
+        if isinstance(entry, (int, float)) and not isinstance(entry, bool):
+            entry = {"warning": entry}  # 인용이 없어 상향은 거부된다
+        if not isinstance(entry, dict):
+            continue
+        entry_date = str(entry.get("date") or "")[:10]
+        if entry_date and entry_date != today.isoformat():
+            continue
+        entries[str(code)] = entry
+    return entries
+
+
+def load_llm_warnings(path: str | None = None,
+                      today: date | None = None) -> dict[str, dict]:
+    """logs/llm_warnings.json 읽기. 없거나 깨졌으면 빈 dict(규칙만)."""
+    today = today or date.today()
+    path = path or DEFAULT_LLM_WARNINGS_PATH
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return _normalize_llm_warning_entries(data, today)
+
+
+def apply_llm_warning_entries(assessments: dict[str, dict],
+                              entries: dict[str, dict] | None) -> dict:
+    """경고 파일 항목을 평가 dict들에 적용한 새 dict 반환.
+
+    내릴 수 없고, 접수번호 인용 필수, 규칙 단계에서 최대 +1.
+    항목이 없는 종목은 그대로다.
+    """
+    if not entries:
+        return assessments
+    out = {}
+    for code, assessment in assessments.items():
+        entry = entries.get(code)
+        if not entry:
+            out[code] = assessment
+            continue
+        cited = entry.get("cited_rcept_no") or entry.get("rcept_no")
+        out[code] = _apply_llm_level(
+            assessment, entry.get("warning"), cited,
+            str(entry.get("reason") or ""), source="llm_file")
+    return out
+
+
+def apply_llm_warnings_file(assessments: dict[str, dict],
+                            path: str | None = None,
+                            today: date | None = None) -> dict:
+    """경고 파일을 읽어 적용한다. 파일이 없으면 규칙 단계 그대로."""
+    return apply_llm_warning_entries(
+        assessments, load_llm_warnings(path, today=today))
 
 
 def _call_llm(prompt: str) -> str:
@@ -273,11 +395,15 @@ def _call_llm(prompt: str) -> str:
 def check_disclosures(stock_codes: list[str],
                       items: dict[str, dict] | None = None,
                       events: list[dict] | None = None,
-                      today: date | None = None) -> dict[str, dict]:
+                      today: date | None = None,
+                      llm_warnings: dict | None = None,
+                      llm_warnings_path: str | None = None) -> dict[str, dict]:
     """종목코드 -> 경고 평가 dict. events를 주입하면 네트워크 없이 동작.
 
-    items(종목코드 -> 점수 dict)가 있고 LLM_API_KEY가 있으면 LLM 단계를
-    시도한다. 상향은 접수번호 인용 시에만 최대 +1단계(apply_llm_uplift).
+    llm_warnings(항목 dict)나 llm_warnings_path(logs/llm_warnings.json)를
+    주면 LLM 경고 파일을 규칙 단계 위에 적용한다. 파일이 없으면 규칙만
+    쓴다. items가 있고 LLM_API_KEY가 있으면 LLM API 단계도 시도한다.
+    어느 쪽이든 상향은 접수번호 인용 시에만, 규칙 단계에서 최대 +1까지다.
     LLM 실패 시 규칙 단계만 쓴다.
     """
     today = today or date.today()
@@ -290,9 +416,14 @@ def check_disclosures(stock_codes: list[str],
         if code in by_code:
             by_code[code].append(ev)
 
+    if llm_warnings is None and llm_warnings_path:
+        llm_warnings = load_llm_warnings(llm_warnings_path, today=today)
     result = {}
     for code in stock_codes:
         assessment = assess_events(by_code[code], today)
+        if llm_warnings:
+            assessment = apply_llm_warning_entries(
+                {code: assessment}, llm_warnings)[code]
         if items and os.environ.get("LLM_API_KEY"):
             try:
                 prompt = build_llm_prompt(items.get(code, {"stock_code": code}),
@@ -316,5 +447,8 @@ def attach_warnings(passed: list[dict],
         item["disclosure_reason"] = w.get("reason", "")
         item["disclosure_events"] = w.get("events", [])
         item["disclosure_source"] = w.get("source", "rule")
+        item["rule_warning"] = w.get("rule_warning")
+        item["cited_rcept_no"] = w.get("cited_rcept_no")
+        item["llm_uplift_rejected"] = w.get("llm_uplift_rejected")
         out.append(item)
     return out
