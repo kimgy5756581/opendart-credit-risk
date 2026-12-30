@@ -20,6 +20,8 @@ spec.loader.exec_module(mod)
 
 
 class FakeReader:
+    __version__ = "0.9.211-test"
+
     def DataReader(self, code, start, end):
         idx = pd.to_datetime([date(2026, 12, 28), date(2026, 12, 29)])
         return pd.DataFrame({"Close": [1000.0, float("nan")]}, index=idx)
@@ -53,6 +55,23 @@ class TestOssFdr(unittest.TestCase):
             self.assertEqual(len(data["pairs"]), 1)
             kept = json.loads((tmp_path / "000660.json").read_text(encoding="utf-8"))
             self.assertEqual(kept["suffix"], "KS")
+            # 재현성 매니페스트: 버전·구간·행수·해시가 남아야 한다
+            lines = (tmp_path / "fdr_manifest.jsonl").read_text(
+                encoding="utf-8"
+            ).splitlines()
+            self.assertEqual(len(lines), 1)
+            rec = json.loads(lines[0])
+            self.assertEqual(rec["code"], "005930")
+            self.assertEqual(rec["fdr_version"], "0.9.211-test")
+            self.assertEqual(rec["rows"], 1)
+            self.assertEqual(rec["pairs_sha256"], mod.pairs_sha256(data["pairs"]))
+            # 매니페스트가 다음 실행의 캐시 스캔에 걸려 깨지지 않는다
+            self.assertEqual(
+                mod.supplement_cache(
+                    tmp_path, "2026-12-01", "2026-12-29", reader=FakeReader()
+                ),
+                0,
+            )
 
 
 if __name__ == "__main__":

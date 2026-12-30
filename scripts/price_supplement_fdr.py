@@ -13,11 +13,19 @@
 """
 
 import argparse
+import hashlib
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 KST = timezone(timedelta(hours=9))
+MANIFEST_NAME = "fdr_manifest.jsonl"
+
+
+def pairs_sha256(pairs):
+    """pairs의 정규 JSON 해시. 원자료 동결·재현 대조용."""
+    canonical = json.dumps(pairs, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def fetch_close_pairs(code, start, end, reader=None):
@@ -40,6 +48,8 @@ def fetch_close_pairs(code, start, end, reader=None):
 def supplement_cache(cache_dir, start, end, reader=None, limit=None):
     """캐시에서 pairs가 빈 종목만 골라 FDR 종가로 채운다. 채운 수를 반환."""
     cache = Path(cache_dir)
+    if reader is None:
+        import FinanceDataReader as reader  # 버전 기록까지 같은 모듈로
     missing = []
     for cf in sorted(cache.glob("*.json")):
         data = json.loads(cf.read_text(encoding="utf-8"))
@@ -61,6 +71,24 @@ def supplement_cache(cache_dir, start, end, reader=None, limit=None):
             json.dumps({"code": code, "suffix": "FDR", "pairs": pairs}),
             encoding="utf-8",
         )
+        # 재현성 기록: 어떤 버전으로 언제 어떤 구간을 받아 해시가 무엇인지.
+        # 캐시 폴더 안 .jsonl이라 위 *.json 스캔에 다시 걸리지 않는다.
+        record = {
+            "code": code,
+            "source": "FinanceDataReader",
+            "fdr_version": getattr(reader, "__version__", "unknown")
+            if reader is not None
+            else "unknown",
+            "start": start,
+            "end": end,
+            "rows": len(pairs),
+            "first_epoch": pairs[0][0],
+            "last_epoch": pairs[-1][0],
+            "pairs_sha256": pairs_sha256(pairs),
+            "fetched_at": datetime.now(KST).isoformat(timespec="seconds"),
+        }
+        with (cache / MANIFEST_NAME).open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
         filled += 1
         print(code, "filled", len(pairs), flush=True)
     print(f"filled={filled}/{len(missing)}")
