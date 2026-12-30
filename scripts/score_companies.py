@@ -2,8 +2,13 @@
 직전 스냅샷 대비 위험 구간에 새로 들어간 기업을 출력한다.
 
 매일 수집(daily_ingest) 뒤에 실행하는 것을 전제로 한다.
-구간: critical(자본잠식 50% 이상 또는 자본총계 음수, stale보다 먼저 판정) / distress / grey /
+구간: critical(같은 사업연도 감사의견 의견거절/부적정, 또는 자본잠식
+50% 이상, 또는 자본총계 음수. stale보다 먼저 판정) / distress / grey /
 safe / unknown(z2 없음) / stale(사업보고서 접수 후 456일 경과, 상폐·미제출 추정)
+
+감사의견은 신호일과 같은 날 알려지므로 라벨에는 넣지 않고 차단
+신호로만 쓴다(마이그레이션 014). 한정 의견은 저장만 하고 구간을
+바꾸지 않는다.
 """
 
 import sys
@@ -43,23 +48,43 @@ def main():
     distress_cut, grey_cut = ensure_model_params(cur)
     conn.commit()
 
+    # 마이그레이션 014가 아직 없으면 감사의견 없이 기존 판정만 한다.
     cur.execute(
-        """
+        "SELECT to_regclass('public.audit_opinions') IS NOT NULL AND EXISTS ("
+        " SELECT 1 FROM information_schema.columns"
+        " WHERE table_name = 'risk_scores'"
+        "   AND column_name = 'audit_opinion_class')")
+    has_audit = bool(cur.fetchone()[0])
+    audit_join = (
+        "LEFT JOIN audit_opinions a USING (corp_code, bsns_year)"
+        if has_audit else "")
+    audit_column = ", audit_opinion_class" if has_audit else ""
+    audit_value = ", a.opinion_class" if has_audit else ""
+    audit_update = (
+        ", audit_opinion_class = EXCLUDED.audit_opinion_class"
+        if has_audit else "")
+    audit_critical = (
+        "WHEN a.opinion_class IN ('disclaimer', 'adverse') "
+        "THEN 'critical' " if has_audit else "")
+    cur.execute(
+        f"""
         INSERT INTO risk_scores
             (corp_code, snapshot_date, bsns_year, z2, impairment_pct,
-             current_ratio_pct, debt_ratio_pct, band)
+             current_ratio_pct, debt_ratio_pct, band{audit_column})
         SELECT DISTINCT ON (s.corp_code)
                s.corp_code, CURRENT_DATE, s.bsns_year, s.z2, s.impairment_pct,
                s.current_ratio_pct, s.debt_ratio_pct,
-               CASE WHEN s.impairment_pct >= 50 OR s.equity < 0 THEN 'critical'
+               CASE {audit_critical}
+                    WHEN s.impairment_pct >= 50 OR s.equity < 0 THEN 'critical'
                     WHEN l.signal_dt IS NULL OR l.signal_dt < CURRENT_DATE - 456 THEN 'stale'
                     WHEN s.z2 IS NULL THEN 'unknown'
                     WHEN s.z2 < %s THEN 'distress'
                     WHEN s.z2 < %s THEN 'grey'
-                    ELSE 'safe' END
+                    ELSE 'safe' END{audit_value}
         FROM credit_signals s
         JOIN companies c USING (corp_code)
         LEFT JOIN labels l USING (corp_code, bsns_year)
+        {audit_join}
         WHERE c.corp_name NOT LIKE '%%스팩%%'
         ORDER BY s.corp_code, s.bsns_year DESC
         ON CONFLICT (corp_code, snapshot_date) DO UPDATE SET
@@ -68,7 +93,7 @@ def main():
             impairment_pct = EXCLUDED.impairment_pct,
             current_ratio_pct = EXCLUDED.current_ratio_pct,
             debt_ratio_pct = EXCLUDED.debt_ratio_pct,
-            band = EXCLUDED.band
+            band = EXCLUDED.band{audit_update}
         """,
         (distress_cut, grey_cut),
     )

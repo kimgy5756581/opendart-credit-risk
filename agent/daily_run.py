@@ -623,6 +623,7 @@ def run_daily(candidates: list[str] | None = None,
                 score_by_code[code] = {
                     "band": row.get("band"), "z2": row.get("z2"),
                     "impairment_pct": row.get("impairment_pct"),
+                    "audit_opinion_class": row.get("audit_opinion_class"),
                     "corp_name": (row.get("companies") or {}).get("corp_name"),
                 }
         # 정상 목표 비중: 경고 0 기준으로 통과 종목 전체(보유 포함)를

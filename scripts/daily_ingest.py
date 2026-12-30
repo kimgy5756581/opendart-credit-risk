@@ -20,7 +20,12 @@ from datetime import date, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from dart_common import (
+from audit_opinions import (  # noqa: E402
+    audit_table_exists,
+    parse_audit_rows,
+    upsert_audit_opinion,
+)
+from dart_common import (  # noqa: E402
     ANNUAL_REPORT,
     company_row,
     connect_db,
@@ -124,7 +129,36 @@ def main() -> int:
                 annual_by_key[(row["corp_code"], int(match.group(1)))] = row
         annual = list(annual_by_key.values())
         print(f"사업보고서 공시 {len(annual)}건")
+        # 감사의견 차단 신호: 새 사업보고서가 온 기업은 그 사업연도
+        # 감사의견도 같이 받아 audit_opinions에 넣는다. 라벨이 아니라
+        # score_companies의 critical 판정에 쓰인다.
+        has_audit_table = conn is not None and audit_table_exists(conn)
+        if annual and conn is not None and not has_audit_table:
+            failed.append(["audit_opinions_table_missing", len(annual)])
         for (corp_code, year), row in annual_by_key.items():
+            audit_data = fetch_json(
+                "accnutAdtorNmNdAdtOpinion.json",
+                {
+                    "corp_code": corp_code,
+                    "bsns_year": str(year),
+                    "reprt_code": ANNUAL_REPORT,
+                },
+                key,
+            )
+            if audit_data.get("status") == "000":
+                parsed = parse_audit_rows(audit_data.get("list", []))
+                if parsed is not None:
+                    fetched += 1
+                    if has_audit_table:
+                        upsert_audit_opinion(conn, corp_code, year, parsed)
+                        conn.commit()
+                        upserted += 1
+                    print(f"  {row.get('corp_name')} {year} 감사의견 "
+                          f"{parsed['opinion_class']}")
+            elif audit_data.get("status") != "013":
+                failed.append([corp_code, year, "audit",
+                               audit_data.get("status")])
+            time.sleep(0.2)
             for year in (year,):
                 data = fetch_json(
                     "fnlttSinglAcnt.json",

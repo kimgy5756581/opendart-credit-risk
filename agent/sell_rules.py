@@ -167,8 +167,10 @@ def evaluate_holding(holding: dict, score: dict | None,
     band = (score or {}).get("band")
     _impairment = _num((score or {}).get("impairment_pct"))
     _equity = _num((score or {}).get("equity"))
-    if band != "critical" and ((_impairment is not None
-                                and _impairment >= 50)
+    _audit_class = (score or {}).get("audit_opinion_class")
+    if band != "critical" and (_audit_class in ("disclaimer", "adverse")
+                               or (_impairment is not None
+                                   and _impairment >= 50)
                                or (_equity is not None and _equity < 0)):
         band = "critical"  # stale/unknown 표지가 critical을 가리지 않게
     warning = normalize_warning((disclosure or {}).get("warning", 0))
@@ -235,9 +237,15 @@ def evaluate_holding(holding: dict, score: dict | None,
 
     if band == "critical":
         code_r = "sell_critical"
-        reasons = [f"critical 구간 전환 (Z″={(score or {}).get('z2')}, "
-                   f"자본잠식률={(score or {}).get('impairment_pct')}%) "
-                   "의무 전량 매도"]
+        if _audit_class in ("disclaimer", "adverse"):
+            audit_ko = ("의견거절" if _audit_class == "disclaimer"
+                        else "부적정")
+            reasons = [f"critical 구간 전환 (감사의견 {audit_ko}, "
+                       f"Z″={(score or {}).get('z2')}) 의무 전량 매도"]
+        else:
+            reasons = [f"critical 구간 전환 (Z″={(score or {}).get('z2')}, "
+                       f"자본잠식률={(score or {}).get('impairment_pct')}%) "
+                       "의무 전량 매도"]
     elif sev3 is not None:
         name = EVENT_TYPE_KO.get(sev3.get("event_type"),
                                  sev3.get("event_type"))
