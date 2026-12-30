@@ -42,19 +42,18 @@ class ShadowProfileTest(unittest.TestCase):
         bold, cautious = by_profile["bold"], by_profile["cautious"]
         self.assertEqual(bold["config"]["total_budget"], 200.0)
         self.assertEqual(cautious["config"]["total_budget"], 50.0)
-        # 상한은 대담 40%(400만원)/소극 10%(100만원), 기본 목표는
-        # 자리 기준 배수(10%/2.5%)다. 상한은 목표가 아니다.
-        self.assertEqual(bold["config"]["cap_pct"], 40.0)
-        self.assertEqual(bold["config"]["risk_cap"], 40.0)
+        # 상한은 세 유형 모두 5%(50만원), 기본 목표는 자리 기준
+        # 배수(10%/2.5%)다.
+        self.assertEqual(bold["config"]["cap_pct"], 5.0)
+        self.assertEqual(bold["config"]["risk_cap"], 5.0)
         self.assertEqual(bold["config"]["base_pct"], 10.0)
-        self.assertEqual(cautious["config"]["cap_pct"], 10.0)
-        self.assertEqual(cautious["config"]["risk_cap"], 10.0)
+        self.assertEqual(cautious["config"]["cap_pct"], 5.0)
+        self.assertEqual(cautious["config"]["risk_cap"], 5.0)
         self.assertEqual(cautious["config"]["base_pct"], 2.5)
-        # 품질 근거 없는 종목은 상한까지 채우지 않는다.
         for rec in (bold, cautious):
             for target in rec["targets"]:
-                self.assertLess(target["weight_pct"],
-                                rec["config"]["cap_pct"])
+                self.assertLessEqual(target["weight_pct"],
+                                     rec["config"]["cap_pct"])
         bold_codes = {t["stock_code"] for t in bold["targets"]}
         cautious_codes = {t["stock_code"] for t in cautious["targets"]}
         self.assertIn("000660", bold_codes)        # grey 허용
@@ -155,3 +154,56 @@ class ShadowDailyIntegrationTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ShadowSelectionSeparationTest(unittest.TestCase):
+    def test_profiles_select_differently_from_same_queues(self):
+        # 같은 대기열, 유형 조건만 다르면 선택이 달라진다.
+        def item(code, band, qrank, queue_rank, ml=False):
+            return {"stock_code": code, "corp_name": code, "band": band,
+                    "z2": 5.0 if band == "safe" else 0.5,
+                    "llm_warning": 0, "quality_score": 90 - qrank,
+                    "quality_rank": qrank, "queue_rank": queue_rank,
+                    "ml_brake": ml}
+        queues = {
+            "liquidity_core": [
+                item("100001", "grey", 1, 1),
+                item("100002", "safe", 2, 3, ml=True),
+                item("100003", "safe", 3, 2),
+                item("100004", "safe", 4, 4),
+                item("100005", "safe", 5, 5),
+            ],
+            "hidden_gem": [
+                item("200001", "safe", 1, 1),
+                item("100001", "grey", 2, 2),  # 중복: 다음 순위 탐색
+                item("200003", "safe", 3, 3),
+                item("200004", "safe", 4, 4),
+            ],
+        }
+        pool = [i for q in queues.values() for i in q]
+        prices = {i["stock_code"]: 10_000 for i in pool}
+        records = run_shadow(pool, prices=prices, run_date="2026-12-30",
+                             capital=10_000_000, log_dir=None,
+                             state=initial_state(10_000_000),
+                             queues=queues)
+        by = {r["profile"]: r for r in records}
+        # 하루 신규 6, 출처당 3
+        for r in records:
+            self.assertEqual(len(r["selected_codes"]), 6, r["profile"])
+            self.assertEqual(
+                len(r["selected_by_source"]["liquidity_core"]), 3)
+            self.assertEqual(
+                len(r["selected_by_source"]["hidden_gem"]), 3)
+            self.assertEqual(r["config"]["cap_pct"], 5.0)
+            self.assertFalse(r["ordered"])
+        # 대담형은 grey 1위와 ML 후순위 무시로 100002를 뽑고,
+        # 소극형은 grey를 건너뛰고 다음 safe 순위를 뽑는다.
+        self.assertIn("100001", by["bold"]["selected_codes"])
+        self.assertIn("100002", by["bold"]["selected_codes"])
+        self.assertNotIn("100001", by["cautious"]["selected_codes"])
+        self.assertIn("100004", by["cautious"]["selected_codes"])
+        self.assertNotEqual(by["bold"]["selected_codes"],
+                            by["cautious"]["selected_codes"])
+        # 중복 종목은 한 번만 선택된다
+        for r in records:
+            self.assertEqual(len(set(r["selected_codes"])), 6)

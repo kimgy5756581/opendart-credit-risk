@@ -11,12 +11,13 @@
 아래 값은 모두 이 자리 기준에서 파생한다. 다른 모듈은 숫자를
 다시 적지 않고 여기서 가져온다.
 
-종목당 상한은 2026-12-30 사용자 지시로 자리 기준과 분리했다.
-대담형 400만원(40%), 중도(본체) 200만원(20%), 소극형
-100만원(10%)이다. 상한은 목표가 아니다. 기본 목표는 자리
-기준(본체 5%)에서 출발하고, 품질 점수 같은 엔진 근거가 있을
-때만 상한 쪽으로 커진다(risk_budget.conviction_multiplier).
-근거가 없으면 상한까지 채우지 않고 현금이 남는다.
+종목당 상한은 2026-12-30 최종 사용자 결정으로 세 유형 모두
+자리 기준 5%(50만원)로 고정한다. 같은 날 앞선 대담형 400만원/
+중도 200만원/소극형 100만원 상한안은, 20일 모의투자 실험에서
+상한을 키우면 한 종목 운이 결과를 정한다는 클로드·챗지피티
+상담 뒤 폐기됐다. 대신 하루 신규를 2종목에서 6종목(출처당
+3종목)으로 늘려 노출 속도를 높인다. 유형 차이는 상한이 아니라
+허용 구간과 위험 크기(기본 목표·위험 예산·grey 위험량)에서 낸다.
 """
 from __future__ import annotations
 
@@ -25,9 +26,14 @@ MAX_HOLDINGS = 20
 SEAT_PCT = 100.0 / MAX_HOLDINGS              # 종목당 5%
 SEAT_AMOUNT_KRW = CAPITAL_KRW // MAX_HOLDINGS  # 종목당 500,000원
 
-# 종목당 상한(사용자 지시 2026-12-30). 자리 기준 5%와 별개다.
-MAIN_CAP_PCT = 20.0
-MAIN_CAP_AMOUNT_KRW = int(CAPITAL_KRW * MAIN_CAP_PCT / 100)      # 2,000,000원
+# 종목당 상한(2026-12-30 최종 결정): 세 유형 모두 자리 기준 5%.
+MAIN_CAP_PCT = SEAT_PCT
+MAIN_CAP_AMOUNT_KRW = SEAT_AMOUNT_KRW                            # 500,000원
+# 하루 신규 상한: 20일 실험이라 현금으로 노는 기간이 측정을
+# 흐리므로 6종목(출처당 3종목)으로 늘렸다(클로드 상담, 사용자 결정).
+# 자리 20개는 4일째(대기열 75%만 채워지면 5일째)에 찬다.
+MAX_NEW_PER_DAY = 6
+MAX_NEW_PER_SOURCE = 3
 MAIN_BASE_PCT = SEAT_PCT                                         # 기본 목표 5%
 
 # 확인형 분할(첫날 절반, 다음 날 나머지)에서 1차로 최소 1주를
@@ -56,8 +62,8 @@ NO_TRADE_MIN_AMOUNT_KRW = int(SEAT_AMOUNT_KRW
 
 # 위험 예산 총량 100은 단위 정규화일 뿐 근거가 필요한 값이 아니다.
 # 그림자 배수(대담 2배/소극 절반)는 데이터 근거가 없는 비교 실험
-# 설계값이다. 기본 목표는 이 배수로 자리 기준에서 파생하고,
-# 상한은 사용자 지시 금액(대담 400만원/소극 100만원)을 쓴다.
+# 설계값이다. 기본 목표는 이 배수로 자리 기준에서 파생하되,
+# 종목당 상한은 세 유형 모두 자리 기준 5%로 고정한다.
 # 종목당 위험량 상한은 본체와 같은 원칙으로 비중 상한과 같은
 # 값을 쓴다. 해석 한계와 민감도 확인법은 shadow.py 참조.
 BASE_RISK_BUDGET = 100.0
@@ -67,12 +73,11 @@ SHADOW_BOLD_BUDGET = BASE_RISK_BUDGET * SHADOW_BOLD_MULTIPLIER        # 200
 SHADOW_CAUTIOUS_BUDGET = BASE_RISK_BUDGET * SHADOW_CAUTIOUS_MULTIPLIER  # 50
 SHADOW_BOLD_BASE_PCT = SEAT_PCT * SHADOW_BOLD_MULTIPLIER         # 기본 목표 10%
 SHADOW_CAUTIOUS_BASE_PCT = SEAT_PCT * SHADOW_CAUTIOUS_MULTIPLIER  # 기본 목표 2.5%
-SHADOW_BOLD_CAP_PCT = 40.0
-SHADOW_BOLD_CAP_AMOUNT_KRW = int(CAPITAL_KRW * SHADOW_BOLD_CAP_PCT / 100)  # 4,000,000원
+SHADOW_BOLD_CAP_PCT = SEAT_PCT
+SHADOW_BOLD_CAP_AMOUNT_KRW = SEAT_AMOUNT_KRW                     # 500,000원
 SHADOW_BOLD_RISK_CAP = SHADOW_BOLD_CAP_PCT
-SHADOW_CAUTIOUS_CAP_PCT = 10.0
-SHADOW_CAUTIOUS_CAP_AMOUNT_KRW = int(
-    CAPITAL_KRW * SHADOW_CAUTIOUS_CAP_PCT / 100)                 # 1,000,000원
+SHADOW_CAUTIOUS_CAP_PCT = SEAT_PCT
+SHADOW_CAUTIOUS_CAP_AMOUNT_KRW = SEAT_AMOUNT_KRW                 # 500,000원
 SHADOW_CAUTIOUS_RISK_CAP = SHADOW_CAUTIOUS_CAP_PCT
 
 # 머신러닝 보조 브레이크(2026-12-30 검증 후 고정).

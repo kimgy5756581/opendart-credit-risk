@@ -34,7 +34,7 @@
 종목코드를 주지 않으면 고정 유니버스가 아니라 후보 깔때기
 (candidates 참조)를 쓴다. 전 종목 점수에서 유동성 핵심과 숨은
 진주 대기열을 만들고, 최대 보유 20종목 안에서 하루 신규 최대
-2종목(출처별 1종목)만 매수 판단 대상으로 삼는다. 관심 급증은
+6종목(출처별 3종목)만 매수 판단 대상으로 삼는다. 관심 급증은
 감시 전용이고, 옛 distress/critical 15개는 주문 대상에서 제외한
 위험 감시 패널로만 기록한다. 단계별 통과 수와 출처 태그도
 판단 로그에 남는다. 종목코드를 명시하면 그 목록만 판단하는
@@ -135,7 +135,7 @@ NAMES = {code: name for code, name, _band in UNIVERSE}
 
 DEFAULT_CAPITAL = CAPITAL_KRW     # 모의투자 원금(원)
 # 종목당 최대 주문 금액(원). 최대 보유 20종목 자리 기준 5%.
-DEFAULT_MAX_PER_STOCK = MAIN_CAP_AMOUNT_KRW  # 상한 200만원(목표 아님)
+DEFAULT_MAX_PER_STOCK = MAIN_CAP_AMOUNT_KRW  # 상한 50만원(5%)
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 
 
@@ -1103,9 +1103,9 @@ def run_daily(candidates: list[str] | None = None,
             save_plan(log_dir, plan)
 
     if shadow:
-        # 그림자 포트폴리오: 본체 보유/오늘 매도와 무관한 독립 실험이라
-        # 통과 종목 전체(재진입 금지 제외)를 같은 경고/단기 판정으로 굴린다.
-        # 실제 주문은 나가지 않고, 실패해도 본체 판단 기록은 남긴다.
+        # 그림자 포트폴리오: 같은 대기열·경고·단기 판정을 동결해
+        # 유형별 조건으로 엔진을 따로 돌린다. 종목 선택이 유형마다
+        # 달라질 수 있다. 실제 주문은 나가지 않는다.
         try:
             shadow_pool = [p for p in apply_ml_brake(
                                attach_quality(
@@ -1114,6 +1114,20 @@ def run_daily(candidates: list[str] | None = None,
                                    selected_by_code, quality_history),
                                ml_scores, enabled=ml_brake_enabled)
                            if p["stock_code"] not in banned_codes]
+            shadow_queues = None
+            if candidate_result is not None:
+                # 대기열 전 종목을 가격 조회·유지 대상 풀에 넣는다.
+                # 경고는 대기열 조건상 0, 품질·ML 표시는 그대로 쓴다.
+                shadow_queues = candidate_result["queues"]
+                known = {p["stock_code"] for p in shadow_pool}
+                for queue in shadow_queues.values():
+                    for item in queue:
+                        if item["stock_code"] not in known \
+                                and item["stock_code"] not in banned_codes:
+                            entry = dict(item)
+                            entry.setdefault("llm_warning", 0)
+                            shadow_pool.append(entry)
+                            known.add(entry["stock_code"])
             state = shadow_state if shadow_state is not None \
                 else load_shadow_state(log_dir, capital)
             prices = dict(shadow_prices or {})
@@ -1135,7 +1149,7 @@ def run_daily(candidates: list[str] | None = None,
                 shadow_pool, short_term_results=short_term_results,
                 prices=prices, run_date=run_date, run_at=run_at,
                 capital=capital, log_dir=log_dir, state=state,
-                banned_codes=banned_codes)
+                banned_codes=banned_codes, queues=shadow_queues)
         except Exception as e:  # 그림자 실패가 운영 기록을 막으면 안 된다
             print(f"경고: 그림자 포트폴리오 실패: {e}", file=sys.stderr)
             records = records + [{

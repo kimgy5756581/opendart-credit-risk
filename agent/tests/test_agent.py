@@ -202,7 +202,7 @@ class RiskBudgetTest(unittest.TestCase):
         items = [{"stock_code": str(i), "band": "safe", "z2": 8.0}
                  for i in range(10)]
         out = allocate(items)
-        # 품질 근거가 없으면 기본 목표 5%에 머문다(상한 20% 아님)
+        # 품질 근거가 없으면 기본 목표 5%에 머문다
         self.assertTrue(all(o["weight_pct"] == 5.0 for o in out))
         self.assertAlmostEqual(sum(o["weight_pct"] for o in out), 50.0, places=1)
         self.assertLessEqual(sum(o["budget_used"] for o in out), 100.01)
@@ -246,15 +246,12 @@ class RiskBudgetTest(unittest.TestCase):
                                46.67, places=1)  # 축소분은 현금
 
     def test_per_stock_risk_cap(self):
-        # 종목당 위험량 상한은 비중 상한(20%)과 맞춘다. grey(z2=0,
-        # 기본 위험량 3.3)의 상한은 20/3.3=6.06%지만, 확신 배수가
-        # 1이라 희망 비중은 기본 목표 5/3.3=1.52%에 머문다.
-        # 상한까지 무조건 채우지 않는다는 뜻이다.
-        out = allocate([{"stock_code": "G", "band": "grey", "z2": 0.0}],
-                       cap_pct=20.0)
+        # 종목당 상한 5%, 위험량 상한도 5다. grey(z2=0, 기본
+        # 위험량 3.3)의 비중 상한은 5/3.3=1.52%다.
+        out = allocate([{"stock_code": "G", "band": "grey", "z2": 0.0}])
         self.assertEqual(out[0]["weight_pct"], 1.52)
         self.assertLessEqual(out[0]["budget_used"], 5.01)
-        self.assertEqual(out[0]["weight_cap_pct"], 6.06)
+        self.assertEqual(out[0]["weight_cap_pct"], 1.52)
         pair = {o["stock_code"]: o for o in allocate([
             {"stock_code": "S", "band": "safe", "z2": 8.0},
             {"stock_code": "G", "band": "grey", "z2": 1.0}])}
@@ -262,15 +259,15 @@ class RiskBudgetTest(unittest.TestCase):
         self.assertLess(pair["G"]["weight_pct"], pair["S"]["weight_pct"])
 
     def test_cap_is_not_target_without_quality(self):
-        # 종목이 1개뿐이어도 상한 20%(200만원)까지 채우지 않는다.
+        # 종목당 상한은 5%(50만원)다.
         out = allocate([{"stock_code": "A", "band": "safe", "z2": 8.0}])
         self.assertEqual(out[0]["weight_pct"], 5.0)
-        self.assertEqual(out[0]["cap_pct"], 20.0)
+        self.assertEqual(out[0]["cap_pct"], 5.0)
         self.assertEqual(out[0]["conviction_multiplier"], 1.0)
 
     def test_quality_conviction_scales_toward_cap(self):
-        # 품질 75면 배수 2.25로 11.25%, 품질 100에서만 상한 20%.
-        for quality, expected in ((50, 5.0), (75, 11.25), (100, 20.0)):
+        # 품질이 높아도 종목당 상한 5%를 넘지 않는다.
+        for quality, expected in ((50, 5.0), (75, 5.0), (100, 5.0)):
             out = allocate([{"stock_code": "A", "band": "safe", "z2": 8.0,
                              "quality_score": quality}])
             self.assertEqual(out[0]["weight_pct"], expected)
@@ -287,9 +284,10 @@ class RiskBudgetTest(unittest.TestCase):
         from config import (MAIN_CAP_AMOUNT_KRW,
                             SHADOW_BOLD_CAP_AMOUNT_KRW,
                             SHADOW_CAUTIOUS_CAP_AMOUNT_KRW)
-        self.assertEqual(SHADOW_BOLD_CAP_AMOUNT_KRW, 4_000_000)
-        self.assertEqual(MAIN_CAP_AMOUNT_KRW, 2_000_000)
-        self.assertEqual(SHADOW_CAUTIOUS_CAP_AMOUNT_KRW, 1_000_000)
+        # 세 유형 모두 종목당 상한 5%(50만원)
+        self.assertEqual(SHADOW_BOLD_CAP_AMOUNT_KRW, 500_000)
+        self.assertEqual(MAIN_CAP_AMOUNT_KRW, 500_000)
+        self.assertEqual(SHADOW_CAUTIOUS_CAP_AMOUNT_KRW, 500_000)
 
     def test_warning_input_safety(self):
         self.assertEqual(normalize_warning(None), 0)

@@ -142,7 +142,7 @@ class CandidateFunnelTest(unittest.TestCase):
             rows, market=markets, disclosures=disclosures,
             short_terms=shorts, liquidity_seed_codes=seed,
             run_date="2026-12-31")
-        self.assertEqual(result["stage_counts"]["selected"], 2)
+        self.assertEqual(result["stage_counts"]["selected"], 6)
         core_queue = [r["stock_code"]
                       for r in result["queues"][SOURCE_LIQUIDITY_CORE]]
         self.assertNotIn("100001", core_queue)
@@ -157,8 +157,8 @@ class CandidateFunnelTest(unittest.TestCase):
             rows, market=markets, disclosures=disclosures,
             short_terms=shorts, held_codes=set(),
             liquidity_seed_codes=seed, run_date="2026-12-31")
-        # 자리가 많아도 하루 신규 2개, 한 출처가 비면 다른 출처 1개만.
-        self.assertEqual(len(result["selected"]), 1)
+        # 자리가 많아도 하루 신규 6개, 한 출처가 비면 다른 출처 3개만.
+        self.assertEqual(len(result["selected"]), 3)
         self.assertEqual(result["selected"][0]["candidate_source"],
                          SOURCE_LIQUIDITY_CORE)
 
@@ -276,7 +276,7 @@ class CandidateFunnelTest(unittest.TestCase):
             rows, market=markets, disclosures=disclosures,
             short_terms=shorts, liquidity_seed_codes=seed,
             run_date="2027-01-02")
-        self.assertEqual(len(result["selected"]), 2)
+        self.assertEqual(len(result["selected"]), 6)
         self.assertFalse(result["stage_counts"]["snapshot_blocked"])
 
     def test_ranking_client_parse(self):

@@ -23,8 +23,10 @@ risk_budget의 위험 예산이 정한다. 결측 백분위는 50으로 둔다.
 보낸다. 공시 경고 0 조건은 공시 경고 기준이라 ML 때문에 후보가
 통째로 제외되지는 않는다.
 
-선택 상한: 최대 보유 20종목, 하루 신규 최대 2종목, 출처별 최대
-1종목. 한 출처 대기열이 비어도 다른 출처로 채우지 않는다.
+선택 상한: 최대 보유 20종목, 하루 신규 최대 6종목, 출처별 최대
+3종목. 한 출처 대기열이 비어도 다른 출처로 채우지 않는다.
+같은 종목이 양쪽 대기열에 있으면 한 번만 선택하고 다음 순위를
+탐색해 빈자리를 만들지 않는다.
 거래대금 순위 조회가 실패하면 유동성 핵심 대기열은 비운다.
 순위 없이 시장 자료가 있는 종목(숨은 진주 등)을 핵심으로
 라벨링하지 않는다. 스냅샷이 3일을 넘으면 신규 선택을 하지
@@ -41,23 +43,21 @@ import urllib.parse
 from collections import Counter
 from datetime import date
 
-from config import (MAX_HOLDINGS, MAX_PRICE_KRW,
+from config import (MAX_HOLDINGS, MAX_NEW_PER_DAY,
+                    MAX_NEW_PER_SOURCE, MAX_PRICE_KRW,
                     MIN_AVG_TRADING_VALUE_20D_KRW)
 from guardrail import DEFAULT_SUPABASE_URL, _get
 from ml_brake import annotate_ml_brake
 from short_term import evaluate as evaluate_short_term
 from short_term import indicators as short_term_indicators
 
-RULE_VERSION = "candidate-funnel-v3-20261230-ml-brake"
-# 하루 신규 2종목(출처별 1종목)은 "천천히 사기" 운영 지시를
-# 숫자로 고정한 값이라 데이터 근거가 없다. 자리 20개를 채우는
-# 데 최소 10일이 걸린다는 것만 산수로 정해진다. 민감도 확인:
-# 1/2/3종목이면 자리 충전 속도와 현금 비중 추이가 어떻게
-# 달라지는지 판단 로그로 재생한다. 운영 중에는 바꾸지 않는다.
-MAX_NEW_PER_DAY = 2
-MAX_NEW_PER_SOURCE = 1
+RULE_VERSION = "candidate-funnel-v4-20261230-new6"
+# 하루 신규 6종목(출처별 3종목)은 config.py가 단일 출처다.
+# 옛 2종목은 "점진적으로 계획하고 사라"는 지시를 천천히 사라는
+# 뜻으로 잘못 바꾼 값이라 폐기했다. 20일 실험에서는 자리 충전이
+# 11일 걸리면 절반 기간이 현금이라 측정이 흐려진다(클로드 상담).
 # 대기열/씨앗/감시/배치 크기는 계산량 상한용 고정값이라
-# 근거가 없다. 대기열이 하루 선택(출처별 1종목)보다 충분히
+# 근거가 없다. 대기열이 하루 선택(출처별 3종목)보다 충분히
 # 길다는 것만으로 정했다.
 QUEUE_SIZE = 15
 CORE_SEED_SIZE = 60
@@ -460,26 +460,36 @@ def build_candidates(rows: dict[str, dict] | list[dict],
     priority = _source_priority(run_date)
     selected: list[dict] = []
     selected_codes: set[str] = set()
-    for source in priority:
-        if len(selected) >= capacity:
-            break
-        for item in queues[source][:MAX_NEW_PER_SOURCE]:
-            if item["stock_code"] in selected_codes:
+    # 출처를 번갈아 뽑는다: 자리가 적어도 한 출처가 독점하지 않고,
+    # 중복 종목은 건너뛰고 다음 순위를 탐색한다.
+    taken_by_source = {source: 0 for source in priority}
+    while len(selected) < capacity:
+        progressed = False
+        for source in priority:
+            if len(selected) >= capacity \
+                    or taken_by_source[source] >= MAX_NEW_PER_SOURCE:
                 continue
-            chosen = dict(item)
-            chosen["candidate_sources"] = [source] + (
-                [SOURCE_INTEREST_SURGE]
-                if item["stock_code"] in surge_codes else [])
-            chosen["selected"] = True
-            chosen["selection_reason"] = (
-                f"{SOURCE_LABELS[source]} 대기열 {item['queue_rank']}위, "
-                f"품질 점수 {item['quality_score']}"
-                + (f", ML 브레이크(위험 백분위 "
-                   f"{item.get('ml_percentile'):.1f}) 후순위 적용"
-                   if item.get("ml_brake")
-                   and item.get("ml_percentile") is not None else ""))
-            selected.append(chosen)
-            selected_codes.add(item["stock_code"])
+            for item in queues[source]:
+                if item["stock_code"] in selected_codes:
+                    continue
+                chosen = dict(item)
+                chosen["candidate_sources"] = [source] + (
+                    [SOURCE_INTEREST_SURGE]
+                    if item["stock_code"] in surge_codes else [])
+                chosen["selected"] = True
+                chosen["selection_reason"] = (
+                    f"{SOURCE_LABELS[source]} 대기열 {item['queue_rank']}위, "
+                    f"품질 점수 {item['quality_score']}"
+                    + (f", ML 브레이크(위험 백분위 "
+                       f"{item.get('ml_percentile'):.1f}) 후순위 적용"
+                       if item.get("ml_brake")
+                       and item.get("ml_percentile") is not None else ""))
+                selected.append(chosen)
+                selected_codes.add(item["stock_code"])
+                taken_by_source[source] += 1
+                progressed = True
+                break
+        if not progressed:
             break
 
     panel = []
