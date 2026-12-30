@@ -1,0 +1,90 @@
+{
+  "operating_days": 1,
+  "first_date": "2026-12-30",
+  "last_date": "2026-12-30",
+  "total_decisions": 90,
+  "blocked_count": 15,
+  "blocked_ratio_pct": 16.7,
+  "passed_count": 75,
+  "order_count": 26,
+  "deferred_count": 0,
+  "excluded_short_term_count": 0,
+  "blocked_stocks": [
+    {
+      "stock_code": "328130",
+      "corp_name": "루닛",
+      "times_blocked": 1
+    },
+    {
+      "stock_code": "032500",
+      "corp_name": "케이엠더블유",
+      "times_blocked": 1
+    },
+    {
+      "stock_code": "079980",
+      "corp_name": "휴비스",
+      "times_blocked": 1
+    },
+    {
+      "stock_code": "005950",
+      "corp_name": "이수화학",
+      "times_blocked": 1
+    },
+    {
+      "stock_code": "011160",
+      "corp_name": "두산건설",
+      "times_blocked": 1
+    },
+    {
+      "stock_code": "095700",
+      "corp_name": "제넥신",
+      "times_blocked": 1
+    },
+    {
+      "stock_code": "299660",
+      "corp_name": "셀리드",
+      "times_blocked": 1
+    },
+    {
+      "stock_code": "066910",
+      "corp_name": "손오공",
+      "times_blocked": 1
+    },
+    {
+      "stock_code": "061970",
+      "corp_name": "LB세미콘",
+      "times_blocked": 1
+    },
+    {
+      "stock_code": "376930",
+      "corp_name": "노을",
+      "times_blocked": 1
+    },
+    {
+      "stock_code": "011810",
+      "corp_name": "STX",
+      "times_blocked": 1
+    },
+    {
+      "stock_code": "001470",
+      "corp_name": "삼부토건",
+      "times_blocked": 1
+    },
+    {
+      "stock_code": "068240",
+      "corp_name": "다원시스",
+      "times_blocked": 1
+    },
+    {
+      "stock_code": "245620",
+      "corp_name": "EDGC",
+      "times_blocked": 1
+    },
+    {
+      "stock_code": "060240",
+      "corp_name": "스타코링크",
+      "times_blocked": 1
+    }
+  ],
+  "generated_at": "2026-12-30T10:34:51+09:00"
+}

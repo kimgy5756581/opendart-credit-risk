@@ -45,6 +45,16 @@
     <tbody id="rows"><tr><td colspan="7">불러오는 중…</td></tr></tbody>
   </table></div>
   
+
+  <section id="ops" style="display:none">
+  <h2 style="font-size:17px;margin-top:36px">에이전트 운영 기록</h2>
+  <div class="sub">매일 같은 규칙으로 후보 종목을 판단한 기록입니다. 체력 필터가 위험 종목을 차단하고,
+  단기 층이 가격 충격 종목을 연기하며, 통과 종목만 위험 예산 비중으로 모의 주문합니다.
+  규칙은 운영 기간 중 바꾸지 않습니다.</div>
+  <div class="cards" id="ops-cards"></div>
+  <div class="note" id="ops-meta"></div>
+  </section>
+
   <h2 style="font-size:17px;margin-top:36px">부실 이벤트 라벨 (최근)</h2>
   <div class="sub">공시에서 뽑은 실제 부실 이벤트입니다. 위험점수가 맞았는지 채점하는 정답표로 씁니다.
   기업명을 누르면 DART 원문 공시가 열립니다.</div>
@@ -113,6 +123,26 @@ function render(list) {
     document.getElementById("rows").innerHTML =
       '<tr><td colspan="7">데이터를 불러오지 못했습니다.</td></tr>';
   }
+
+
+  try {
+    const r = await fetch("ops_summary.json");
+    if (r.ok) {
+      const o = await r.json();
+      if (o.total_decisions > 0) {
+        document.getElementById("ops").style.display = "";
+        document.getElementById("ops-cards").innerHTML = `
+          <div class="card"><div class="n">${o.operating_days}일</div><div class="l">운영 일수</div></div>
+          <div class="card"><div class="n">${o.total_decisions}</div><div class="l">총 판단</div></div>
+          <div class="card"><div class="n critical">${o.blocked_count}</div><div class="l">차단 (체력 필터)</div></div>
+          <div class="card"><div class="n distress">${o.deferred_count ?? 0}</div><div class="l">연기 (단기 층)</div></div>
+          <div class="card"><div class="n">${o.order_count}</div><div class="l">모의 주문</div></div>`;
+        document.getElementById("ops-meta").textContent =
+          `${o.first_date} ~ ${o.last_date} · 차단 비율 ${o.blocked_ratio_pct}% · ` +
+          `기록 생성 ${new Date(o.generated_at).toLocaleString("ko-KR")}`;
+      }
+    }
+  } catch {}
 
   try {
     const TYPE = { delisting: "상장폐지", rehab: "회생절차", bankruptcy: "부도",

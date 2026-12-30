@@ -1,0 +1,146 @@
+"""키움 REST API 클라이언트 뼈대.
+
+환경변수: KIWOOM_APP_KEY, KIWOOM_SECRET_KEY, KIWOOM_MOCK(1=모의).
+주문은 기본 dry_run=True이며 실제 전송하지 않는다.
+실계좌 주문 연동은 해커톤 규정상 실격 사유이므로 이 코드에서 활성화하지 않는다.
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+
+# 호출 간격 하한(초)과 HTTP 429 재시도 백오프(초). 키움 호출 제한에
+# 걸리지 않게 모든 _post 사이에 최소 간격을 두고, 429면 기다렸다 재시도한다.
+MIN_CALL_INTERVAL = 0.5
+RETRY_DELAYS = (2, 4, 8)  # 최대 3회 재시도
+
+
+class KiwoomClient:
+    def __init__(self) -> None:
+        self.app_key = os.environ.get("KIWOOM_APP_KEY")
+        self.secret_key = os.environ.get("KIWOOM_SECRET_KEY")
+        if not self.app_key or not self.secret_key:
+            raise RuntimeError(
+                "KIWOOM_APP_KEY / KIWOOM_SECRET_KEY 환경변수가 없습니다. "
+                "키움 계좌 개설 후 REST API 앱키를 발급받아 설정하세요.")
+        self.mock = os.environ.get("KIWOOM_MOCK", "1") == "1"
+        self.base = "https://mockapi.kiwoom.com" if self.mock else "https://api.kiwoom.com"
+        self.token: str | None = None
+        self._last_call_at: float | None = None  # 마지막 _post 시작 시각(monotonic)
+        self._now = time.monotonic  # 테스트에서 교체 가능
+        self._sleep = time.sleep    # 테스트에서 교체 가능
+
+    def _wait_turn(self) -> None:
+        """직전 호출로부터 최소 간격이 지나도록 기다린다."""
+        if self._last_call_at is not None:
+            wait = MIN_CALL_INTERVAL - (self._now() - self._last_call_at)
+            if wait > 0:
+                self._sleep(wait)
+
+    def _open(self, req):
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler()).open(req, timeout=30)
+
+    def _post(self, path: str, body: dict, api_id: str) -> dict:
+        headers = {"Content-Type": "application/json;charset=UTF-8", "api-id": api_id}
+        if self.token:
+            headers["authorization"] = f"Bearer {self.token}"
+        payload = json.dumps(body).encode("utf-8")
+        for attempt in range(len(RETRY_DELAYS) + 1):
+            self._wait_turn()
+            self._last_call_at = self._now()
+            req = urllib.request.Request(
+                self.base + path, data=payload,
+                headers=headers, method="POST")
+            try:
+                with self._open(req) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                if e.code == 429 and attempt < len(RETRY_DELAYS):
+                    self._sleep(RETRY_DELAYS[attempt])  # 2, 4, 8초 백오프
+                    continue
+                raise
+
+    def issue_token(self) -> str:
+        data = self._post("/oauth2/token", {
+            "grant_type": "client_credentials",
+            "appkey": self.app_key,
+            "secretkey": self.secret_key,
+        }, api_id="au10001")
+        self.token = data.get("token")
+        if not self.token:
+            raise RuntimeError(f"토큰 발급 실패: {data.get('return_msg', data)}")
+        return self.token
+
+    def stock_info(self, stock_code: str) -> dict:
+        """주식 기본정보/현재가 조회 (ka10001)."""
+        if not self.token:
+            self.issue_token()
+        return self._post("/api/dostk/stkinfo", {"stk_cd": stock_code}, api_id="ka10001")
+
+    def daily_bars(self, stock_code: str, base_dt: str | None = None) -> list[dict]:
+        """주식 일봉 차트 조회 (ka10081, 수정주가). 정규화 일봉 목록 반환.
+
+        upd_stkpc_tp=1이 수정주가다. 응답 행 키는 short_term.parse_bars가
+        방어적으로 파싱한다. 전일 완성 일봉 기준 판정에 쓴다.
+        """
+        from datetime import date
+        from short_term import parse_bars
+        if not self.token:
+            self.issue_token()
+        body = {"stk_cd": stock_code,
+                "base_dt": base_dt or date.today().strftime("%Y%m%d"),
+                "upd_stkpc_tp": "1"}
+        data = self._post("/api/dostk/chart", body, api_id="ka10081")
+        if str(data.get("return_code")) != "0":
+            raise RuntimeError(f"일봉 조회 실패: {data.get('return_msg', data)}")
+        rows = None
+        for key in ("stk_dt_pole_chart_qry", "stk_dt_pole_chart",
+                    "chart_qry", "output", "list"):
+            if isinstance(data.get(key), list):
+                rows = data[key]
+                break
+        if rows is None:  # 모르는 응답 모양이면 리스트 값 중 가장 긴 것
+            lists = [v for v in data.values() if isinstance(v, list)]
+            rows = max(lists, key=len) if lists else []
+        return parse_bars(rows)
+
+    def holdings(self) -> set[str]:
+        """보유 종목코드 집합 (계좌평가잔고내역 kt00018)."""
+        if not self.token:
+            self.issue_token()
+        data = self._post("/api/dostk/acnt",
+                          {"qry_tp": "1", "dmst_stex_tp": "KRX"},
+                          api_id="kt00018")
+        if str(data.get("return_code")) != "0":
+            raise RuntimeError(f"잔고 조회 실패: {data.get('return_msg', data)}")
+        codes = set()
+        for row in data.get("acnt_evlt_remn_indv_tot") or []:
+            code = str(row.get("stk_cd", "")).lstrip("A")
+            try:
+                qty = int(str(row.get("rmnd_qty", "0")).replace(",", "") or 0)
+            except ValueError:
+                qty = 0
+            if code and qty > 0:
+                codes.add(code)
+        return codes
+
+    def order(self, stock_code: str, qty: int, price: int = 0,
+              side: str = "buy", dry_run: bool = True) -> dict:
+        """모의 주문. dry_run=True(기본)면 전송하지 않고 계획만 반환한다."""
+        plan = {"stock_code": stock_code, "qty": qty, "price": price,
+                "side": side, "mock": self.mock, "dry_run": dry_run}
+        if dry_run:
+            return {"status": "dry_run", "plan": plan}
+        if not self.mock:
+            raise RuntimeError("실계좌 주문은 비활성화되어 있습니다(모의투자만 허용).")
+        if not self.token:
+            self.issue_token()
+        api_id = "kt10000" if side == "buy" else "kt10001"
+        body = {"dmst_stex_tp": "KRX", "stk_cd": stock_code, "ord_qty": str(qty),
+                "ord_uv": str(price), "trde_tp": "3" if price == 0 else "0",
+                "cond_uv": ""}
+        return self._post("/api/dostk/ordr", body, api_id=api_id)
