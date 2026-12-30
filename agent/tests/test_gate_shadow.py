@@ -134,6 +134,77 @@ class GateShadowTest(unittest.TestCase):
         self.assertEqual(strict["gated"], 1)
         self.assertEqual(strict["differs_from_live"], 1)
 
+    def test_zero_planned_item_has_no_shadow_sample(self):
+        # 현금 축소로 0원 된 항목은 살 수 없어 그림자 표본이 아니다.
+        plan = make_plan()
+        plan["items"][0]["planned_amount_krw"] = 0
+        plan["items"][0]["status"] = "cash_deferred"
+        plan["items"][0]["tranche"] = 2
+        # 체크섬은 금액·window·created_at을 포함하므로 전부 넣어
+        # 재계산해야 유효한 계획이 된다(빠뜨리면 plan_tampered로
+        # 걸러져 테스트가 헛통과한다).
+        from execution_window import _checksum
+        plan["checksum"] = _checksum(
+            plan["plan_date"], plan["items"],
+            cancelled_staged=plan.get("cancelled_staged"),
+            window=plan.get("window"), created_at=plan.get("created_at"))
+        records = execute_plan(
+            plan, "11:00",
+            quotes={"005930": {"price": 10000, "change_pct": -1.0}},
+            execute=False, run_date="2026-12-31",
+            run_at="2026-12-31T11:00:00+09:00")
+        self.assertEqual(records[0]["reason_code"], "already_done")
+        self.assertNotIn("gate_shadow", records[0])
+        self.assertEqual(plan["items"][0]["status"], "cash_deferred")
+        # pending인데 planned=0이어도 표본이 아니다(order_boundary).
+        plan2 = make_plan()
+        plan2["items"][0]["planned_amount_krw"] = 0
+        plan2["checksum"] = _checksum(
+            plan2["plan_date"], plan2["items"],
+            cancelled_staged=plan2.get("cancelled_staged"),
+            window=plan2.get("window"),
+            created_at=plan2.get("created_at"))
+        records2 = execute_plan(
+            plan2, "11:00",
+            quotes={"005930": {"price": 10000, "change_pct": -1.0}},
+            execute=False, run_date="2026-12-31",
+            run_at="2026-12-31T11:00:00+09:00")
+        self.assertEqual(records2[0]["reason_code"], "order_boundary")
+        self.assertNotIn("gate_shadow", records2[0])
+
+    def test_next_day_run_preserves_done_status(self):
+        # 어제 계획이 오늘 호출돼도 accepted/ordering이 skipped로
+        # 덮이면 2차 나머지가 사라진다. pending만 skipped가 된다.
+        plan = make_plan()
+        plan["items"][0]["status"] = "accepted"
+        records = execute_plan(
+            plan, "11:00",
+            quotes={"005930": {"price": 10000, "change_pct": -1.0}},
+            execute=False, run_date="2027-01-04",
+            run_at="2027-01-04T11:00:00+09:00")
+        self.assertEqual(records[0]["reason_code"], "plan_date_mismatch")
+        self.assertEqual(plan["items"][0]["status"], "accepted")
+        plan2 = make_plan()
+        records2 = execute_plan(
+            plan2, "11:00",
+            quotes={"005930": {"price": 10000, "change_pct": -1.0}},
+            execute=False, run_date="2027-01-04",
+            run_at="2027-01-04T11:00:00+09:00")
+        self.assertEqual(plan2["items"][0]["status"], "skipped")
+
+    def test_replay_excludes_zero_planned_past_logs(self):
+        item = {"stock_code": "005930", "status": "pending"}
+        rec = {
+            "record_type": "execution", "date": "2026-12-31",
+            "run_at": "2026-12-31T11:00:00+09:00",
+            "stock_code": "005930", "tranche": 2,
+            "planned_amount_krw": 0,
+            "current_price": 10000, "change_pct": -1.0,
+            "gate_shadow": gate_shadow_verdicts(
+                item, "11:00", {"price": 10000, "change_pct": -1.0}),
+        }
+        self.assertEqual(replay([rec]), {})
+
     def test_combo_grid_is_the_agreed_one(self):
         self.assertEqual(GATE_SHADOW_DOWN_PCTS, (-3.0, -5.0, -7.0))
         self.assertEqual(GATE_SHADOW_UP_PCTS, (5.0, 7.0, 10.0))

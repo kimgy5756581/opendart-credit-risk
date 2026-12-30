@@ -49,6 +49,10 @@ def replay(records: list[dict]) -> dict:
             continue
         if not (r.get("gate_shadow") or {}).get("combos"):
             continue
+        # 과거 로그 소급 필터: planned<=0 기록은 표본이 아니다.
+        planned_amt = r.get("planned_amount_krw")
+        if isinstance(planned_amt, (int, float)) and planned_amt <= 0:
+            continue
         key = (r.get("date"), r.get("stock_code"), r.get("tranche"))
         items[key].append(r)
     result: dict[tuple, dict] = {}

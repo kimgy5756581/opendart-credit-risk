@@ -757,7 +757,13 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
         # 게이트 그림자 실험: 같은 시세로 9개 조합의 가상 판정을
         # 기록만 한다. 실주문 판정(verdict)은 바꾸지 않는다.
         # 계획 무결성/날짜/초기화 검사를 통과한 경우에만 남긴다.
-        if plan_ok and date_ok and epoch_ok:
+        # planned<=0(현금 축소로 0원 된 2차 등)은 살 수 없는 항목이라
+        # 그림자 표본이 아니다. 키 없음=표본 아님 규칙을 유지한다.
+        # planned가 없는 수작업 항목은 기존대로 기록한다.
+        planned_amt = item.get("planned_amount_krw")
+        shadow_sample = not (isinstance(planned_amt, (int, float))
+                             and planned_amt <= 0)
+        if plan_ok and date_ok and epoch_ok and shadow_sample:
             record["gate_shadow"] = gate_shadow_verdicts(
                 item, now, quotes.get(code), urgent_blocks.get(code),
                 disclosure_unverified_reason=disclosure_unverified.get(code))
@@ -766,7 +772,10 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
             record["order_status"] = "waiting"
         elif verdict["action"] == "SKIP":
             record["order_status"] = verdict["reason_code"]
-            if verdict["reason_code"] != "already_done":
+            # pending만 skipped로 바꾼다. 이미 주문이 나간 상태
+            # (accepted/ordering 등)를 날짜·체크섬·초기화 검사가
+            # skipped로 덮으면 2차 나머지가 사라진다.
+            if item.get("status") == "pending":
                 item["status"] = "skipped"
                 item["skip_reason_code"] = verdict["reason_code"]
         elif (not isinstance(item.get("planned_amount_krw"), int)
