@@ -26,14 +26,25 @@ dry_run=False가 명시되지 않은 옛 기록은 표본에서 제외한다
   진입 종목 중 -5% 이하 손실 비율이다. 실주문 조합보다 두
   지표가 모두 나쁘지 않고 하나가 뚜렷이 나은 조합만 교체
   후보로 올린다. 교체는 자동이 아니라 사람이 결정한다.
+
+E3 개정(2026-12-30, 클로드·챗지피티 실제 파일 상담): 기존
+갈림 20건 기준은 observation_ready(관측 충족)로 유지하고,
+conclusion_ready는 5거래일 만기된 갈린 항목 20건으로 강화한다
+(결론을 늦출 수만 있는 방향). 만기는 종목별 행 개수가 아니라
+가격 CSV 전체 날짜 합집합(시장 거래일 달력)으로 세며, 미진입
+0%도 만기 후에만 분모에 넣는다. 시장은 지났는데 해당 종목
+종가만 없으면 stalled(거래정지·폐지 추정)로 제외하되 따로
+세어 보고한다. 마지막 가격 강제 만기는 쓰지 않는다.
 """
 from __future__ import annotations
 
 import argparse
 import csv
 import json
+import math
 import os
 import statistics
+from datetime import date as _date, timedelta as _timedelta
 from collections import defaultdict
 
 from summary import (LOG_DIR, dedupe_records, gate_shadow_eligible,
@@ -41,6 +52,12 @@ from summary import (LOG_DIR, dedupe_records, gate_shadow_eligible,
 
 HORIZONS = (1, 5, 20)
 MIN_DIVERGED_ITEMS = 20
+# 실험 사양 고정 (execution_window.GATE_SHADOW_*와 동일해야 한다.
+# 조합을 바꾸면 게이트 그림자 버전을 올리고 여기도 함께 바꾼다.)
+EXPECTED_COMBOS = frozenset(
+    f"{down:+g}/{up:+g}"
+    for down in (-3.0, -5.0, -7.0) for up in (5.0, 7.0, 10.0))
+LIVE_COMBO = "-5/+7"
 
 
 def _affordable(record: dict) -> bool:
@@ -60,8 +77,33 @@ def _affordable(record: dict) -> bool:
             and price <= planned)
 
 
+def _observation_complete(record: dict) -> bool:
+    combos = (record.get("gate_shadow") or {}).get("combos") or []
+    keys = []
+    live = []
+    for c in combos:
+        try:
+            key = f"{c['down_pct']:+g}/{c['up_pct']:+g}"
+        except (KeyError, TypeError, ValueError):
+            return False
+        keys.append(key)
+        if c.get("is_live"):
+            live.append(key)
+        if c.get("action") not in ("EXECUTE", "WAIT", "SKIP"):
+            return False
+    return (len(keys) == len(set(keys))
+            and set(keys) == EXPECTED_COMBOS
+            and live == [LIVE_COMBO])
+
+
 def replay(records: list[dict]) -> dict:
+    return _replay_with_excluded(records)[0]
+
+
+def _replay_with_excluded(records: list[dict]):
     """계획 항목별 조합 진입 복원.
+
+    반환은 (재생 결과, 불완전 관측으로 제외된 항목 수).
 
     반환: {(date, code, tranche): {combo_key: {entered, run_at,
     price, down_pct, up_pct, is_live}}}
@@ -77,16 +119,25 @@ def replay(records: list[dict]) -> dict:
     for r in dedupe_records(records):
         if r.get("record_type") != "execution":
             continue
-        if not (r.get("gate_shadow") or {}).get("combos"):
-            continue
         # 과거 로그 소급 필터: 주문 경계 밖·dry-run 기록은
         # 표본이 아니다(summary.gate_shadow_eligible와 동일).
         if not gate_shadow_eligible(r):
             continue
+        # gate_shadow 키 자체가 없으면 의도적 미기록으로 건너뛴다.
+        # 키가 있는데 combos가 비었거나 없으면 손상된 관측이라
+        # 항목에 넣어 완전성 검사에서 제외시킨다.
+        if "gate_shadow" not in r:
+            continue
         key = (r.get("date"), r.get("stock_code"), r.get("tranche"))
         items[key].append(r)
     result: dict[tuple, dict] = {}
+    excluded_incomplete = 0
     for key, observations in items.items():
+        # 관측 하나라도 조합이 누락·중복이거나 실주문 조합이
+        # 다르면 진입·종결 복원이 틀어지므로 항목 전체 제외.
+        if not all(_observation_complete(r) for r in observations):
+            excluded_incomplete += 1
+            continue
         if not any(_affordable(r) for r in observations):
             continue
         observations.sort(key=lambda r: str(r.get("run_at") or ""))
@@ -110,66 +161,198 @@ def replay(records: list[dict]) -> dict:
                                      run_at=r.get("run_at"),
                                      price=r.get("current_price"))
         result[key] = combos
-    return result
+    return result, excluded_incomplete
+
+
+def _normalize_date(value) -> str | None:
+    """날짜를 ISO(YYYY-MM-DD)로 정규화한다. 형식이 틀리면 None.
+
+    '20261231' 같은 형식을 그대로 문자열 비교하면 '-'보다
+    숫자가 커서 당일 종가가 미래로 잡히는 사고가 난다.
+    """
+    text = str(value or "").strip()[:10]
+    if len(text) == 8 and text.isdigit():
+        text = f"{text[:4]}-{text[4:6]}-{text[6:]}"
+    try:
+        return _date.fromisoformat(text).isoformat()
+    except ValueError:
+        return None
+
+
+def _clean_series(rows) -> dict[str, float]:
+    """(날짜, 종가) 목록 -> {ISO 날짜: 종가}. 중복·비정상 정리.
+
+    같은 날짜·같은 종가는 하나로 합치고, 같은 날짜에 다른
+    종가가 있으면 데이터 오류로 ValueError를 낸다. 비유한·
+    0 이하 종가와 날짜 형식 오류 행은 버린다.
+    """
+    cleaned: dict[str, float] = {}
+    for raw_date, raw_close in rows or []:
+        day = _normalize_date(raw_date)
+        try:
+            close = float(raw_close)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if day is None or not math.isfinite(close) or close <= 0:
+            continue
+        if day in cleaned and cleaned[day] != close:
+            raise ValueError(
+                f"같은 날짜에 다른 종가: {day} {cleaned[day]} vs {close}")
+        cleaned[day] = close
+    return cleaned
 
 
 def load_prices(path: str) -> dict[str, list[tuple[str, float]]]:
     """CSV(date,stock_code,close) -> 종목별 날짜순 종가 목록."""
-    series: dict[str, list[tuple[str, float]]] = defaultdict(list)
+    raw: dict[str, list[tuple[str, float]]] = defaultdict(list)
     with open(path, newline="", encoding="utf-8") as f:
         for row in csv.DictReader(f):
             try:
                 close = float(row["close"])
             except (KeyError, TypeError, ValueError):
                 continue
-            if close > 0:
-                series[str(row["stock_code"])].append(
-                    (str(row["date"])[:10], close))
-    for rows in series.values():
-        rows.sort()
-    return dict(series)
+            raw[str(row["stock_code"]).strip()].append(
+                (str(row["date"]), close))
+    return {code: sorted(_clean_series(rows).items())
+            for code, rows in raw.items()}
+
+
+def _classify_maturity(code, item_date, horizon, cleaned, calendar):
+    """항목 단위 만기 판정. 조합과 무관하게 항목당 한 번만 한다.
+
+    반환 (상태, 평가 종가): immature(시장이 horizon거래일
+    미경과) / no_prices(종목 시계열 없음) / stalled(시장
+    horizon거래일째 종가 없음=정지·폐지 추정) / mature.
+    """
+    day = _normalize_date(item_date)
+    if day is None:
+        return "no_prices", None
+    series = cleaned.get(code)
+    if not series:
+        return "no_prices", None
+    if day not in set(calendar):
+        # 진입일이 달력에 없으면 CSV가 진입일 직후 구간을
+        # 덮는지 알 수 없다(최근 가격만 받은 경우 등).
+        return "uncovered", None
+    after = [d for d in calendar if d > day]
+    if len(after) < horizon:
+        return "immature", None
+    close = series.get(after[horizon - 1])
+    if close is None:
+        return "stalled", None
+    return "mature", close
 
 
 def forward_return(series: list[tuple[str, float]], entry_date: str,
                    entry_price, horizon: int):
-    """진입일 이후 horizon번째 거래일 종가 대비 수익률(%)."""
-    if not entry_price:
+    """진입일 이후 horizon번째 거래일 종가 대비 수익률(%).
+
+    종목 시계열 기준의 보조 함수다. analyze의 만기·평가 종가는
+    시장 달력(_classify_maturity)을 쓴다.
+    """
+    try:
+        price = float(entry_price)
+    except (TypeError, ValueError, OverflowError):
         return None
-    future = [close for d, close in series if d > entry_date]
+    day = _normalize_date(entry_date)
+    if day is None or not math.isfinite(price) or price <= 0:
+        return None
+    cleaned = _clean_series(series)
+    future = [cleaned[d] for d in sorted(cleaned) if d > day]
     if len(future) < horizon:
         return None
-    return 100.0 * (future[horizon - 1] / float(entry_price) - 1)
+    return 100.0 * (future[horizon - 1] / price - 1)
+
+
+def _valid_entry_price(value) -> bool:
+    try:
+        price = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(price) and price > 0
 
 
 def analyze(records: list[dict], prices: dict | None = None) -> dict:
-    replayed = replay(records)
-    combo_keys: list[str] = []
-    for combos in replayed.values():
-        for k in combos:
-            if k not in combo_keys:
-                combo_keys.append(k)
-    combo_keys.sort(key=lambda k: (
-        next(c["down_pct"] for c in next(iter(replayed.values())).values()
-             if f"{c['down_pct']:+g}/{c['up_pct']:+g}" == k),
-        next(c["up_pct"] for c in next(iter(replayed.values())).values()
-             if f"{c['down_pct']:+g}/{c['up_pct']:+g}" == k))) \
-        if replayed else None
-
-    # 실주문 조합과 진입 여부/시점이 갈린 항목 수
-    diverged = 0
-    for combos in replayed.values():
-        live = next((c for c in combos.values() if c["is_live"]), None)
-        if live is None:
+    replayed_all, excluded_incomplete = _replay_with_excluded(records)
+    # 조합 완전성: 기대 조합 집합(전체 합집합)을 다 갖추고
+    # 실주문 조합이 정확히 하나이며 진입가가 유효한 항목만
+    # 공통 비교 표본으로 쓴다. 누락 조합을 미진입으로 간주하면
+    # 분모가 다시 갈린다.
+    expected = EXPECTED_COMBOS
+    replayed = {}
+    for key, combos in replayed_all.items():
+        live_keys = {k for k, c in combos.items() if c["is_live"]}
+        bad_price = any(c["entered"] and not _valid_entry_price(c["price"])
+                        for c in combos.values())
+        if set(combos) != expected or live_keys != {LIVE_COMBO} or bad_price:
+            excluded_incomplete += 1
             continue
-        if any(c["entered"] != live["entered"]
-               or c["run_at"] != live["run_at"]
-               for c in combos.values()):
-            diverged += 1
+        replayed[key] = combos
+
+    combo_keys = sorted(expected, key=lambda k: (
+        float(k.split("/")[0]), float(k.split("/")[1]))) if replayed else []
+
+    def diverged_vs_live(combos, ckey=None):
+        live = next(c for c in combos.values() if c["is_live"])
+        targets = ([combos[ckey]] if ckey else
+                   [c for c in combos.values() if not c["is_live"]])
+        return any(c["entered"] != live["entered"]
+                   or c["run_at"] != live["run_at"] for c in targets)
+
+    diverged = sum(1 for combos in replayed.values()
+                   if diverged_vs_live(combos))
+
+    # 항목·horizon 단위 공통 만기 판정 (E3). prices=None은
+    # 가격 분석 미요청, prices={}는 요청했으나 유효 가격 없음.
+    maturity: dict[tuple, tuple[str, float | None]] = {}
+    maturity_counts: dict[int, dict[str, int]] = {}
+    if prices is not None:
+        cleaned = {str(code).strip(): _clean_series(rows)
+                   for code, rows in prices.items()}
+        calendar = sorted({d for series in cleaned.values()
+                           for d in series})
+        weekend = [d for d in calendar
+                   if _date.fromisoformat(d).weekday() >= 5]
+        if weekend:
+            raise ValueError(f"주말 날짜 행이 달력을 오염시킨다: {weekend[:5]}")
+        # 달력 내부 구멍: 진입일 직후 구간이 통째로 비면 h번째
+        # 거래일이 엉뚱한 날로 밀린다. 평일 5일 누락까지는 긴
+        # 연휴로 허용한다.
+        for prev, nxt in zip(calendar, calendar[1:]):
+            a = _date.fromisoformat(prev)
+            b = _date.fromisoformat(nxt)
+            missing = sum(1 for k in range(1, (b - a).days)
+                          if (a + _timedelta(days=k)).weekday() < 5)
+            if missing > 5:
+                raise ValueError(
+                    f"달력 구멍: {prev}->{nxt} 평일 {missing}일 누락")
+        for horizon in HORIZONS:
+            counts = {"mature": 0, "immature": 0, "no_prices": 0,
+                      "stalled": 0, "uncovered": 0}
+            for (date, code, _tranche) in replayed:
+                status, close = _classify_maturity(
+                    code, date, horizon, cleaned, calendar)
+                maturity[(date, code, _tranche, horizon)] = (status, close)
+                counts[status] += 1
+            maturity_counts[horizon] = counts
+
+    def is_mature(key, horizon):
+        return maturity.get((*key, horizon), (None, None))[0] == "mature"
+
+    diverged_mature_5d = None
+    stalled_diverged_5d = None
+    if prices is not None:
+        diverged_mature_5d = sum(
+            1 for key, combos in replayed.items()
+            if is_mature(key, 5) and diverged_vs_live(combos))
+        stalled_diverged_5d = sum(
+            1 for key, combos in replayed.items()
+            if maturity.get((*key, 5), (None,))[0] == "stalled"
+            and diverged_vs_live(combos))
 
     rows = []
     for ckey in combo_keys:
-        entries = [combos[ckey] for combos in replayed.values()
-                   if ckey in combos]
+        entries = [combos[ckey] for combos in replayed.values()]
         entered = [e for e in entries if e["entered"]]
         row = {
             "combo": ckey,
@@ -180,21 +363,34 @@ def analyze(records: list[dict], prices: dict | None = None) -> dict:
             "entered": len(entered),
             "entry_rate_pct": round(100 * len(entered) / len(entries), 1)
                               if entries else None,
+            "diverged_vs_live": sum(
+                1 for combos in replayed.values()
+                if diverged_vs_live(combos, ckey)),
+            "diverged_mature_5d_vs_live": (
+                sum(1 for key, combos in replayed.items()
+                    if is_mature(key, 5)
+                    and diverged_vs_live(combos, ckey))
+                if prices is not None else None),
         }
-        if prices:
+        # 결론 기준은 조합별이다(실주문 조합 자체는 None).
+        row["conclusion_ready"] = (
+            None if row["is_live"] else bool(
+                prices is not None
+                and row["diverged_mature_5d_vs_live"] is not None
+                and row["diverged_mature_5d_vs_live"]
+                >= MIN_DIVERGED_ITEMS))
+        if prices is not None:
             for horizon in HORIZONS:
                 portfolio, entered_only = [], []
-                for (date, code, _tranche), combos in replayed.items():
-                    e = combos.get(ckey)
-                    if e is None:
-                        continue
+                for key, combos in replayed.items():
+                    status, close = maturity[(*key, horizon)]
+                    if status != "mature":
+                        continue  # 진입·미진입 모두 같은 분모
+                    e = combos[ckey]
                     if not e["entered"]:
-                        portfolio.append(0.0)  # 현금 보유
+                        portfolio.append(0.0)  # 현금 보유, 만기 후에만
                         continue
-                    ret = forward_return(prices.get(code) or [], date,
-                                         e["price"], horizon)
-                    if ret is None:
-                        continue  # 아직 만기 전: 분모에서 제외
+                    ret = 100.0 * (close / float(e["price"]) - 1)
                     portfolio.append(ret)
                     entered_only.append(ret)
                 row[f"portfolio_{horizon}d_pct"] = (
@@ -208,12 +404,22 @@ def analyze(records: list[dict], prices: dict | None = None) -> dict:
                           / len(entered_only), 1)
                     if entered_only else None)
                 row[f"n_{horizon}d"] = len(portfolio)
+                row[f"n_entered_{horizon}d"] = len(entered_only)
         rows.append(row)
     return {
         "items": len(replayed),
+        "excluded_incomplete_items": excluded_incomplete,
         "diverged_items": diverged,
         "min_diverged_items": MIN_DIVERGED_ITEMS,
-        "conclusion_ready": diverged >= MIN_DIVERGED_ITEMS,
+        "observation_ready": diverged >= MIN_DIVERGED_ITEMS,
+        "diverged_mature_5d": diverged_mature_5d,
+        "stalled_diverged_5d": stalled_diverged_5d,
+        "maturity_counts": {f"{h}d": maturity_counts[h]
+                            for h in HORIZONS} if prices is not None
+                           else None,
+        # E3 강화: 결론은 조합별 5일 만기 갈림 20건 기준.
+        # 상단 값은 ready인 조합이 하나라도 있는지를 뜻한다.
+        "conclusion_ready": any(r["conclusion_ready"] for r in rows),
         "combos": rows,
     }
 
@@ -232,14 +438,20 @@ def main() -> None:
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
     print(f"계획 항목 {result['items']}건, 조합이 갈린 항목 "
-          f"{result['diverged_items']}건 "
-          f"(결론 기준 {result['min_diverged_items']}건: "
+          f"{result['diverged_items']}건, 5일 만기 갈림 "
+          f"{result['diverged_mature_5d']}건 "
+          f"(결론 기준 만기 {result['min_diverged_items']}건: "
           f"{'충족' if result['conclusion_ready'] else '미달, 관측 부족'})")
+    print(f"  불완전 관측 제외 항목 {result['excluded_incomplete_items']}건")
+    if result["maturity_counts"]:
+        print(f"  5일 만기 상태: {result['maturity_counts']['5d']}, "
+              f"정지 추정 갈림 {result['stalled_diverged_5d']}건"
+              f"{' (정지 항목 검토 필요)' if result['stalled_diverged_5d'] else ''}")
     for row in result["combos"]:
         line = (f"  {row['combo']}%{' (실주문)' if row['is_live'] else ''}: "
                 f"진입 {row['entered']}/{row['items']} "
                 f"({row['entry_rate_pct']}%)")
-        if prices:
+        if prices is not None:
             line += (f", 5일 포트폴리오 {row.get('portfolio_5d_pct')}% "
                      f"(n={row.get('n_5d')}), 진입 중앙값 "
                      f"{row.get('entered_median_5d_pct')}%, "

@@ -395,6 +395,185 @@ class GateShadowTest(unittest.TestCase):
         self.assertEqual(GATE_SHADOW_DOWN_PCTS, (-3.0, -5.0, -7.0))
         self.assertEqual(GATE_SHADOW_UP_PCTS, (5.0, 7.0, 10.0))
 
+    def _assert_same_denominator(self, result):
+        self.assertEqual(len(result["combos"]), 9)
+        for h in (1, 5, 20):
+            ns = {r[f"n_{h}d"] for r in result["combos"]}
+            self.assertEqual(
+                ns, {result["maturity_counts"][f"{h}d"]["mature"]},
+                (h, ns))
+
+    def test_e3_immature_excludes_entered_and_not_entered(self):
+        # 15:00 -6%: 실주문 SKIP(미진입), -7 조합 진입.
+        records = [self._obs("2026-12-31T15:00:00+09:00", -6.0, 9400)]
+        four = {"005930": [("2026-12-31", 9400.0)] +
+                [(f"2027-01-0{d}", 9000.0) for d in (4, 5, 6, 7)]}
+        result = analyze(records, four)
+        self._assert_same_denominator(result)
+        for row in result["combos"]:
+            self.assertEqual(row["n_5d"], 0, row["combo"])
+            self.assertIsNone(row["portfolio_5d_pct"])
+        self.assertEqual(result["maturity_counts"]["5d"]["immature"], 1)
+        five = {"005930": [("2026-12-31", 9400.0)] +
+                [(f"2027-01-0{d}", 9870.0) for d in (4, 5, 6, 7, 8)]}
+        result = analyze(records, five)
+        self._assert_same_denominator(result)
+        by = {r["combo"]: r for r in result["combos"]}
+        self.assertEqual(by["-5/+7"]["n_5d"], 1)
+        self.assertEqual(by["-5/+7"]["portfolio_5d_pct"], 0.0)
+        self.assertEqual(by["-7/+7"]["portfolio_5d_pct"], 5.0)
+        self.assertEqual(by["-5/+7"]["diverged_mature_5d_vs_live"], 0)
+        self.assertEqual(by["-7/+7"]["diverged_mature_5d_vs_live"], 1)
+
+    def test_e3_no_prices_stalled_and_empty_prices(self):
+        records = [self._obs("2026-12-31T15:00:00+09:00", -6.0, 9400)]
+        other_only = {"000660": [("2026-12-31", 1000.0)] +
+                      [(f"2027-01-0{d}", 1000.0) for d in (4, 5, 6, 7, 8)]}
+        result = analyze(records, other_only)
+        self._assert_same_denominator(result)
+        self.assertTrue(all(r["n_5d"] == 0 for r in result["combos"]))
+        self.assertEqual(result["maturity_counts"]["5d"]["no_prices"], 1)
+        # 시장은 5일 지났는데 이 종목만 5일째 종가 없음 = stalled.
+        stalled = {"005930": [("2026-12-31", 9400.0),
+                              ("2027-01-04", 9000.0),
+                              ("2027-01-05", 9000.0),
+                              ("2027-01-13", 7800.0)],
+                   "000660": [("2026-12-31", 1000.0)] +
+                   [(f"2027-01-0{d}", 1000.0) for d in (4, 5, 6, 7, 8)]}
+        result = analyze(records, stalled)
+        self.assertTrue(all(r["n_5d"] == 0 for r in result["combos"]))
+        self.assertEqual(result["maturity_counts"]["5d"]["stalled"], 1)
+        self.assertEqual(result["stalled_diverged_5d"], 1)
+        # prices={}는 분석 요청이나 유효 가격 없음, None은 미요청.
+        empty = analyze(records, {})
+        self.assertTrue(all(r["n_5d"] == 0 for r in empty["combos"]))
+        self.assertFalse(empty["conclusion_ready"])
+        none = analyze(records, None)
+        self.assertNotIn("n_5d", none["combos"][0])
+        self.assertIsNone(none["diverged_mature_5d"])
+        self.assertFalse(none["conclusion_ready"])
+
+    def test_e3_duplicate_and_date_format(self):
+        records = [self._obs("2026-12-31T15:00:00+09:00", -6.0, 9400)]
+        # 미래 4일 + 중복 1행은 만기가 아니다. 당일 행도 미래가 아니다.
+        dup = {"005930": [("20261231", 9400.0), ("2027-01-04", 9000.0),
+                          ("2027-01-04", 9000.0), ("20270105", 9000.0),
+                          ("2027-01-06", 9000.0), ("2027-01-07", 9000.0)]}
+        result = analyze(records, dup)
+        self.assertTrue(all(r["n_5d"] == 0 for r in result["combos"]))
+        self.assertTrue(all(r["n_1d"] == 1 for r in result["combos"]))
+        conflict = {"005930": [("2027-01-04", 9000.0),
+                               ("2027-01-04", 9100.0)]}
+        with self.assertRaises(ValueError):
+            analyze(records, conflict)
+
+    def test_e3_incomplete_combo_item_excluded(self):
+        good = self._obs("2026-12-31T15:00:00+09:00", -6.0, 9400)
+        bad = self._obs("2026-12-31T15:00:00+09:00", -6.0, 9400)
+        bad["stock_code"] = "000660"
+        bad["gate_shadow"] = {"combos":
+                              bad["gate_shadow"]["combos"][:8]}
+        prices = {code: [("2026-12-31", 9400.0)] +
+                  [(f"2027-01-0{d}", 9870.0) for d in (4, 5, 6, 7, 8)]
+                  for code in ("005930", "000660")}
+        result = analyze([good, bad], prices)
+        self.assertEqual(result["items"], 1)
+        self.assertEqual(result["excluded_incomplete_items"], 1)
+        self._assert_same_denominator(result)
+
+    def test_e3_conclusion_requires_mature_diverged(self):
+        def make(n_mature, n_total=20):
+            records, prices = [], {}
+            for i in range(n_total):
+                code = f"{i:06d}"
+                item = {"stock_code": code, "status": "pending"}
+                records.append({
+                    "record_type": "execution", "date": "2026-12-31",
+                    "run_at": "2026-12-31T15:00:00+09:00",
+                    "stock_code": code, "tranche": 1,
+                    "planned_amount_krw": 500000, "dry_run": False,
+                    "current_price": 9400, "change_pct": -6.0,
+                    "gate_shadow": gate_shadow_verdicts(
+                        item, "15:00",
+                        {"price": 9400, "change_pct": -6.0})})
+                days = (4, 5, 6, 7, 8) if i < n_mature else (4, 5)
+                prices[code] = [("2026-12-31", 9400.0)] + \
+                    [(f"2027-01-0{d}", 9000.0) for d in days]
+            # 달력은 전체 합집합이라 미만기 종목도 시장 기준으로는
+            # 만기 판정 뒤 stalled가 된다. 결론 기준 검증에는
+            # 만기 갈림 수만 본다.
+            return analyze(records, prices)
+        r19 = make(19)
+        self.assertTrue(r19["observation_ready"])
+        self.assertEqual(r19["diverged_mature_5d"], 19)
+        self.assertFalse(r19["conclusion_ready"])
+        r20 = make(20)
+        self.assertEqual(r20["diverged_mature_5d"], 20)
+        self.assertTrue(r20["conclusion_ready"])
+        by = {r["combo"]: r for r in r20["combos"]}
+        self.assertTrue(by["-7/+7"]["conclusion_ready"])
+        self.assertFalse(by["-3/+5"]["conclusion_ready"])
+        self.assertIsNone(by["-5/+7"]["conclusion_ready"])
+        self.assertEqual(by["-5/+7"]["diverged_vs_live"], 0)
+        self._assert_same_denominator(r20)
+
+
+    def test_e3_uncovered_and_weekend_calendar(self):
+        records = [self._obs("2026-12-31T15:00:00+09:00", -6.0, 9400)]
+        # 최근 가격만 받은 경우: 진입일이 달력에 없어 판정 불가.
+        recent = {"005930": [(f"2027-02-0{d}", 9870.0)
+                             for d in (1, 2, 3, 4, 5)]}
+        result = analyze(records, recent)
+        self.assertEqual(result["maturity_counts"]["5d"]["uncovered"], 1)
+        self.assertTrue(all(r["n_5d"] == 0 for r in result["combos"]))
+        # 주말 행 하나가 달력 전체를 오염시키므로 오류로 막는다.
+        weekend = {"005930": [("2026-12-31", 9400.0),
+                              ("2027-01-09", 9000.0)]}  # 토요일
+        with self.assertRaises(ValueError):
+            analyze(records, weekend)
+
+    def test_e3_all_items_missing_same_combo_excluded(self):
+        # 모든 항목이 같은 조합을 누락해도 기대 사양은 9개 고정.
+        records = []
+        for code in ("005930", "000660"):
+            rec = self._obs("2026-12-31T15:00:00+09:00", -6.0, 9400)
+            rec["stock_code"] = code
+            rec["gate_shadow"] = {"combos":
+                                  rec["gate_shadow"]["combos"][:8]}
+            records.append(rec)
+        result = analyze(records, {})
+        self.assertEqual(result["items"], 0)
+        self.assertEqual(result["excluded_incomplete_items"], 2)
+        self.assertFalse(result["conclusion_ready"])
+        # 오전 관측만 불완전해도 항목 전체가 제외된다.
+        morning = self._obs("2026-12-31T11:00:00+09:00", -6.0, 9400)
+        morning["gate_shadow"] = {"combos":
+                                  morning["gate_shadow"]["combos"][:8]}
+        afternoon = self._obs("2026-12-31T14:00:00+09:00", -1.0, 9900)
+        self.assertEqual(replay([morning, afternoon]), {})
+
+
+    def test_e3_empty_combos_observation_not_bypassed(self):
+        afternoon = self._obs("2026-12-31T14:00:00+09:00", -1.0, 9900)
+        for broken in ({"combos": []}, {}):
+            morning = self._obs("2026-12-31T11:00:00+09:00", -6.0, 9400)
+            morning["gate_shadow"] = broken
+            self.assertEqual(replay([morning, afternoon]), {}, broken)
+        # 키 자체가 없으면 의도적 미기록이라 오후 관측으로 재생된다.
+        morning = self._obs("2026-12-31T11:00:00+09:00", -6.0, 9400)
+        del morning["gate_shadow"]
+        self.assertIn(("2026-12-31", "005930", 1),
+                      replay([morning, afternoon]))
+
+
+    def test_e3_calendar_gap_rejected(self):
+        records = [self._obs("2026-12-31T15:00:00+09:00", -6.0, 9400)]
+        gapped = {"005930": [("2026-12-31", 9400.0)] +
+                  [(f"2027-01-{d}", 9870.0)
+                   for d in (11, 12, 13, 14, 15)]}
+        with self.assertRaises(ValueError):
+            analyze(records, gapped)
+
 
 if __name__ == "__main__":
     unittest.main()
