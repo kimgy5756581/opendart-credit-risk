@@ -34,7 +34,14 @@
       "plan_planned_total_krw": null,
       "total_budget": 200.0,
       "position_count": 2,
-      "max_drawdown_pct": 0.0
+      "max_drawdown_pct": 0.0,
+      "shadow_version": null,
+      "shadow_start_date": null,
+      "buy_krw": null,
+      "sell_krw": null,
+      "cumulative_buy_krw": null,
+      "cumulative_sell_krw": null,
+      "cost": null
     },
     "cautious": {
       "profile_label": "소극형",
@@ -53,7 +60,14 @@
       "plan_planned_total_krw": null,
       "total_budget": 50.0,
       "position_count": 2,
-      "max_drawdown_pct": 0.0
+      "max_drawdown_pct": 0.0,
+      "shadow_version": null,
+      "shadow_start_date": null,
+      "buy_krw": null,
+      "sell_krw": null,
+      "cumulative_buy_krw": null,
+      "cumulative_sell_krw": null,
+      "cost": null
     },
     "ml_brake": {
       "profile_label": "ML 브레이크형",
@@ -72,7 +86,14 @@
       "plan_planned_total_krw": null,
       "total_budget": 100.0,
       "position_count": 2,
-      "max_drawdown_pct": 0.0
+      "max_drawdown_pct": 0.0,
+      "shadow_version": null,
+      "shadow_start_date": null,
+      "buy_krw": null,
+      "sell_krw": null,
+      "cumulative_buy_krw": null,
+      "cumulative_sell_krw": null,
+      "cost": null
     },
     "ml_no_brake": {
       "profile_label": "ML 무브레이크형",
@@ -91,7 +112,14 @@
       "plan_planned_total_krw": null,
       "total_budget": 100.0,
       "position_count": 2,
-      "max_drawdown_pct": 0.0
+      "max_drawdown_pct": 0.0,
+      "shadow_version": null,
+      "shadow_start_date": null,
+      "buy_krw": null,
+      "sell_krw": null,
+      "cumulative_buy_krw": null,
+      "cumulative_sell_krw": null,
+      "cost": null
     }
   },
   "gate_shadow": {
@@ -115,5 +143,5 @@
     "invested_diff_pct": 0.0
   },
   "blocked_stocks": [],
-  "generated_at": "2026-12-30T18:40:30+09:00"
+  "generated_at": "2026-12-31T15:41:19+09:00"
 }
