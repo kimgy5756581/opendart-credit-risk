@@ -16,6 +16,9 @@ import os
 from collections import Counter
 
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+import sys as _sys
+_sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from config import MAIN_CAP_AMOUNT_KRW  # noqa: E402
 
 
 def gate_shadow_eligible(record: dict) -> bool:
@@ -30,7 +33,7 @@ def gate_shadow_eligible(record: dict) -> bool:
     """
     planned = record.get("planned_amount_krw")
     tranche = record.get("tranche")
-    if type(planned) is not int or not 0 < planned <= 10_000_000:
+    if type(planned) is not int or not 0 < planned <= MAIN_CAP_AMOUNT_KRW:
         return False
     if type(tranche) is not int or tranche not in (1, 2):
         return False
@@ -115,10 +118,6 @@ def summarize(records: list[dict]) -> dict:
             "invested_krw": r.get("invested_krw"),
             "cash_krw": r.get("cash_krw"),
             "cash_pct": r.get("cash_pct"),
-            "selected_codes": r.get("selected_codes"),
-            "plan_file": r.get("plan_file"),
-            "plan_target_total_krw": r.get("plan_target_total_krw"),
-            "plan_planned_total_krw": r.get("plan_planned_total_krw"),
             "total_budget": (r.get("config") or {}).get("total_budget"),
             "position_count": r.get("position_count"),
             "max_drawdown_pct": r.get("max_drawdown_pct"),
@@ -128,7 +127,6 @@ def summarize(records: list[dict]) -> dict:
             "sell_krw": r.get("sell_krw"),
             "cumulative_buy_krw": r.get("cumulative_buy_krw"),
             "cumulative_sell_krw": r.get("cumulative_sell_krw"),
-            "cost": r.get("cost"),
         }
         for name, r in shadow_latest.items()
     }
@@ -258,6 +256,72 @@ def summarize(records: list[dict]) -> dict:
             for (code, name), n in blocked_counter.most_common()
         ],
     }
+
+
+# 공개 ops_summary 허용 목록(최상위+중첩). 차단 목록 방식이
+# 아니라 여기 없는 키는 새 키가 생겨도 공개로 나가지 않는다.
+# 종목 실명 목록(sold_stocks/blocked_stocks)과 그림자 선택
+# 종목·계획 파일·계획 금액·cost는 공개하지 않는다.
+_PUBLIC_TOP_KEYS = (
+    "operating_days", "duplicate_records_removed", "first_date",
+    "last_date", "total_decisions", "blocked_count",
+    "blocked_ratio_pct", "passed_count", "order_count",
+    "planned_count", "execution_count", "deferred_count",
+    "excluded_short_term_count", "sell_check_count",
+    "sell_planned_count", "sell_count",
+)
+_PUBLIC_SHADOW_KEYS = (
+    "profile_label", "last_date", "status", "equity_krw",
+    "return_pct", "daily_return_pct", "invested_pct",
+    "invested_krw", "cash_krw", "cash_pct", "total_budget",
+    "position_count", "max_drawdown_pct", "shadow_version",
+    "shadow_start_date", "buy_krw", "sell_krw",
+    "cumulative_buy_krw", "cumulative_sell_krw",
+)
+_PUBLIC_GATE_COMBO_KEYS = (
+    "down_pct", "up_pct", "is_live", "execute", "wait", "skip",
+    "gated", "differs_from_live",
+)
+_PUBLIC_ML_BRAKE_KEYS = (
+    "decision_count", "selected_count", "warning_uplift_count",
+    "queue_count", "queue_demoted_count", "score_missing_count",
+    "score_error_count",
+)
+_PUBLIC_ML_PAIR_KEYS = (
+    "last_date", "equity_diff_krw", "return_diff_pct",
+    "max_drawdown_diff_pct", "invested_diff_pct",
+)
+
+
+def _pick(source, keys) -> dict:
+    source = source if isinstance(source, dict) else {}
+    return {k: source.get(k) for k in keys}
+
+
+def public_summary(summary: dict) -> dict:
+    """summarize 결과에서 공개 허용 목록만 남긴 복사본."""
+    summary = summary if isinstance(summary, dict) else {}
+    out = _pick(summary, _PUBLIC_TOP_KEYS)
+    profiles = summary.get("shadow_profiles")
+    out["shadow_profiles"] = {
+        name: _pick(profile, _PUBLIC_SHADOW_KEYS)
+        for name, profile in (profiles.items()
+                              if isinstance(profiles, dict) else [])
+    }
+    gate = summary.get("gate_shadow")
+    gate = gate if isinstance(gate, dict) else {}
+    out["gate_shadow"] = {
+        "observations": gate.get("observations"),
+        "combos": [_pick(c, _PUBLIC_GATE_COMBO_KEYS)
+                   for c in gate.get("combos") or []
+                   if isinstance(c, dict)],
+    }
+    out["ml_brake"] = _pick(summary.get("ml_brake"),
+                            _PUBLIC_ML_BRAKE_KEYS)
+    pair = summary.get("ml_shadow_pair")
+    out["ml_shadow_pair"] = _pick(pair, _PUBLIC_ML_PAIR_KEYS) \
+        if isinstance(pair, dict) else None
+    return out
 
 
 def format_summary(s: dict) -> str:

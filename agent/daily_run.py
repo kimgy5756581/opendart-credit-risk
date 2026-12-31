@@ -42,32 +42,53 @@ kiwoom_client가 코드에서 막는다.
 위험 감시 패널로만 기록한다. 단계별 통과 수와 출처 태그도
 판단 로그에 남는다. 종목코드를 명시하면 그 목록만 판단하는
 기존 방식이다.
+
+하루 신규 6종목·출처당 3종목·최대 보유 20종목은 실행 1회가
+아니라 하루 누적 상한이다. 재실행하면 오늘 기존 계획 파일의
+1차 항목과 판단·장중 로그의 계획/주문 기록 합집합을 먼저 세어
+깔때기 용량에서 차감하고, 계획 저장 시점에도 계획 파일 잠금
+안에서 다시 세어 초과분을 잘라낸다(동시 실행 경합 방지).
+계획 항목에는 candidate_source를 저장해 다음 실행이 출처별
+누적을 복원할 수 있게 한다. 기존 계획 항목은 pending까지
+보존한다. 보존하지 않으면 재실행 선택에서 제외된 기존 pending
+종목이 계획에서 사라지기 때문이다.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from config import (BASE_RISK_BUDGET, CAPITAL_KRW,  # noqa: E402
                     MAIN_BASE_PCT, MAIN_CAP_AMOUNT_KRW, MAIN_CAP_PCT,
-                    MAIN_RISK_CAP_PCT)
+                    MAIN_RISK_CAP_PCT, MAX_HOLDINGS, MAX_NEW_PER_DAY,
+                    MAX_NEW_PER_SOURCE)
 from candidates import (  # noqa: E402
-    SOURCE_HELD, SOURCE_STAGED, WATCH_PANEL_CODES, build_candidates,
-    collect_candidate_inputs, fetch_candidate_rows)
+    BUY_SOURCES, SOURCE_HELD, SOURCE_STAGED, WATCH_PANEL_CODES,
+    build_candidates, collect_candidate_inputs, fetch_candidate_rows,
+    normalize_prior_new_selections, normalize_stock_code)
 from disclosure_check import (  # noqa: E402
     apply_llm_warnings_file, attach_warnings, check_disclosures)
 from execution_window import (  # noqa: E402
     PlanLockUnavailable, _checksum, after_account_epoch, build_plan,
-    load_plan, load_staged_state, plan_file_lock, save_plan)
+    load_plan, load_staged_state, plan_file_lock, save_plan, verify_plan)
 from kiwoom_client import allocatable_cash_from_detail  # noqa: E402
 from guardrail import decide, fetch_scores  # noqa: E402
 from ml_brake import apply_ml_brake, fetch_ml_scores, ml_fields  # noqa: E402
-from order_ledger import acceptance_fields, not_submitted_fields, unknown_fields  # noqa: E402
+from order_ledger import (OrderLockUnavailable, acceptance_fields,  # noqa: E402
+                          append_order_intent, intent_fields,
+                          is_order_intent, is_reconciliation_resolution,
+                          needs_reconciliation, new_intent_id,
+                          intent_by_id, is_valid_outcome,
+                          not_submitted_fields,
+                          order_submit_lock, outcome_intent_ids,
+                          unknown_fields, unreadable_log_files)
 from risk_budget import allocate  # noqa: E402
 from sell_rules import SEVERITY3_REENTRY_BAN_DAYS, plan_sells  # noqa: E402
 from shadow import init_state_file as init_shadow_state_file  # noqa: E402
@@ -177,6 +198,396 @@ def load_env() -> None:
                 os.environ["SUPABASE_ANON_KEY"] = m.group(1)
 
 
+def _is_finite_number(value) -> bool:
+    return (isinstance(value, (int, float))
+            and not isinstance(value, bool) and math.isfinite(value))
+
+
+def _valid_code(value) -> str:
+    """종목코드 정규화. 문자열/정수 아닌 값은 빈 문자열(무효)."""
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return ""
+    return normalize_stock_code(value)
+
+
+def _code_set_input(codes, name: str) -> set[str]:
+    """코드 집합 입력 검증. 문자열은 문자 분해되므로 거부한다."""
+    if codes is None:
+        return set()
+    if isinstance(codes, (str, bytes, dict)):
+        raise TypeError(f"{name}는 종목코드 집합/목록이어야 합니다: "
+                        f"{type(codes).__name__}")
+    out = set()
+    for c in codes:
+        code = _valid_code(c)
+        if not code:
+            raise ValueError(f"{name}에 유효하지 않은 종목코드: {c!r}")
+        out.add(code)
+    return out
+
+
+def _parse_optional_number(value):
+    """선택 숫자 필드 파싱. 문자열 숫자(쉼표 포함)도 받는다.
+
+    유한한 숫자/문자열 숫자만 숫자로 바꾸고(정수값은 int),
+    bool·NaN/inf·파싱 실패는 None이다(클로드 검수 M1: 문자열로
+    온 평가금액을 버리면 매도 비중 계산이 근거를 잃는다).
+    """
+    if _is_finite_number(value):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = float(value.strip().replace(",", ""))
+        except ValueError:
+            return None
+        if math.isfinite(parsed):
+            return int(parsed) if parsed == int(parsed) else parsed
+    return None
+
+
+# 보유 수량 문자열 문법(챗지피티 검수 N3): 쉼표 없는 정수 또는
+# 올바른 천단위 쉼표(앞 1~3자리 뒤 3자리씩)만 받고, 소수·지수
+# 형식은 Decimal로 정확히 정수일 때만 받는다. float로 파싱하면
+# "1,0"이 쉼표 제거로 10이 되고, "1.000...01"은 1.0으로 반올림
+# 되며, "0.0001e-400"은 0.0으로 언더플로해 0주 건너뜀이 된다.
+# 0주 건너뜀은 정확히 0인 값에만 허용한다.
+_QTY_TEXT_RE = re.compile(
+    r"^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?$")
+_QTY_MAX = 10 ** 15
+
+
+def _parse_holding_qty(raw) -> int:
+    """보유 수량을 정확한 정수로 파싱한다. 실패하면 ValueError."""
+    if isinstance(raw, bool):
+        raise ValueError(f"bool 수량: {raw!r}")
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise ValueError(f"정수가 아닌 수량: {raw!r}")
+        value = int(raw)
+    elif isinstance(raw, Decimal):
+        if not raw.is_finite() or raw != raw.to_integral_value():
+            raise ValueError(f"정수가 아닌 수량: {raw!r}")
+        if raw and raw.adjusted() > 15:
+            raise ValueError(f"수량이 너무 큼: {raw!r}")
+        value = int(raw)
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if len(text) > 64 or not _QTY_TEXT_RE.match(text):
+            raise ValueError(f"수량 문자열 형식 오류: {raw!r}")
+        try:
+            parsed = Decimal(text.replace(",", ""))
+        except (InvalidOperation, ValueError, OverflowError):
+            raise ValueError(f"수량 문자열 파싱 실패: {raw!r}")
+        if parsed and parsed.adjusted() > 15:
+            raise ValueError(f"수량이 너무 큼: {raw!r}")
+        if parsed != parsed.to_integral_value():
+            raise ValueError(f"정수가 아닌 수량: {raw!r}")
+        value = int(parsed)
+    else:
+        raise ValueError(f"수량 자료형 오류: {raw!r}")
+    if abs(value) > _QTY_MAX:
+        raise ValueError(f"수량이 너무 큼: {raw!r}")
+    return value
+
+
+def _validate_holdings(holdings) -> list[dict]:
+    """보유 목록 검증·정규화(복사본 반환, 호출자 dict 불변).
+
+    조회 실패를 빈 목록으로 뭉개지 않는다: None/문자열/dict 반환,
+    코드 없음, 중복 행, 음수·비유한 수량은 전부 중단한다.
+    중복 행을 그대로 두면 같은 보유를 두 번 파는 주문이 나간다.
+    A 접두사 코드는 정규화해야 점수 조회와 의무 매도가 닿는다.
+    예외는 수량 0 행 하나뿐이다: 전량 매도 뒤 남은 0주 행이
+    잔고에 섞여 오면 그 행 하나 때문에 의무 매도를 포함한
+    전체가 중단되므로, 중복 검사 전에 경고만 남기고 건너뛴다
+    (클로드 검수 H1 예방). 음수·NaN은 여전히 중단이다.
+    """
+    if isinstance(holdings, (str, bytes, dict)) or holdings is None:
+        raise RuntimeError(
+            f"보유 목록 형식이 아닙니다(fail-closed): "
+            f"{type(holdings).__name__}")
+    out, seen = [], set()
+    for h in holdings:
+        if not isinstance(h, dict):
+            raise RuntimeError("보유 행 형식이 깨졌습니다(fail-closed)")
+        code = _valid_code(h.get("stock_code"))
+        if not code:
+            raise RuntimeError("보유 행에 종목코드가 없습니다(fail-closed)")
+        raw_qty = h.get("qty")
+        try:
+            qty = _parse_holding_qty(raw_qty)
+        except ValueError:
+            raise RuntimeError(
+                f"보유 수량이 양의 정수가 아닙니다(fail-closed): "
+                f"{code} {raw_qty!r}")
+        if qty == 0:
+            print(f"경고: 보유 수량 0 행 건너뜀: {code}",
+                  file=sys.stderr)
+            continue
+        if qty < 0:
+            raise RuntimeError(
+                f"보유 수량이 양의 정수가 아닙니다(fail-closed): "
+                f"{code} {raw_qty!r}")
+        if code in seen:
+            raise RuntimeError(f"보유 종목 중복 행(fail-closed): {code}")
+        seen.add(code)
+        entry = dict(h)
+        entry["stock_code"] = code
+        entry["qty"] = qty
+        for key in ("profit_rate_pct", "eval_amount", "purchase_price",
+                    "tradeable_qty"):
+            if key in entry:
+                entry[key] = _parse_optional_number(entry[key])
+        out.append(entry)
+    return out
+
+
+def _valid_intent_id(value) -> bool:
+    """intent_id로 쓸 수 있는 값인가(비어 있지 않은 문자열만).
+
+    order_ledger 헬퍼(is_order_intent·outcome_intent_ids·
+    intent_by_id)는 bool(intent_id)만 보므로 공백 문자열 " "도
+    유효한 ID로 취급돼 서로 다른 의도가 한 ID로 충돌한다
+    (챗지피티 검수 N2, 로컬 전수 확인). daily_run 경계에서
+    먼저 걸러 헬퍼에는 멀쩡한 ID만 넘긴다.
+    """
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _order_record_verdict(record: dict):
+    """주문 기록 하나의 접수 판정: accepted/unknown/no_order/None.
+
+    - accepted: 접수 성공 신호(order_accepted/ordered/sold True,
+      accepted_unconfirmed, 대조 accepted).
+    - unknown: 제출됐으나 접수 불명(원장 필드 기준), 의도 기록,
+      sell_error, 서로 모순되는 단계 표기.
+    - no_order: 확정 거절(주문번호 없는 order_accepted False,
+      rejected 단계) 또는 미제출(order_submitted False,
+      not_submitted 단계, 주문번호 없는 대조
+      rejected/not_submitted)만.
+      주문번호가 있는 거절·미제출 기록은 오분류 의심이라
+      unknown이다(챗지피티 재검수 M6 명시 방어: 원장 헬퍼
+      needs_reconciliation은 제출 True+거절+주문번호만 잡으므로,
+      제출·접수 필드가 누락·False인 rejected 단계 기록이
+      no_order로 새지 않게 여기서 직접 막는다). 대조 기록도
+      같다(M7): 대조 기록 생성기가 없어 수동 기록이며
+      주문번호를 참고용으로 넣는 설계가 없으므로, 거절·미제출
+      대조에 주문번호가 있으면 unknown이다. 접수 확인 대조의
+      주문번호는 모순이 아니다.
+    - None: 주문 증거가 아닌 기록(계획·dry-run·감시 등).
+    접수 신호와 거절 신호가 같이 있으면 accepted로 본다.
+    """
+    if record.get("record_type") == "reconciliation":
+        outcome = record.get("reconciliation_outcome")
+        if outcome == "accepted":
+            return "accepted"
+        if outcome in ("rejected", "not_submitted") \
+                and record.get("ord_no"):
+            # M7: 주문번호는 접수 증거라 거절·미제출 확정과
+            # 양립할 수 없다.
+            return "unknown"
+        if outcome in ("rejected", "not_submitted") \
+                and record.get("reconciliation_resolved") is True:
+            return "no_order"
+        if record.get("reconciliation_resolved") is True:
+            return "unknown"
+        return None
+    if record.get("order_accepted") is True \
+            or record.get("ordered") is True \
+            or record.get("sold") is True \
+            or record.get("ledger_stage") == "accepted_unconfirmed":
+        return "accepted"
+    stage = record.get("ledger_stage")
+    if record.get("ord_no") and (
+            record.get("order_accepted") is False
+            or record.get("order_submitted") is False
+            or stage in ("rejected", "not_submitted")
+            or record.get("fill_status") in ("rejected",
+                                             "not_submitted")):
+        # M6: 주문번호가 있으면 거절·미제출로 확정할 수 없다.
+        return "unknown"
+    if needs_reconciliation(record) \
+            or stage in ("submission_unknown", "intent_persisted") \
+            or record.get("sell_status") == "sell_error" \
+            or (record.get("order_submitted") is True
+                and record.get("order_accepted") is not False) \
+            or (stage == "not_submitted"
+                and record.get("order_submitted") is True):
+        return "unknown"
+    if record.get("record_type") == "order_intent":
+        # 의도 기록 자체는 "제출됐을 수 있음"이다. 아래 확정
+        # 거절·미제출 표기가 같이 있을 때만 no_order로 내린다.
+        if record.get("order_submitted") is False \
+                or stage == "not_submitted" \
+                or (record.get("order_accepted") is False
+                    and not record.get("ord_no")):
+            return "no_order"
+        return "unknown"
+    if record.get("order_submitted") is False \
+            or stage == "not_submitted" \
+            or record.get("fill_status") == "not_submitted":
+        return "no_order"
+    if record.get("order_accepted") is False \
+            and not record.get("ord_no"):
+        return "no_order"
+    if stage == "rejected" or record.get("fill_status") == "rejected":
+        return "no_order"
+    return None
+
+
+def _sanitize_log_records(rows, strict_unknown_code: bool = False):
+    """로그 기록 정규화: 코드 정규화, 깨진 intent_id 분리.
+
+    intent_id가 해시 불가능한 값이면 원장 헬퍼가 크래시해 의무
+    매도까지 막힌다. 그런 의도는 접수 여부 불명으로 보고 해당
+    종목을 양쪽 보류로 돌린다(중복 거래 방지).
+    order_intent 기록의 intent_id 누락·None·빈/공백 문자열·
+    비문자열도 같은 깨진 의도다(N2): 코드가 멀쩡하면 양쪽
+    보류, 코드까지 깨졌으면 strict 호출자에서 전체 중단한다.
+    단, 확정 거절·미제출로 판정되는 기록은 주문이 없었던 것이
+    확정이라 보류·중단 없이 ID만 떼고 통과시킨다(N1).
+    일반 결과 기록(record_type이 order_intent가 아닌 기록)의
+    intent_id 누락·None·빈 문자열은 옛 형식이라 그대로 두고,
+    공백 문자열은 ID 없는 일반 기록으로 정규화한다(과거 일반
+    결과 호환 유지). 비문자열 ID는 기존대로 깨진 의도로 본다.
+    종목코드까지 깨져 있으면 보류를 걸 종목이 없어 보류가
+    조용히 사라진다. 보류 집합은 종목코드 키라 범위 불명을
+    표현할 수 없고, daily_run 밖 소비자(intraday_check)까지
+    닿는 전체 보류 표시가 없으므로, 잔고·로그 읽기 실패와
+    같은 기존 설계대로 전체 중단한다(클로드 검수 M3).
+    strict_unknown_code는 오늘 기록·계정 초기화 이후 기록만
+    읽는 호출자(today_traded_codes 등)가 켠다. 전체 이력을
+    읽는 load_position_history는 옛 계좌 기록 하나로 영구
+    중단되지 않게 끄고, 보류 판정은 strict 호출자가 맡는다.
+    반환: (정규화된 기록, 깨진 의도 종목 집합)
+    """
+    out, invalid_intent_codes = [], set()
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        rec = dict(r)
+        rec["stock_code"] = _valid_code(rec.get("stock_code")) or None
+        intent_id = rec.get("intent_id")
+        if rec.get("record_type") == "order_intent":
+            malformed_id = not _valid_intent_id(intent_id)
+            blank_id = False
+        elif isinstance(intent_id, str) and intent_id \
+                and not intent_id.strip():
+            # 일반 기록의 공백 ID는 짝짓기에 쓰지 않고 떼어 낸다.
+            malformed_id = False
+            blank_id = True
+        else:
+            malformed_id = ("intent_id" in rec
+                            and intent_id is not None
+                            and intent_id != ""
+                            and not _valid_intent_id(intent_id))
+            blank_id = False
+        if blank_id:
+            rec.pop("intent_id", None)
+        elif malformed_id:
+            if _order_record_verdict(rec) == "no_order":
+                rec.pop("intent_id", None)
+            elif not rec["stock_code"]:
+                if strict_unknown_code:
+                    raise RuntimeError(
+                        "접수 여부 불명 의도의 종목코드가 깨져 보류 "
+                        "범위를 특정할 수 없습니다(fail-closed 중단): "
+                        f"{r.get('stock_code')!r}")
+                rec.pop("intent_id", None)
+            else:
+                invalid_intent_codes.add(rec["stock_code"])
+                rec.pop("intent_id", None)
+        out.append(rec)
+    return out, invalid_intent_codes
+
+
+def _abort_unscoped_broken_code_orders(rows, paired=None,
+                                       in_scope=None) -> None:
+    """종목코드가 깨진 접수 성공·불명 기록은 전체 중단한다(N1).
+
+    짝이 있어도 마찬가지다: 의도와 결과가 모두 코드가 깨져
+    있으면 종목 단위 보류·거래 기록을 만들 수 없어 접수된
+    주문이 조용히 사라진다. 허용하는 것은 확정 거절·미제출뿐
+    이다. 의도 기록은 같은 intent_id의 확정 거절·미제출 결과
+    (방향 일치)가 있을 때만 통과하고, 불명 결과는 대조 기록이
+    rejected/not_submitted로 확정했을 때만 통과한다. 그룹 안에
+    접수 성공이 하나라도 있으면 중단한다.
+    rows는 정규화된 전체 기록, in_scope는 중단 검사 대상
+    기록의 id 집합이다(None이면 전부). 호출자가 계정 초기화
+    이후 기록만 대상으로 넘기며, 확정 판정은 대상 안의 결과
+    기록으로만 인정한다(옛 결과로 새 의도를 풀지 않는다).
+    대조 해제는 방향이 유효하고(buy/sell) 원래 기록과 일치할
+    때만 인정한다(챗지피티 재검수 H5: 반대 방향·방향 누락
+    대조가 불명 결과를 해제하면 안 된다).
+    paired는 옛 호출 호환용으로 받기만 하고 쓰지 않는다.
+    """
+    by_intent: dict[str, list[dict]] = {}
+    for r in rows:
+        if _valid_intent_id(r.get("intent_id")):
+            by_intent.setdefault(r["intent_id"], []).append(r)
+
+    def scoped(r) -> bool:
+        return in_scope is None or id(r) in in_scope
+
+    for r in rows:
+        if r.get("stock_code") or not scoped(r):
+            continue
+        verdict = _order_record_verdict(r)
+        if verdict in (None, "no_order"):
+            continue
+        # 접수 성공·불명인데 코드가 깨진 기록. 확정 거절·미제출
+        # 로 끝난 그룹인지 확인한다.
+        group = by_intent.get(r.get("intent_id"), []) \
+            if _valid_intent_id(r.get("intent_id")) else []
+        group_verdicts = [_order_record_verdict(g) for g in group]
+        if "accepted" not in group_verdicts:
+            if is_order_intent(r):
+                # 의도는 방향이 맞는 확정 거절·미제출 결과가
+                # 대상 범위 안에 있을 때만 통과한다. 대조 확정은
+                # 앞선 불명 결과를 덮지만, 일반 거절 결과와 불명
+                # 결과가 같이 있으면 충돌이라 통과시키지 않는다.
+                def _settled_by(record_type):
+                    return any(
+                        scoped(g) and not is_order_intent(g)
+                        and (g.get("record_type") == "reconciliation")
+                        == (record_type == "reconciliation")
+                        and r.get("order_side") in ("buy", "sell")
+                        and g.get("order_side") == r.get("order_side")
+                        and _order_record_verdict(g) == "no_order"
+                        for g in group)
+                unknown_outcome = any(
+                    not is_order_intent(g)
+                    and _order_record_verdict(g) == "unknown"
+                    for g in group)
+                if _settled_by("reconciliation") or (
+                        _settled_by("outcome")
+                        and not unknown_outcome):
+                    continue
+            elif verdict == "unknown":
+                # 불명 결과는 방향이 일치하는 대조 확정
+                # (rejected/not_submitted)이 있을 때만 통과한다
+                # (H5). 원래 기록 방향이 buy/sell이 아니면
+                # 방향 누락 대조와 같아도 통과시키지 않는다.
+                if any(scoped(g)
+                       and g.get("record_type") == "reconciliation"
+                       and r.get("order_side") in ("buy", "sell")
+                       and g.get("order_side") == r.get("order_side")
+                       and _order_record_verdict(g) == "no_order"
+                       for g in group):
+                    continue
+        raise RuntimeError(
+            "종목코드가 깨진 접수 성공·불명 주문 기록이 있어 보류 "
+            "범위를 특정할 수 없습니다(fail-closed 중단): "
+            f"record_type={r.get('record_type')!r} "
+            f"intent_id={r.get('intent_id')!r} 판정={verdict}")
+
+
+# 옛 이름 호환: 의미는 N1로 넓어졌다(짝 있는 접수·불명도 중단).
+_abort_unscoped_unknown_intents = _abort_unscoped_broken_code_orders
+
+
 def fetch_held_codes(client) -> set[str]:
     """잔고(kt00018)에서 보유 종목코드 집합.
 
@@ -184,16 +595,25 @@ def fetch_held_codes(client) -> set[str]:
     진행하면 이미 가진 종목을 다시 사거나 의무 매도를 놓친다.
     """
     try:
-        return client.holdings()
+        held = client.holdings()
+        if held is None:
+            raise RuntimeError("잔고 조회 결과가 None입니다")
     except Exception as e:
         raise RuntimeError(f"잔고 조회 실패로 중단: {e}") from e
+    # 반환 모양도 검증한다. 문자열/None을 그대로 돌려주면 호출자가
+    # 문자 분해하거나 보유 없음으로 오인한다.
+    try:
+        return _code_set_input(held, "보유 종목")
+    except (TypeError, ValueError) as e:
+        raise RuntimeError(f"잔고 조회 결과가 깨졌습니다: {e}") from e
 
 
-def today_traded_codes(log_dir: str | None, run_date: str):
+def today_traded_codes(log_dir: str | None, run_date: str,
+                       strict: bool = False):
     """오늘 이미 주문/매도한 종목 집합(재실행 중복 방지).
 
-    매수 ordered, 매도 sold, 그리고 응답을 못 받은 매도
-    (sell_error, 체결 여부 불확실)를 포함한다. 계정 초기화 전
+    매수 ordered, 매도 sold, 그리고 접수 여부 불명 주문
+    (원장 필드 기준, 체결 여부 불확실)을 포함한다. 계정 초기화 전
     기록은 제외한다.
     """
     bought: set[str] = set()
@@ -201,30 +621,308 @@ def today_traded_codes(log_dir: str | None, run_date: str):
     if not log_dir:
         return bought, sold
     stamp = run_date.replace("-", "")
+    rows = []
     for name in (f"decisions-{stamp}.jsonl", f"intraday-{stamp}.jsonl"):
         path = os.path.join(log_dir, name)
         if not os.path.exists(path):
             continue
         try:
-            with open(path, encoding="utf-8") as fh:
+            with open(path, encoding="utf-8", errors="replace") as fh:
                 lines = fh.readlines()
+        except FileNotFoundError:
+            continue
         except OSError:
+            if strict:
+                raise
             continue
         for line in lines:
             try:
                 r = json.loads(line)
             except ValueError:
                 continue
-            code = r.get("stock_code")
-            if not code or not after_account_epoch(
-                    r.get("run_at"), r.get("date")):
-                continue
-            if r.get("record_type") == "sell" or r.get("record_type") == "intraday":
-                if r.get("sold") or r.get("sell_status") == "sell_error":
+            if isinstance(r, dict):
+                rows.append(r)
+    rows, invalid_intent_codes = _sanitize_log_records(
+        rows, strict_unknown_code=True)
+    bought |= invalid_intent_codes
+    sold |= invalid_intent_codes
+    paired = outcome_intent_ids(rows)
+    _abort_unscoped_broken_code_orders(
+        rows, paired,
+        in_scope={id(r) for r in rows if after_account_epoch(
+            r.get("run_at"), r.get("date"))})
+    intents_map = intent_by_id(rows)
+    for r in rows:
+        code = r.get("stock_code")
+        if not code or not after_account_epoch(
+                r.get("run_at"), r.get("date")):
+            continue
+        if is_order_intent(r):
+            # 결과 기록이 짝지어지지 않은 의도는 제출됐을 수
+            # 있어 오늘 다시 거래하지 않는다. 짝이 있으면 결과
+            # 기록 쪽 판정을 따른다.
+            if r["intent_id"] not in paired:
+                if r.get("order_side") == "sell":
                     sold.add(code)
-            elif r.get("ordered"):
+                elif r.get("order_side") == "buy":
+                    bought.add(code)
+        elif r.get("record_type") in ("sell", "intraday"):
+            # 불명 매도(원장 필드 기준)도 오늘은 다시 팔지
+            # 않는다. return_msg가 있는 불명을 sell_status
+            # 조건은 놓친다(2027-01-01 감사 B').
+            if r.get("sold") is True or r.get("sell_status") == "sell_error" \
+                    or needs_reconciliation(r, "sell"):
+                sold.add(code)
+        elif is_reconciliation_resolution(r) \
+                and r.get("reconciliation_outcome") == "accepted" \
+                and (not r.get("intent_id")
+                     or (intents_map.get(r["intent_id"]) is not None
+                         and is_valid_outcome(
+                             intents_map[r["intent_id"]], r))):
+            # 대조로 접수 확인된 주문도 오늘 거래한 것이다.
+            if r.get("order_side") == "sell":
+                sold.add(code)
+            elif r.get("order_side") == "buy":
                 bought.add(code)
+        elif r.get("ordered") is True or needs_reconciliation(r, "buy"):
+            bought.add(code)
     return bought, sold
+
+
+def today_full_sold_codes(log_dir: str | None, run_date: str,
+                          strict: bool = False) -> set:
+    """오늘 전량 매도(severity3/critical)가 접수된 종목.
+
+    부분 축소 뒤 장중 severity3로 잔량을 파는 경로는 막지 않는다.
+    전량 매도가 이미 접수됐는데 장중이 같은 종목을 다시 파는 것만
+    막는다(2027-01-01 재검수 H1).
+    """
+    codes = set()
+    if not log_dir:
+        return codes
+    stamp = run_date.replace("-", "")
+    rows = []
+    for name in (f"decisions-{stamp}.jsonl", f"intraday-{stamp}.jsonl"):
+        rows.extend(_iter_jsonl_records(
+            os.path.join(log_dir, name), strict=strict))
+    rows, _invalid = _sanitize_log_records(
+        rows, strict_unknown_code=True)
+    _abort_unscoped_broken_code_orders(
+        rows, outcome_intent_ids(rows),
+        in_scope={id(r) for r in rows if after_account_epoch(
+            r.get("run_at"), r.get("date"))})
+    intents = intent_by_id(rows)
+    for r in rows:
+        reason = r.get("reason_code") or (
+            intents.get(r.get("intent_id")) or {}).get("reason_code")
+        accepted = r.get("sold") is True or (
+            is_reconciliation_resolution(r)
+            and r.get("order_side") == "sell"
+            and r.get("reconciliation_outcome") == "accepted"
+            and (not r.get("intent_id")
+                 or (intents.get(r["intent_id"]) is not None
+                     and is_valid_outcome(
+                         intents[r["intent_id"]], r))))
+        if (accepted
+                and reason in ("sell_severity3", "sell_critical")
+                and after_account_epoch(r.get("run_at"),
+                                        r.get("date"))):
+            codes.add(r.get("stock_code"))
+    codes.discard(None)
+    return codes
+
+
+def _iter_jsonl_records(path: str, strict: bool = False):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+    except FileNotFoundError:
+        return
+    except OSError:
+        if strict:
+            raise
+        return
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(record, dict):
+            yield record
+
+
+def _is_new_buy_evidence(record: dict, run_date: str) -> bool:
+    """기록이 오늘 신규 매수 쿼터를 이미 쓴 증거인지.
+
+    계획됨(planned)·주문 접수(ordered/order_accepted)·접수 여부
+    불명(order_submitted이지만 응답 없음)은 모두 점유로 센다.
+    확인형 분할 2차(tranche=2)는 신규가 아니다. dry-run 판단과
+    매도 기록은 세지 않는다.
+    """
+    if record.get("record_type") in ("sell", "candidate_queue",
+                                     "candidate_watch", "watch_panel",
+                                     "candidate_funnel", "shadow"):
+        return False
+    if record.get("order_side") == "sell" or record.get("sold") is True:
+        return False
+    tranche = record.get("tranche")
+    if tranche == 2 and str(record.get("first_date") or "")[:10] != run_date:
+        return False
+    return bool(record.get("ordered")
+                or record.get("order_accepted")
+                or record.get("order_submitted")
+                or record.get("order_status") == "planned")
+
+
+def today_new_selection_usage(log_dir: str | None, run_date: str,
+                              sold_codes: set[str] | None = None) -> dict:
+    """오늘 이미 계획·주문한 신규 종목 합집합(누적 상한 차감 입력).
+
+    출처는 기존 계획 파일 1차 항목, 판단 로그의 planned/주문
+    기록, 장중 로그의 주문 기록이다. 어느 한쪽이 지워져도 다른
+    쪽이 남도록 합집합으로 세고 종목당 한 번만 센다. 출처
+    귀속은 최초 기록을 고정한다: 판단 로그(선택 시점) -> 계획
+    파일(candidate_source 저장분) -> 장중 로그 순으로 처음 본
+    매수 출처를 쓴다. 옛 계획처럼 출처가 없으면 미상으로 남아
+    깔때기가 두 출처 모두에서 차감한다(fail-closed).
+    당일 매도한 종목도 쿼터 사용량은 복원되지 않지만, 자리는
+    비므로 occupies_seat=False로 표시한다.
+    계정 초기화 전 기록·계획은 제외한다. 생성 시각이 없는
+    계획은 초기화 이후인지 증명할 수 없어 보수적으로 센다.
+    이 함수는 매도 판단 전에 호출되므로 깨진 로그 값으로
+    크래시하면 의무 매도가 막힌다(클로드 검수 M4).
+    normalize_stock_code(list)는 크래시하지 않고 문자열화한
+    가짜 코드를 만들 뿐이라, 코드 검증은 _valid_code로 하고
+    코드가 깨진 사용 증거는 건마다 출처 미상 자리 표시를 따로
+    만들어 세어 쿼터가 복원되지 않게 한다(챗지피티 검수 N5:
+    복수 증거를 1건으로 뭉개면 그만큼 쿼터·자리가 되살아난다.
+    같은 종목의 중복 증거인지 코드가 깨져 구분할 수 없으므로
+    건별 집계가 보수적이며, 기존 출처 미상 차감 설계와 같은
+    방향이라 신규 선택 전면 차단 대신 이쪽을 택했다).
+    selected/items/계획 자체가 목록·dict가 아닌 경우도
+    크래시 없이 건너뛴다.
+    """
+    sold = {_valid_code(c) for c in (sold_codes or set())} - {""}
+    source_by_code: dict[str, str] = {}
+    evidence: dict[str, list[str]] = {}
+
+    def note_source(code: str, source) -> None:
+        if code and source in BUY_SOURCES \
+                and code not in source_by_code:
+            source_by_code[code] = source
+
+    def note_evidence(code: str, label: str) -> None:
+        if code and label not in evidence.setdefault(code, []):
+            evidence[code].append(label)
+
+    raw_plan = load_plan(log_dir, run_date) if log_dir else None
+    plan = raw_plan if isinstance(raw_plan, dict) else None
+    plan_before_epoch = bool(
+        plan and plan.get("created_at")
+        and not after_account_epoch(plan.get("created_at"), None))
+    plan_items = []
+    if plan and not plan_before_epoch \
+            and str(plan.get("plan_date") or run_date)[:10] == run_date:
+        items = plan.get("items")
+        plan_items = [i for i in items if isinstance(i, dict)] \
+            if isinstance(items, (list, tuple)) else []
+
+    stamp = run_date.replace("-", "")
+    decision_records = list(_iter_jsonl_records(
+        os.path.join(log_dir, f"decisions-{stamp}.jsonl"))) \
+        if log_dir else []
+    intraday_records = list(_iter_jsonl_records(
+        os.path.join(log_dir, f"intraday-{stamp}.jsonl"))) \
+        if log_dir else []
+
+    # 출처 귀속(최초 고정): 선택 시점 기록인 판단 로그가 먼저다.
+    for r in decision_records:
+        if not after_account_epoch(r.get("run_at"), r.get("date")):
+            continue
+        code = _valid_code(r.get("stock_code"))
+        if r.get("record_type") == "candidate_funnel":
+            selected = r.get("selected")
+            for item in selected if isinstance(
+                    selected, (list, tuple)) else []:
+                if isinstance(item, dict):
+                    note_source(_valid_code(item.get("stock_code")),
+                                item.get("candidate_source"))
+        elif r.get("record_type") in (None, "decision",
+                                      "candidate_queue"):
+            if r.get("record_type") != "candidate_queue" \
+                    or r.get("selected"):
+                note_source(code, r.get("candidate_source"))
+    for item in plan_items:
+        note_source(_valid_code(item.get("stock_code")),
+                    item.get("candidate_source"))
+    for r in intraday_records:
+        if after_account_epoch(r.get("run_at"), r.get("date")):
+            note_source(_valid_code(r.get("stock_code")),
+                        r.get("candidate_source"))
+
+    # 사용 증거 합집합. 코드가 깨진 증거는 건마다 다른 출처
+    # 미상 자리 표시로 세어 쿼터·자리가 복원되지 않게 한다
+    # (M4·N5). 자리 표시는 정규화(normalize_stock_code)를
+    # 거쳐도 그대로 남는 대문자 형태로 둔다.
+    broken_evidence_count = 0
+
+    def broken_placeholder() -> str:
+        nonlocal broken_evidence_count
+        broken_evidence_count += 1
+        return f"__BROKEN_STOCK_CODE_{broken_evidence_count}__"
+
+    for item in plan_items:
+        tranche = item.get("tranche")
+        if tranche == 2 and str(
+                item.get("first_date") or "")[:10] != run_date:
+            continue
+        code = _valid_code(item.get("stock_code")) \
+            or broken_placeholder()
+        # pending/ordering/accepted/skipped 등 상태와 무관하게
+        # 오늘 계획에 들어간 1차 종목은 쿼터를 쓴 것으로 센다.
+        note_evidence(code, f"plan:{item.get('status') or 'unknown'}")
+    for label, records in (("decisions", decision_records),
+                           ("intraday", intraday_records)):
+        for r in records:
+            if not after_account_epoch(r.get("run_at"), r.get("date")):
+                continue
+            if _is_new_buy_evidence(r, run_date):
+                note_evidence(
+                    _valid_code(r.get("stock_code"))
+                    or broken_placeholder(),
+                    label)
+
+    selections = [{
+        "stock_code": code,
+        "candidate_source": source_by_code.get(code),
+        "occupies_seat": code not in sold,
+        "evidence": labels,
+    } for code, labels in evidence.items() if code]
+    normalized = normalize_prior_new_selections(selections)
+    evidence_by_code = {s["stock_code"]: s["evidence"]
+                        for s in selections}
+    for entry in normalized:
+        entry["evidence"] = evidence_by_code.get(entry["stock_code"], [])
+    by_source = {source: 0 for source in BUY_SOURCES}
+    unknown = 0
+    for entry in normalized:
+        if entry["candidate_source"] in by_source:
+            by_source[entry["candidate_source"]] += 1
+        else:
+            unknown += 1
+    return {
+        "selections": normalized,
+        "codes": {e["stock_code"] for e in normalized},
+        "source_by_code": {e["stock_code"]: e["candidate_source"]
+                           for e in normalized},
+        "count": len(normalized),
+        "by_source": by_source,
+        "unknown_source_count": unknown,
+        "broken_evidence_count": broken_evidence_count,
+        "plan_present": raw_plan is not None,
+        "plan_before_epoch": plan_before_epoch,
+        "plan_checksum_valid": bool(plan and verify_plan(plan)),
+    }
 
 
 def _price(client, code: str) -> int:
@@ -288,13 +986,23 @@ def load_position_history(log_dir: str | None, run_date: str):
     reentry_bans: dict[str, str] = {}
     if not log_dir or not os.path.isdir(log_dir):
         return purchase_dates, reentry_bans
+    # 대조 기록에 사유가 없어도 원래 의도가 severity3면 승계한다.
+    _intents = {}
+    for _name in sorted(os.listdir(log_dir)):
+        if (_name.startswith("decisions-")
+                or _name.startswith("intraday-")) \
+                and _name.endswith(".jsonl"):
+            _recs, _inv = _sanitize_log_records(list(_iter_jsonl_records(
+                os.path.join(log_dir, _name))))
+            _intents.update(intent_by_id(_recs))
     for name in sorted(os.listdir(log_dir)):
         if not ((name.startswith("decisions-")
                  or name.startswith("intraday-"))
                 and name.endswith(".jsonl")):
             continue
         try:
-            with open(os.path.join(log_dir, name), encoding="utf-8") as f:
+            with open(os.path.join(log_dir, name), encoding="utf-8",
+                     errors="replace") as f:
                 lines = f.readlines()
         except OSError:
             continue
@@ -303,6 +1011,9 @@ def load_position_history(log_dir: str | None, run_date: str):
                 r = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(r, dict):
+                continue
+            r = _sanitize_log_records([r])[0][0]
             code = r.get("stock_code")
             rdate = str(r.get("date") or "")
             if not code or not rdate or rdate > run_date:
@@ -313,9 +1024,23 @@ def load_position_history(log_dir: str | None, run_date: str):
                     and r.get("ordered"):
                 if code not in purchase_dates or rdate < purchase_dates[code]:
                     purchase_dates[code] = rdate
-            if r.get("record_type") in ("sell", "intraday") \
-                    and r.get("reason_code") == "sell_severity3" \
-                    and r.get("sold"):
+            if ((r.get("record_type") in ("sell", "intraday")
+                    and r.get("reason_code") == "sell_severity3"
+                    and r.get("sold"))
+                    or (r.get("record_type") == "reconciliation"
+                        and r.get("order_side") == "sell"
+                        and r.get("reconciliation_resolved") is True
+                        and r.get("reconciliation_outcome") == "accepted"
+                        and (not r.get("intent_id")
+                             or (_intents.get(r["intent_id"]) is not None
+                                 and is_valid_outcome(
+                                     _intents[r["intent_id"]], r)))
+                        and (r.get("reason_code") == "sell_severity3"
+                             or str(r.get("trigger_key") or "")
+                             .startswith("sev3:")
+                             or (_intents.get(r.get("intent_id")) or {})
+                             .get("reason_code")
+                             == "sell_severity3"))):
                 ban = r.get("reentry_ban_until")
                 if not ban:
                     try:
@@ -328,6 +1053,99 @@ def load_position_history(log_dir: str | None, run_date: str):
                         reentry_bans[code] = ban
     return purchase_dates, reentry_bans
 
+
+
+def load_reconciliation_holds(log_dir: str | None, run_date: str,
+                              strict: bool = False):
+    """대조 전까지 보류할 종목 집합 (매수 보류, 매도 보류).
+
+    불명 매수와 불명 severity3 매도는 대조 전까지 신규 매수·
+    재계획을 보류한다(재진입 금지 누락을 메우는 장치, 감사 B').
+    불명 매도는 같은 종목을 다시 팔아 목표를 넘기지 않도록
+    매도도 보류한다. 해제는 잔고 자동 대조가 아니라
+    reconciliation 기록으로만 한다. 계정 초기화 전 기록 제외.
+    """
+    buy_hold_from_buy: set[str] = set()
+    buy_hold_from_sev3_sell: set[str] = set()
+    sell_hold: set[str] = set()
+    if not log_dir or not os.path.isdir(log_dir):
+        return set(), sell_hold
+    records = []
+    for name in sorted(os.listdir(log_dir)):
+        if not ((name.startswith("decisions-")
+                 or name.startswith("intraday-"))
+                and name.endswith(".jsonl")):
+            continue
+        for idx, r in enumerate(_iter_jsonl_records(
+                os.path.join(log_dir, name), strict=strict)):
+            rdate = str(r.get("date") or "")
+            if rdate and rdate > run_date:
+                continue
+            if not after_account_epoch(r.get("run_at"), rdate or None):
+                continue
+            records.append((rdate, str(r.get("run_at") or ""), name, idx, r))
+    _sanitized, invalid_intent_codes = _sanitize_log_records(
+        [r for *_x, r in records], strict_unknown_code=True)
+    records = [(d, t, n, i, _sanitized[k])
+               for k, (d, t, n, i, _r) in enumerate(records)]
+    buy_hold_from_buy |= invalid_intent_codes
+    sell_hold |= invalid_intent_codes
+    paired = outcome_intent_ids([r for *_x, r in records])
+    _abort_unscoped_broken_code_orders(
+        [r for *_x, r in records], paired)
+    intents_map = intent_by_id([r for *_x, r in records])
+    # 짝 없는 의도에서 온 보류는 ID가 맞는 대조로만 풀린다.
+    # 다른 ID·ID 없는 대조가 종목 단위로 지우지 못하게 분리한다
+    # (재검수 H5). 충돌 결과가 있는 의도는 paired에 없어 남는다.
+    intent_hold_by_id: dict = {}
+    for _d, _t, _n, _i, r in sorted(records):
+        code = r.get("stock_code")
+        if not code:
+            continue
+        if is_order_intent(r):
+            if r["intent_id"] in paired:
+                continue  # 결과 기록 쪽 판정을 따른다
+            intent_hold_by_id[r["intent_id"]] = (
+                code, r.get("order_side"), r.get("reason_code"))
+            continue
+        if is_reconciliation_resolution(r):
+            # 쪽별로만 해제한다(교차 해제 방지). intent_id가 있는
+            # 대조는 그 의도가 검증된 짝일 때만 유효하고, ID 없는
+            # 대조는 의도 보류를 지우지 못한다.
+            rid = r.get("intent_id")
+            if rid:
+                intent = intents_map.get(rid)
+                if (rid not in paired or intent is None
+                        or not is_valid_outcome(intent, r)):
+                    continue
+                intent_hold_by_id.pop(rid, None)
+            # ID 없는 대조는 ID 없는 구형 기록의 보류만 푼다.
+            # intent_id가 있는 주문은 ID 단위로만 풀린다(H8).
+            if r.get("order_side") == "buy":
+                buy_hold_from_buy.discard(code)
+            elif r.get("order_side") == "sell":
+                sell_hold.discard(code)
+                buy_hold_from_sev3_sell.discard(code)
+            continue
+        if needs_reconciliation(r, "buy") or \
+                needs_reconciliation(r, "sell"):
+            if r.get("intent_id"):
+                intent_hold_by_id[r["intent_id"]] = (
+                    code, r.get("order_side"), r.get("reason_code"))
+            elif needs_reconciliation(r, "buy"):
+                buy_hold_from_buy.add(code)
+            else:
+                sell_hold.add(code)
+                if r.get("reason_code") == "sell_severity3":
+                    buy_hold_from_sev3_sell.add(code)
+    intent_buy_hold = {c for c, side, reason
+                       in intent_hold_by_id.values()
+                       if side == "buy" or reason == "sell_severity3"}
+    intent_sell_hold = {c for c, side, _r
+                        in intent_hold_by_id.values()
+                        if side == "sell"}
+    return (buy_hold_from_buy | buy_hold_from_sev3_sell
+            | intent_buy_hold), sell_hold | intent_sell_hold
 
 
 def load_quality_history(log_dir: str | None, run_date: str) -> dict:
@@ -344,7 +1162,8 @@ def load_quality_history(log_dir: str | None, run_date: str) -> dict:
         if not (name.startswith("decisions-") and name.endswith(".jsonl")):
             continue
         try:
-            with open(os.path.join(log_dir, name), encoding="utf-8") as f:
+            with open(os.path.join(log_dir, name), encoding="utf-8",
+                     errors="replace") as f:
                 lines = f.readlines()
         except OSError:
             continue
@@ -353,7 +1172,9 @@ def load_quality_history(log_dir: str | None, run_date: str) -> dict:
                 r = json.loads(line)
             except ValueError:
                 continue
-            code = r.get("stock_code")
+            if not isinstance(r, dict):
+                continue
+            code = _valid_code(r.get("stock_code"))
             rdate = str(r.get("date") or "")
             if not code or not rdate or rdate > run_date:
                 continue
@@ -362,11 +1183,10 @@ def load_quality_history(log_dir: str | None, run_date: str) -> dict:
             q = r.get("candidate_quality_score")
             if q is None:
                 q = r.get("quality_score")
-            if q is not None and r.get("record_type") in (None, "decision"):
-                try:
-                    quality[code] = float(q)
-                except (TypeError, ValueError):
-                    pass
+            # NaN/inf/bool 품질은 기록에 NaN을 남기고 배분을 흔든다.
+            if _is_finite_number(q) \
+                    and r.get("record_type") in (None, "decision"):
+                quality[code] = float(q)
     return quality
 
 
@@ -403,7 +1223,7 @@ def today_ordered_amount(log_dir: str | None, run_date: str) -> int:
         if not os.path.exists(path):
             continue
         try:
-            with open(path, encoding="utf-8") as fh:
+            with open(path, encoding="utf-8", errors="replace") as fh:
                 lines = fh.readlines()
         except OSError:
             continue
@@ -412,16 +1232,32 @@ def today_ordered_amount(log_dir: str | None, run_date: str) -> int:
                 r = json.loads(line)
             except ValueError:
                 continue
-            if not r.get("ordered") or r.get("record_type") == "sell":
+            if not isinstance(r, dict) or r.get("record_type") == "sell":
+                continue
+            # 불명 매수도 현금이 쓰였을 수 있어 차감한다(감사 E').
+            if r.get("ordered") is not True \
+                    and not needs_reconciliation(r, "buy"):
                 continue
             if not after_account_epoch(r.get("run_at"), r.get("date")):
                 continue  # 옛 계좌 주문분이 새 계좌 현금을 깎지 않게
             qty, price = r.get("order_qty"), r.get("current_price")
-            if qty and price:
-                total += int(qty) * int(price)
+            amount = None
+            if _is_finite_number(qty) and _is_finite_number(price) \
+                    and qty > 0 and price != 0:
+                # 키움 현재가는 하락 시 음수 표기라 절댓값이 금액이다.
+                amount = int(qty) * abs(int(price))
             else:
-                total += int(r.get("order_amount_krw")
-                             or r.get("planned_amount_krw") or 0)
+                for key in ("order_amount_krw", "planned_amount_krw"):
+                    v = r.get(key)
+                    if _is_finite_number(v) and v > 0:
+                        amount = int(v)
+                        break
+            if amount is None:
+                # 주문했는데 금액을 모르면 현금이 다 쓰인 것으로 본다.
+                # 음수/NaN/문자열 금액으로 차감이 음수가 되거나
+                # 크래시해 계획·로그가 끊기는 것을 막는다.
+                amount = DEFAULT_CAPITAL
+            total += amount
     return total
 
 
@@ -436,11 +1272,170 @@ def allocatable_cash(capital: int, cash: dict | None,
     반영돼 있어 today_ordered를 다시 빼지 않는다. 조회가 없으면
     (테스트/진단) 원금에서 오늘 주문분을 뺀다.
     """
+    ordered = today_ordered if _is_finite_number(today_ordered) else 0
+    ordered = max(0, int(ordered))
     if injected_cash is not None:
-        return max(0, int(injected_cash) - today_ordered)
+        if not _is_finite_number(injected_cash):
+            return 0
+        return max(0, int(injected_cash) - ordered)
     if cash is not None:
         return allocatable_cash_from_detail(cash)
-    return max(0, capital - today_ordered)
+    if not _is_finite_number(capital):
+        return 0
+    return max(0, int(capital) - ordered)
+
+
+def _attach_candidate_sources(items: list[dict], records: list[dict],
+                              source_by_code: dict | None = None) -> None:
+    """계획 항목에 candidate_source를 저장한다(출처별 누적 복원용).
+
+    우선순위는 최초 귀속(source_by_code: 판단 로그 -> 기존 계획)
+    > 항목에 이미 저장된 출처 > 이번 실행 판단 기록이다. 분할
+    2차는 매수 출처를 모르면 staged_confirmation으로 표시한다.
+    execution_window 체크섬 필드에 candidate_source가 없어
+    저장해도 계획 무결성 검증은 깨지지 않는다. 출처 변조는
+    판단 로그의 최초 귀속이 우선하므로 쿼터 계산에 닿지 않는다.
+    """
+    record_source = {}
+    for r in records or []:
+        if r.get("record_type") in (None, "decision"):
+            code = normalize_stock_code(r.get("stock_code"))
+            if code and r.get("candidate_source"):
+                record_source.setdefault(code, r["candidate_source"])
+    for item in items or []:
+        code = normalize_stock_code(item.get("stock_code"))
+        item["stock_code"] = code
+        source = (source_by_code or {}).get(code)
+        if source not in BUY_SOURCES:
+            source = item.get("candidate_source")
+        if source not in BUY_SOURCES:
+            source = record_source.get(code)
+        if source not in BUY_SOURCES and item.get("tranche") == 2:
+            source = SOURCE_STAGED
+        if source not in BUY_SOURCES and source != SOURCE_STAGED:
+            source = None
+        item["candidate_source"] = source
+        item["candidate_sources"] = [source] if source else []
+
+
+def _trim_new_plan_items(new_items: list[dict], prior_selections,
+                         held_codes: set[str] | None = None,
+                         reserved_codes: set[str] | None = None,
+                         run_date: str | None = None):
+    """계획 저장 직전 하루 누적 상한 재검사(잠금 안에서 호출).
+
+    선택 시점 차감 뒤 동시 실행·장중 주문으로 사용량이 늘었을 수
+    있어, 새 1차 항목을 기존 사용량에 합산해 하루 6·출처당 3·
+    보유 자리 20을 넘는 항목을 잘라낸다. 출처 미상은 두 출처
+    모두에서 차감한다. 분할 2차는 신규가 아니라 자르지 않는다.
+    반환: (남긴 항목, 잘린 항목[{stock_code, reason}]).
+    """
+    prior = normalize_prior_new_selections(prior_selections)
+    prior_codes = {e["stock_code"] for e in prior}
+    taken = {source: 0 for source in BUY_SOURCES}
+    for entry in prior:
+        if entry["candidate_source"] in taken:
+            taken[entry["candidate_source"]] += 1
+        else:
+            for source in BUY_SOURCES:
+                taken[source] += 1
+    total = len(prior)
+    seat_occupied = {normalize_stock_code(c)
+                     for c in (held_codes or set())}
+    seat_occupied |= {normalize_stock_code(c)
+                      for c in (reserved_codes or set())}
+    seat_occupied |= {e["stock_code"] for e in prior
+                      if e["occupies_seat"]}
+    seat_occupied.discard("")
+    kept: list[dict] = []
+    dropped: list[dict] = []
+    for item in new_items or []:
+        code = normalize_stock_code(item.get("stock_code"))
+        item["stock_code"] = code
+        if item.get("tranche") == 2 and str(
+                item.get("first_date") or "")[:10] != (run_date or ""):
+            kept.append(item)
+            continue
+        source = item.get("candidate_source")
+        if source not in BUY_SOURCES:
+            source = None
+        if code in prior_codes:
+            dropped.append({"stock_code": code,
+                            "reason": "오늘 기존 계획·주문과 중복"})
+            continue
+        if total >= MAX_NEW_PER_DAY:
+            dropped.append({"stock_code": code,
+                            "reason": f"하루 신규 {MAX_NEW_PER_DAY}종목 "
+                                      "누적 상한 도달"})
+            continue
+        if source is not None and taken[source] >= MAX_NEW_PER_SOURCE:
+            dropped.append({"stock_code": code,
+                            "reason": f"출처당 {MAX_NEW_PER_SOURCE}종목 "
+                                      "누적 상한 도달"})
+            continue
+        if source is None and any(
+                taken[s] >= MAX_NEW_PER_SOURCE for s in BUY_SOURCES):
+            dropped.append({"stock_code": code,
+                            "reason": "출처 미상이라 출처당 누적 상한을 "
+                                      "보장할 수 없어 제외"})
+            continue
+        if code not in seat_occupied \
+                and len(seat_occupied) >= MAX_HOLDINGS:
+            dropped.append({"stock_code": code,
+                            "reason": f"최대 보유 {MAX_HOLDINGS}종목 "
+                                      "자리 없음(미체결 계획 포함)"})
+            continue
+        kept.append(item)
+        total += 1
+        if source is not None:
+            taken[source] += 1
+        else:
+            for s in BUY_SOURCES:
+                taken[s] += 1
+        seat_occupied.add(code)
+    return kept, dropped
+
+
+def _clean_staged_state(staged_state: dict):
+    """분할 상태 정규화. 반환: (정리된 dict, 신규 선택 차단 여부).
+
+    - 정규화 키 충돌(A 접두사·정수 표기 등 같은 종목이 두 키로
+      들어옴)은 어느 쪽 금액이 맞는지 알 수 없어 해당 종목을
+      자리 점유만 남긴 손상 항목으로 만들고 신규 선택을 막는다
+      (챗지피티 검수 N4). 깨진 키도 자리 범위를 알 수 없어
+      같은 방식으로 신규 선택을 막는다.
+    - 음수·비유한 remaining_amount_krw, 음수·비유한
+      target_amount_krw, dict 아닌 항목, 이미 손상으로 표시된
+      항목은 손상 분류(금액 0, 자리 점유)로 남긴다. 음수를
+      완료로 보면 자리가 풀려 신규 쿼터가 되살아난다.
+    - remaining 0원은 완료 상태로 그대로 둔다(자리 점유 아님,
+      손상 아님).
+    """
+    clean: dict[str, dict] = {}
+    block_new = False
+    invalid = {"remaining_amount_krw": 0, "staged_state_invalid": True}
+    for raw_code, state in staged_state.items():
+        code = _valid_code(raw_code)
+        if not code:
+            block_new = True
+            continue
+        if code in clean:
+            block_new = True
+            clean[code] = dict(invalid)
+            continue
+        if not isinstance(state, dict) \
+                or state.get("staged_state_invalid") is True:
+            clean[code] = dict(invalid)
+            continue
+        remaining = state.get("remaining_amount_krw")
+        target = state.get("target_amount_krw")
+        if not _is_finite_number(remaining) or remaining < 0 \
+                or ("target_amount_krw" in state
+                    and (not _is_finite_number(target) or target < 0)):
+            clean[code] = dict(invalid)
+            continue
+        clean[code] = dict(state)
+    return clean, block_new
 
 
 def run_daily(candidates: list[str] | None = None,
@@ -476,7 +1471,8 @@ def run_daily(candidates: list[str] | None = None,
               available_cash_krw: int | None = None,
               today_ordered_krw: int | None = None,
               ml_scores: dict | None = None,
-              ml_brake_enabled: bool = True) -> list[dict]:
+              ml_brake_enabled: bool = True,
+              prior_new_selections=None) -> list[dict]:
     """하루치 판단을 수행하고 기록 목록을 반환한다. log_dir가 있으면 JSONL에 추가.
 
     순서: 보유 종목 매도 판단 -> 후보 매수 판단. 매도 기록은
@@ -503,10 +1499,66 @@ def run_daily(candidates: list[str] | None = None,
     위험 감시 패널은 별도 record_type으로 남는다. candidate_*를
     주입하면 네트워크 없이 깔때기를 테스트할 수 있다.
     """
-    explicit_candidates = list(candidates) if candidates else None
+    # 자본·상한은 NaN이면 비교가 전부 거짓이라 가드를 통과한다.
+    if not _is_finite_number(capital) or capital <= 0 \
+            or not _is_finite_number(max_per_stock) \
+            or max_per_stock <= 0:
+        raise ValueError("원금·종목당 상한은 양의 유한한 숫자여야 합니다.")
+    for _name, _val in (
+            ("scores", scores), ("candidate_market", candidate_market),
+            ("candidate_disclosures", candidate_disclosures),
+            ("candidate_short_terms", candidate_short_terms),
+            ("disclosure_warnings", disclosure_warnings),
+            ("short_term_results", short_term_results),
+            ("sell_disclosures", sell_disclosures),
+            ("sell_short_terms", sell_short_terms),
+            ("purchase_dates", purchase_dates),
+            ("reentry_bans", reentry_bans),
+            ("ml_scores", ml_scores),
+            ("shadow_prices", shadow_prices),
+            ("shadow_state", shadow_state)):
+        if _val is not None and not isinstance(_val, dict):
+            raise TypeError(f"{_name}는 dict여야 합니다: "
+                            f"{type(_val).__name__}")
+    if candidate_rows is not None and not isinstance(
+            candidate_rows, (dict, list, tuple)):
+        raise TypeError("candidate_rows는 dict/목록이어야 합니다: "
+                        f"{type(candidate_rows).__name__}")
+    if (execute or plan_only) and (capital <= 0
+                                   or capital > DEFAULT_CAPITAL
+                                   or max_per_stock <= 0
+                                   or max_per_stock
+                                   > DEFAULT_MAX_PER_STOCK):
+        # CLI 가드와 같은 규칙을 함수 진입점에도 둔다. import 직접
+        # 호출이 config 단일 출처를 우회하면 안 된다(클로드 지적).
+        raise ValueError("실행 경로의 원금·종목당 상한은 config 값을 "
+                         "넘을 수 없습니다.")
+    if candidates is not None:
+        # 문자열은 문자 분해되고 중복 후보는 계획 중복이 된다.
+        explicit_candidates = []
+        _seen_c: set[str] = set()
+        if isinstance(candidates, (str, bytes, dict)):
+            raise TypeError("candidates는 종목코드 목록이어야 합니다: "
+                            f"{type(candidates).__name__}")
+        for _c in candidates:
+            _code = _valid_code(_c)
+            if not _code:
+                raise ValueError(
+                    f"candidates에 유효하지 않은 종목코드: {_c!r}")
+            if _code not in _seen_c:
+                _seen_c.add(_code)
+                explicit_candidates.append(_code)
+        explicit_candidates = explicit_candidates or None
+    else:
+        explicit_candidates = None
     run_date = run_date or date.today().isoformat()
+    if not isinstance(run_date, str):
+        raise TypeError(f"run_date는 YYYY-MM-DD 문자열이어야 합니다: "
+                        f"{run_date!r}")
+    # 날짜 형식이 깨지면 신선도·로그 파일명이 전부 어긋난다.
+    run_date = date.fromisoformat(run_date).isoformat()
     run_at = datetime.now().astimezone().isoformat(timespec="seconds")
-    held_codes = set(held_codes or set())
+    held_codes = _code_set_input(held_codes, "held_codes")
     real_run = scores is None and candidate_rows is None
     if use_funnel is None:
         use_funnel = explicit_candidates is None and (
@@ -528,6 +1580,10 @@ def run_daily(candidates: list[str] | None = None,
             "--plan-only --execute로 계획만 만들고 장중 실행 창에서 "
             "주문하세요.")
     if execute:
+        if log_dir == "":
+            raise RuntimeError(
+                "실주문에는 log_dir가 필요합니다(의도 기록·잠금 없이 "
+                "주문하지 않음).")
         if client is None:
             raise RuntimeError("--execute에는 키움 클라이언트가 필요합니다.")
         if not getattr(client, "mock", False):
@@ -535,21 +1591,55 @@ def run_daily(candidates: list[str] | None = None,
 
     # 보유 종목: 실제 실행이면 잔고에서 조회. 실패하면 전체 중단.
     # 보유를 모른 채 매수하면 중복 매수와 의무 매도 누락이 생긴다.
-    if holdings is None and real_run and client is not None:
+    if holdings is None and client is not None and (
+            real_run or ((execute or plan_only)
+                         and hasattr(client, "holdings_detail"))):
         try:
-            holdings = client.holdings_detail()
+            holdings = _validate_holdings(client.holdings_detail())
         except Exception as e:
             raise RuntimeError(f"잔고 조회 실패로 중단: {e}") from e
     already_bought_today, already_sold_today = today_traded_codes(
         log_dir, run_date)
-    holdings = holdings or []
+    # 조회 결과가 None/깨진 모양이면 보유 없음으로 속이지 않는다.
+    # 주입된 보유도 같은 검증을 거친다(중복 매도·중복 행 방지).
+    holdings = _validate_holdings(holdings) if holdings is not None else []
     held_codes |= {h["stock_code"] for h in holdings}
+    # 하루 누적 상한: 오늘 기존 계획·주문 기록에서 이미 쓴 신규
+    # 쿼터를 먼저 센다. 재실행해도 6/3/20이 리셋되지 않는다.
+    if prior_new_selections is None:
+        prior_usage = today_new_selection_usage(
+            log_dir, run_date, sold_codes=already_sold_today)
+        prior_new_selections = prior_usage["selections"]
+    else:
+        prior_new_selections = normalize_prior_new_selections(
+            prior_new_selections)
+        prior_usage = {
+            "selections": prior_new_selections,
+            "codes": {e["stock_code"] for e in prior_new_selections},
+            "source_by_code": {
+                e["stock_code"]: e["candidate_source"]
+                for e in prior_new_selections},
+            "count": len(prior_new_selections),
+            "injected": True,
+        }
+    prior_new_codes = {e["stock_code"] for e in prior_new_selections}
     if purchase_dates is None or reentry_bans is None:
         hist_purchase, hist_bans = load_position_history(log_dir, run_date)
         purchase_dates = hist_purchase if purchase_dates is None else purchase_dates
         reentry_bans = hist_bans if reentry_bans is None else reentry_bans
     quality_history = load_quality_history(log_dir, run_date)
-    banned_codes = set(reentry_bans or {})
+    purchase_dates = {_valid_code(k): v
+                      for k, v in (purchase_dates or {}).items()
+                      if _valid_code(k)}
+    reentry_bans = {_valid_code(k): v
+                    for k, v in (reentry_bans or {}).items()
+                    if _valid_code(k)}
+    banned_codes = set(reentry_bans)
+    # 불명 주문 대조 보류: 90일 재진입 금지와 다른 상태다.
+    # 대조 기록이 남기 전까지 신규 매수·재계획에서 뺀다.
+    reconciliation_buy_hold, reconciliation_sell_hold = \
+        load_reconciliation_holds(log_dir, run_date)
+    banned_codes |= reconciliation_buy_hold
     for h in holdings:
         if not h.get("purchase_date") and purchase_dates.get(h["stock_code"]):
             h["purchase_date"] = purchase_dates[h["stock_code"]]
@@ -569,12 +1659,45 @@ def run_daily(candidates: list[str] | None = None,
     ml_scores = ml_scores or {}
 
     candidate_result = None
+    staged_reserved_codes: set[str] = set()
+    staged_block_new = False
     candidate_fetch_counts: dict = {}
     candidate_error = None
     selected_by_code: dict[str, dict] = {}
     if use_funnel:
         if staged_state is None:
-            staged_state = load_staged_state(log_dir, run_date)
+            try:
+                staged_state = load_staged_state(log_dir, run_date)
+            except Exception as e:
+                # 분할 상태를 모르면 신규 매수는 막고(아래 깔때기
+                # 실패 처리) 보유 매도 판단은 계속한다.
+                staged_state = {}
+                candidate_rows = {}
+                candidate_error = f"분할 상태 조회 실패: {e}"
+                print(f"경고: {candidate_error}", file=sys.stderr)
+        if not isinstance(staged_state, dict):
+            # 조회 예외 경로와 동일하게 신규 매수를 막는다.
+            # 형식만 비우고 후보 입력을 남기면 분할 2차 대기
+            # 자리를 모른 채 신규 선택이 진행된다(검수 M2).
+            staged_state = {}
+            candidate_rows = {}
+            candidate_error = candidate_error or "분할 상태 형식이 깨짐"
+            print(f"경고: {candidate_error}", file=sys.stderr)
+        # 깨진 분할 항목은 자리 점유로만 남기고 금액은 0으로 둔다.
+        # 정규화 키 충돌·깨진 키는 신규 선택 자체를 막는다(N4).
+        staged_state, staged_block_new = _clean_staged_state(
+            staged_state)
+        if staged_block_new:
+            candidate_rows = {}
+            candidate_error = candidate_error or (
+                "분할 상태 종목코드 충돌/깨진 키로 신규 선택 차단")
+            print(f"경고: {candidate_error}", file=sys.stderr)
+        # 확인형 분할 2차 대기 종목은 신규 쿼터를 쓰지 않지만
+        # 보유 자리는 점유한다(보유에 이미 있으면 이중 계산 없음).
+        staged_reserved_codes = {
+            c for c, s in staged_state.items()
+            if s.get("remaining_amount_krw", 0) > 0
+            or s.get("staged_state_invalid")}
         if candidate_rows is None:
             try:
                 candidate_rows = fetch_candidate_rows()
@@ -587,31 +1710,44 @@ def run_daily(candidates: list[str] | None = None,
         if candidate_market is None or candidate_disclosures is None \
                 or candidate_short_terms is None:
             if real_run and client is not None and candidate_rows:
-                inputs = collect_candidate_inputs(
-                    candidate_rows, client, held_codes=held_codes,
-                    banned_codes=banned_codes,
-                    disclosure_checker=lambda codes: check_disclosures(
-                        codes, llm_warnings_path=llm_warnings_path,
-                        today=date.fromisoformat(run_date)),
-                    run_date=run_date,
-                    ml_scores=ml_scores if ml_brake_enabled else {})
-                candidate_market = inputs["market"] \
-                    if candidate_market is None else candidate_market
-                candidate_disclosures = inputs["disclosures"] \
-                    if candidate_disclosures is None else candidate_disclosures
-                candidate_short_terms = inputs["short_terms"] \
-                    if candidate_short_terms is None else candidate_short_terms
-                if liquidity_seed_codes is None:
-                    liquidity_seed_codes = inputs["liquidity_seed_codes"]
-                liquidity_ranking_failed = (
-                    liquidity_ranking_failed
-                    or inputs.get("liquidity_ranking_failed", False))
-                candidate_fetch_counts = inputs["fetch_counts"]
+                try:
+                  inputs = collect_candidate_inputs(
+                      candidate_rows, client, held_codes=held_codes,
+                      banned_codes=banned_codes,
+                      disclosure_checker=lambda codes: check_disclosures(
+                          codes, llm_warnings_path=llm_warnings_path,
+                          today=date.fromisoformat(run_date)),
+                      run_date=run_date,
+                      ml_scores=ml_scores if ml_brake_enabled else {},
+                      prior_new_selections=prior_new_selections,
+                      reserved_codes=staged_reserved_codes)
+                  candidate_market = inputs["market"] \
+                      if candidate_market is None else candidate_market
+                  candidate_disclosures = inputs["disclosures"] \
+                      if candidate_disclosures is None else candidate_disclosures
+                  candidate_short_terms = inputs["short_terms"] \
+                      if candidate_short_terms is None else candidate_short_terms
+                  if liquidity_seed_codes is None:
+                      liquidity_seed_codes = inputs["liquidity_seed_codes"]
+                  liquidity_ranking_failed = (
+                      liquidity_ranking_failed
+                      or inputs.get("liquidity_ranking_failed", False))
+                  candidate_fetch_counts = inputs["fetch_counts"]
+                except Exception as e:
+                  # 입력 수집 실패가 의무 매도를 막으면 안 된다.
+                  # 신규 후보 없이 보유 판단만 남긴다(fail-closed).
+                  candidate_error = f"후보 입력 수집 실패: {e}"
+                  print(f"경고: {candidate_error}", file=sys.stderr)
+                  candidate_rows = {}
+                  candidate_market = {}
+                  candidate_disclosures = {}
+                  candidate_short_terms = {}
             else:
                 candidate_market = candidate_market or {}
                 candidate_disclosures = candidate_disclosures or {}
                 candidate_short_terms = candidate_short_terms or {}
-        candidate_result = build_candidates(
+        try:
+            candidate_result = build_candidates(
             candidate_rows, market=candidate_market,
             disclosures=candidate_disclosures,
             short_terms=candidate_short_terms,
@@ -621,7 +1757,29 @@ def run_daily(candidates: list[str] | None = None,
             run_date=run_date,
             ml_scores=ml_scores if ml_brake_enabled else {},
             # 1주 미만 건너뛰기(N4) 예상 금액은 실제 자본금 기준이다.
-            capital_krw=capital)
+            capital_krw=capital,
+            prior_new_selections=prior_new_selections,
+            reserved_codes=staged_reserved_codes)
+        except Exception as e:
+            # 깔때기 계산 실패도 신규 매수만 막고 매도는 계속한다.
+            candidate_error = f"후보 깔때기 계산 실패: {e}"
+            print(f"경고: {candidate_error}", file=sys.stderr)
+            # 빈 입력 재호출도 같은 이유로 실패할 수 있어 최소
+            # 결과 모양을 직접 만든다(신규 선택 0).
+            candidate_result = {
+                "rule_version": "funnel_error",
+                "selected": [], "skipped": [], "queues": {},
+                "surge_watch": [], "watch_panel": [],
+                "rows_by_code": {},
+                "stage_counts": {
+                    "all_scores": 0, "safe_grey": 0, "selected": 0,
+                    "interest_surge_watch": 0,
+                    "hidden_gem": {"queue": 0},
+                    "liquidity_core": {"queue": 0},
+                },
+            }
+            candidate_disclosures = {}
+            candidate_short_terms = {}
         selected_by_code = {r["stock_code"]: r
                             for r in candidate_result["selected"]}
         staged_codes = {c for c, s in (staged_state or {}).items()
@@ -765,7 +1923,16 @@ def run_daily(candidates: list[str] | None = None,
                 "sell_error": None,
                 "ord_no": None,
             }
-            if plan["stock_code"] in already_sold_today \
+            if plan["stock_code"] in reconciliation_sell_hold \
+                    and plan["sell_qty"] > 0:
+                record["sell_qty"] = 0
+                record["sell_status"] = "reconciliation_required"
+                record["reconciliation_required"] = True
+                record["reasons"] = record["reasons"] + [
+                    "접수 여부 불명 매도가 대조 전이라 중복 매도하지 않음"]
+                record["reason"] = " / ".join(record["reasons"])
+                sold_today.add(plan["stock_code"])
+            elif plan["stock_code"] in already_sold_today \
                     and plan["sell_qty"] > 0:
                 record["sell_qty"] = 0
                 record["sell_status"] = "already_sold_today"
@@ -776,18 +1943,106 @@ def run_daily(candidates: list[str] | None = None,
             elif plan["sell_qty"] > 0:
                 sold_today.add(plan["stock_code"])
                 if execute:
+                    # 잠금 안에서 보류를 재확인하고 의도 기록을 먼저
+                    # 남긴 뒤 주문한다. 전송 뒤 죽어도 의도가 남아
+                    # 중복 매도를 막는다(intent pre-persist).
                     try:
-                        resp = client.order(plan["stock_code"],
+                        with order_submit_lock(log_dir):
+                            if unreadable_log_files(log_dir):
+                                record["sell_status"] = \
+                                    "log_unreadable"
+                                record["sell_error"] = (
+                                    "읽을 수 없는 로그가 있어 "
+                                    "주문하지 않음(fail-closed)")
+                                sell_records.append(record)
+                                continue
+                            try:
+                                _bh, sell_hold_now = \
+                                    load_reconciliation_holds(
+                                        log_dir, run_date, strict=True)
+                                _bt, sold_now = today_traded_codes(
+                                    log_dir, run_date, strict=True)
+                            except (OSError, RuntimeError) as e:
+                                # RuntimeError는 M3(종목코드 깨진 불명
+                                # 의도) 중단이다. 잠금 재확인 시점에
+                                # 생긴 기록이면 전체를 죽이지 않고
+                                # 이 종목 주문 보류로 기록한다(L-a).
+                                record["sell_status"] = "log_unreadable"
+                                record["sell_error"] = (
+                                    f"원장 읽기 실패로 주문하지 않음"
+                                    f"(fail-closed): {e}")
+                                sell_records.append(record)
+                                continue
+                            if plan["stock_code"] in sell_hold_now \
+                                    or plan["stock_code"] in sold_now:
+                                record["sell_qty"] = 0
+                                record["sell_status"] = \
+                                    "reconciliation_required"
+                                record["reconciliation_required"] = True
+                                record["reasons"] = record["reasons"] + [
+                                    "잠금 재확인에서 불명 매도/오늘 매도 "
+                                    "기록이 있어 중복 매도하지 않음"]
+                                record["reason"] = " / ".join(
+                                    record["reasons"])
+                            else:
+                                intent_id = new_intent_id()
+                                intent = {
+                                    "date": run_date, "run_at": run_at,
+                                    "stock_code": plan["stock_code"],
+                                    "corp_name": record["corp_name"],
+                                    "reason_code": plan["reason_code"],
+                                    "sell_qty": plan["sell_qty"],
+                                    "reentry_ban_until": plan.get(
+                                        "reentry_ban_until"),
+                                    **intent_fields("sell", intent_id),
+                                }
+                                if log_dir and not append_order_intent(
+                                        log_dir,
+                                        f"decisions-{run_date.replace('-', '')}.jsonl",
+                                        intent):
+                                    record["sell_status"] = \
+                                        "intent_persist_failed"
+                                    record["sell_error"] = (
+                                        "의도 기록 저장 실패로 "
+                                        "주문하지 않음(fail-closed)")
+                                else:
+                                    record["intent_id"] = intent_id
+                                    try:
+                                        resp = client.order(
+                                            plan["stock_code"],
                                             plan["sell_qty"], price=0,
                                             side="sell", dry_run=False)
-                        record.update(acceptance_fields(resp, "sell"))
-                        record["sold"] = record["order_accepted"]
-                        record["sell_status"] = resp.get(
-                            "return_msg", "unknown")
-                        record["ord_no"] = resp.get("ord_no")
-                    except Exception as e:  # 매도 실패 종목만 기록하고 계속
-                        record.update(unknown_fields("sell"))
-                        record["sell_status"] = "sell_error"
+                                        record.update(acceptance_fields(
+                                            resp, "sell"))
+                                        record["sold"] = \
+                                            record["order_accepted"] is True
+                                        record["sell_status"] = (
+                                            record.get("return_msg")
+                                            or "accepted"
+                                            if record["sold"] else
+                                            "unknown"
+                                            if record["order_accepted"]
+                                            is None else
+                                            record.get("return_msg")
+                                            or "rejected")
+                                    except Exception as e:
+                                        record.update(unknown_fields("sell"))
+                                        record["sell_status"] = "sell_error"
+                                        record["sell_error"] = str(e)
+                                    # 결과도 잠금 안에서 즉시 남긴다.
+                                    # 실행 끝 일괄 기록 전에 죽어도
+                                    # 정상 매도가 짝 없는 의도로
+                                    # 영구 보류되지 않게 한다.
+                                    if log_dir:
+                                        record["outcome_persisted"] = True
+                                        if not append_order_intent(
+                                                log_dir,
+                                                f"decisions-{run_date.replace('-', '')}.jsonl",
+                                                record):
+                                            record["outcome_persisted"] = \
+                                                False
+                    except OrderLockUnavailable as e:
+                        record["sell_status"] = "order_lock_unavailable"
                         record["sell_error"] = str(e)
             sell_records.append(record)
 
@@ -850,6 +2105,11 @@ def run_daily(candidates: list[str] | None = None,
                    and p["stock_code"] not in sold_today
                    and p["stock_code"] not in banned_codes
                    and p["stock_code"] not in already_bought_today
+                   # 오늘 이미 계획·주문한 신규 종목은 다시 배분하지
+                   # 않는다(기존 계획 보존분이 그 몫이다). 분할 2차
+                   # 대기 종목만 목표 비중 계산을 위해 남긴다.
+                   and (p["stock_code"] not in prior_new_codes
+                        or p["stock_code"] in staged_reserved_codes)
                    and p["stock_code"] not in disclosure_failed_codes]
     # 중립형(본체 실제 투자)은 위험 예산 배수 1이다. 공격형(2배)과
     # 보수형(절반)은 shadow.py가 같은 allocate 규칙에 배수 파생
@@ -865,10 +2125,15 @@ def run_daily(candidates: list[str] | None = None,
     if today_ordered_krw is None:
         today_ordered_krw = today_ordered_amount(log_dir, run_date)
     cash_detail = None
-    if available_cash_krw is None and real_run and client is not None \
-            and hasattr(client, "cash_detail"):
+    if available_cash_krw is None and client is not None \
+            and hasattr(client, "cash_detail") \
+            and (real_run or execute or plan_only):
         try:
             cash_detail = client.cash_detail()
+            if not isinstance(cash_detail, dict):
+                raise RuntimeError(
+                    "예수금 조회 결과가 dict가 아닙니다: "
+                    f"{type(cash_detail).__name__}")
         except Exception as e:
             if execute or plan_only:
                 # 현금을 모르면 주문/계획을 만들지 않는다(fail-closed).
@@ -899,6 +2164,8 @@ def run_daily(candidates: list[str] | None = None,
             _w, amt0 = apply_short_term(w0, amt0, verdict0)
         if code0 in sold_today or code0 in banned_codes \
                 or code0 in already_bought_today \
+                or (code0 in prior_new_codes
+                    and code0 not in staged_reserved_codes) \
                 or code0 in disclosure_failed_codes:
             amt0 = 0
         raw_amounts[code0] = amt0
@@ -927,7 +2194,9 @@ def run_daily(candidates: list[str] | None = None,
         candidate_source = selected_item.get("candidate_source") or (
             SOURCE_STAGED if staged_item and staged_item.get(
                 "remaining_amount_krw", 0) > 0 else
-            SOURCE_HELD if held and use_funnel else None)
+            # 오늘 이미 계획·주문한 종목은 최초 귀속 출처를 이어 쓴다.
+            prior_usage.get("source_by_code", {}).get(code) or (
+                SOURCE_HELD if held and use_funnel else None))
         disclosure_warning = (disclosure_warnings.get(code) or {}).get(
             "warning", 0)
         if blocked:
@@ -966,6 +2235,8 @@ def run_daily(candidates: list[str] | None = None,
             "candidate_queue_rank": selected_item.get("queue_rank"),
             "candidate_selection_reason": selected_item.get(
                 "selection_reason"),
+            "prior_new_today": code in prior_new_codes,
+            "prior_new_count_today": prior_usage.get("count", 0),
             **ml_fields(ml_item),
             "ml_score_error": ml_score_error,
             "disclosure_warning": disclosure_warning if not blocked else None,
@@ -995,6 +2266,7 @@ def run_daily(candidates: list[str] | None = None,
             "budget_used": alloc.get("budget_used"),
             "held": held,
             "reentry_ban_until": (reentry_bans or {}).get(code),
+            "reconciliation_required": code in reconciliation_buy_hold,
             "sell": sell_plans.get(code),
             "order_amount_krw": amount,
             "allocatable_cash_krw": allocatable,
@@ -1007,6 +2279,9 @@ def run_daily(candidates: list[str] | None = None,
                             ("skip_sold_today" if code in sold_today else
                              ("skip_already_ordered_today"
                               if code in already_bought_today else
+                              ("skip_prior_new_today"
+                               if code in prior_new_codes and not held
+                               and code not in staged_reserved_codes else
                               ("skip_disclosure_error"
                                if code in disclosure_failed_codes else
                                ("skip_reentry_ban" if code in banned_codes else
@@ -1014,7 +2289,7 @@ def run_daily(candidates: list[str] | None = None,
                               ("deferred" if verdict and verdict["decision"] == "DEFER"
                                else "excluded_short_term" if verdict
                                and verdict["decision"] == "EXCLUDE"
-                               else "dry_run")))))),
+                               else "dry_run"))))))),
             "ord_no": None,
         }
         # 매수 주문은 여기서 내지 않는다. plan_only 계획 항목을
@@ -1050,6 +2325,12 @@ def run_daily(candidates: list[str] | None = None,
                 for r in candidate_result["selected"]],
             # 1주도 못 사서 건너뛴 후보와 사유(N4)를 기록에 남긴다.
             "skipped": candidate_result.get("skipped") or [],
+            # 하루 누적 상한 차감 내역: 오늘 기존 계획·주문 합집합.
+            "prior_new_selections": prior_new_selections,
+            "prior_new_count": prior_usage.get("count", 0),
+            "prior_new_by_source": prior_usage.get("by_source"),
+            "prior_new_unknown_source_count": prior_usage.get(
+                "unknown_source_count"),
             "ordered": False,
             "reason": "전 종목 후보 깔때기 단계별 통과 수",
         }]
@@ -1146,6 +2427,14 @@ def run_daily(candidates: list[str] | None = None,
     if plan_only:
         if staged_state is None:
             staged_state = load_staged_state(log_dir, run_date)
+        if not isinstance(staged_state, dict):
+            # 깔때기 밖 경로에서도 build_plan이 깨진 분할 상태로
+            # 크래시하지 않게 한다(2차 계획만 만들지 않음).
+            staged_state = {}
+        else:
+            staged_state, _staged_block = _clean_staged_state(
+                staged_state)
+            staged_block_new = staged_block_new or _staged_block
         plan = build_plan([r for r in records
                            if r.get("record_type") == "decision"],
                           run_date, staged_state=staged_state,
@@ -1153,41 +2442,105 @@ def run_daily(candidates: list[str] | None = None,
                           allocatable_cash_krw=allocatable,
                           held_codes=held_codes,
                           capital_krw=capital)
+        if staged_block_new:
+            # 분할 상태 충돌 시 신규 1차 계획은 만들지 않는다.
+            # 멀쩡한 종목의 2차 계획은 그대로 둔다(N4).
+            plan["items"] = [i for i in plan["items"]
+                             if i.get("tranche") == 2]
+            plan["checksum"] = _checksum(
+                run_date, plan["items"],
+                cancelled_staged=plan.get("cancelled_staged"),
+                window=plan.get("window"),
+                created_at=plan.get("created_at"))
         # 재실행이 오늘 계획을 덮어써 실행 완료 항목을 pending으로
-        # 되돌리면 중복 매수가 된다. 비pending 항목은 보존하고
-        # 같은 종목의 새 항목은 버린다. 읽고-합치고-저장하는 구간
-        # 전체를 장중 실행과 같은 계획 파일 잠금 안에서 한다.
-        # 실행과 겹치면 끝날 때까지 기다렸다가 accepted를 보존하고,
-        # 끝내 잠금을 못 얻으면 덮어쓰지 않는다(fail-closed).
+        # 되돌리면 중복 매수가 된다. 기존 항목은 pending까지 전부
+        # 보존한다. 선택 단계에서 기존 종목이 제외되므로 pending을
+        # 보존하지 않으면 그 종목이 계획에서 사라진다. 읽고-합치고-
+        # 저장하는 구간 전체를 장중 실행과 같은 계획 파일 잠금
+        # 안에서 하고, 잠금 안에서 오늘 사용량을 다시 세어 하루
+        # 누적 상한(6/3/20) 초과분을 잘라낸다(동시 실행 경합 방지).
+        # 기존 계획 체크섬이 깨졌으면 덮어쓰지 않는다(fail-closed).
+        # 계정 초기화 전 계획은 실행 자체가 거부되는 죽은 계획이라
+        # 보존하지 않고 새 계획으로 교체한다.
+        _attach_candidate_sources(
+            plan["items"], records,
+            source_by_code=prior_usage.get("source_by_code"))
         plan_saved = True
+        plan_block_reason = None
+        dropped_new_items: list[dict] = []
+        if not log_dir:
+            plan["items"], dropped_new_items = _trim_new_plan_items(
+                plan["items"], prior_new_selections,
+                held_codes=held_codes,
+                reserved_codes=staged_reserved_codes,
+                run_date=run_date)
         if log_dir:
             try:
                 with plan_file_lock(log_dir, run_date, timeout=120):
                     existing_plan = load_plan(log_dir, run_date)
-                    if existing_plan:
-                        preserved = [
-                            i for i in existing_plan.get("items") or []
-                            if i.get("status") != "pending"]
-                        if preserved:
-                            preserved_codes = {
-                                i["stock_code"] for i in preserved}
-                            plan["items"] = preserved + [
-                                i for i in plan["items"]
-                                if i["stock_code"] not in preserved_codes]
-                            plan["checksum"] = _checksum(
-                                run_date, plan["items"],
-                                cancelled_staged=plan.get(
-                                    "cancelled_staged"),
-                                window=plan.get("window"),
-                                created_at=plan.get("created_at"))
-                    save_plan(log_dir, plan)
+                    existing_before_epoch = bool(
+                        existing_plan and existing_plan.get("created_at")
+                        and not after_account_epoch(
+                            existing_plan.get("created_at"), None))
+                    if existing_plan and not existing_before_epoch \
+                            and not verify_plan(existing_plan):
+                        plan_saved = False
+                        plan_block_reason = "existing_plan_checksum_invalid"
+                    else:
+                        fresh_usage = today_new_selection_usage(
+                            log_dir, run_date,
+                            sold_codes=already_sold_today)
+                        # 선택 시점 사용량과 저장 시점 사용량의 합집합.
+                        # 출처는 저장 시점 최초 귀속을 먼저 둔다.
+                        prior_for_trim = normalize_prior_new_selections(
+                            fresh_usage["selections"]
+                            + list(prior_new_selections))
+                        preserved = []
+                        if existing_plan and not existing_before_epoch:
+                            preserved = [
+                                dict(i) for i in
+                                existing_plan.get("items") or []
+                                if isinstance(i, dict)]
+                            _attach_candidate_sources(
+                                preserved, records,
+                                source_by_code=fresh_usage.get(
+                                    "source_by_code"))
+                        preserved_codes = {
+                            normalize_stock_code(i.get("stock_code"))
+                            for i in preserved}
+                        new_items = [
+                            i for i in plan["items"]
+                            if normalize_stock_code(i.get("stock_code"))
+                            not in preserved_codes]
+                        kept_new, dropped_new_items = _trim_new_plan_items(
+                            new_items, prior_for_trim,
+                            held_codes=held_codes,
+                            reserved_codes=staged_reserved_codes,
+                            run_date=run_date)
+                        plan["items"] = preserved + kept_new
+                        final_codes = {
+                            normalize_stock_code(i.get("stock_code"))
+                            for i in plan["items"]}
+                        plan["cancelled_staged"] = [
+                            c for c in plan.get("cancelled_staged") or []
+                            if normalize_stock_code(c.get("stock_code"))
+                            not in final_codes]
+                        plan["checksum"] = _checksum(
+                            run_date, plan["items"],
+                            cancelled_staged=plan.get("cancelled_staged"),
+                            window=plan.get("window"),
+                            created_at=plan.get("created_at"))
+                        save_plan(log_dir, plan)
             except PlanLockUnavailable:
                 plan_saved = False
+                plan_block_reason = "plan_lock_unavailable"
         plan_items = {i["stock_code"]: i for i in plan["items"]
                       if i.get("status") == "pending"} \
             if plan_saved else {}
         pending_codes = {i["stock_code"] for i in plan["items"]
                          if i.get("status") == "pending"}
+        dropped_by_code = {d["stock_code"]: d["reason"]
+                           for d in dropped_new_items}
         for r in records:
             item = plan_items.get(r["stock_code"]) \
                 if r.get("record_type") == "decision" else None
@@ -1195,13 +2548,24 @@ def run_daily(candidates: list[str] | None = None,
             r["tranche"] = item["tranche"] if item else None
             if item:
                 r["order_status"] = "planned"
+                if item.get("candidate_source"):
+                    r["candidate_source"] = item["candidate_source"]
+            elif r.get("record_type") == "decision" \
+                    and r["stock_code"] in dropped_by_code:
+                r["order_status"] = "skip_daily_quota_rerun"
+                r["quota_dropped_reason"] = dropped_by_code[r["stock_code"]]
+            elif staged_block_new \
+                    and r.get("record_type") == "decision" \
+                    and r.get("order_status") == "dry_run":
+                r["order_status"] = "skip_staged_state_conflict"
             elif not plan_saved \
                     and r.get("record_type") == "decision" \
                     and r["stock_code"] in pending_codes:
-                r["order_status"] = "plan_lock_unavailable"
+                r["order_status"] = plan_block_reason \
+                    or "plan_lock_unavailable"
                 if isinstance(r.get("reasons"), list):
                     r["reasons"] = r["reasons"] + [
-                        "계획 잠금을 얻지 못해 오늘 계획을 덮어쓰지 "
+                        "계획을 저장하지 못해 오늘 계획을 덮어쓰지 "
                         "않음(fail-closed)"]
 
     if shadow:
@@ -1363,8 +2727,208 @@ def run_daily(candidates: list[str] | None = None,
         path = os.path.join(log_dir, f"decisions-{run_date.replace('-', '')}.jsonl")
         with open(path, "a", encoding="utf-8") as f:
             for r in records:
+                if r.get("outcome_persisted"):
+                    continue  # 주문 직후 이미 기록됨(중복 줄 방지)
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
     return records
+
+
+def _quota_funnel_kwargs():
+    from candidates import _quota_test_inputs
+    rows, market, disclosures, short_terms, seed = _quota_test_inputs()
+    return dict(candidate_rows=rows, candidate_market=market,
+                candidate_disclosures=disclosures,
+                candidate_short_terms=short_terms,
+                liquidity_seed_codes=seed)
+
+
+def test_rerun_deducts_prior_plan_and_stores_candidate_source():
+    import tempfile
+    from collections import Counter
+    with tempfile.TemporaryDirectory() as d:
+        # 1차: 오늘 이미 2종목(출처당 1)을 쓴 상태에서 4종목만 계획.
+        first = run_daily(
+            log_dir=d, run_date="2026-12-31", plan_only=True,
+            shadow=False, prior_new_selections=[
+                {"stock_code": "900001",
+                 "candidate_source": "hidden_gem"},
+                {"stock_code": "900002",
+                 "candidate_source": "liquidity_core"}],
+            **_quota_funnel_kwargs())
+        funnel = next(r for r in first
+                      if r.get("record_type") == "candidate_funnel")
+        assert funnel["stage_counts"]["selected"] == 4, funnel
+        plan = load_plan(d, "2026-12-31")
+        assert len(plan["items"]) == 4
+        # 계획 항목에 candidate_source가 저장돼야 다음 실행이 복원한다.
+        assert all(i.get("candidate_source") in BUY_SOURCES
+                   for i in plan["items"]), plan["items"]
+        assert Counter(i["candidate_source"]
+                       for i in plan["items"]) == {
+                           "hidden_gem": 2, "liquidity_core": 2}
+        assert verify_plan(plan)
+        # 2차 재실행: 저장된 계획 4종목을 차감해 2종목(출처당 1)만
+        # 추가되고, 기존 pending은 보존돼 합계 6·출처당 3을 지킨다.
+        second = run_daily(
+            log_dir=d, run_date="2026-12-31", plan_only=True,
+            shadow=False, **_quota_funnel_kwargs())
+        funnel2 = next(r for r in second
+                       if r.get("record_type") == "candidate_funnel")
+        assert funnel2["prior_new_count"] == 4, funnel2
+        assert funnel2["stage_counts"]["selected"] == 2, funnel2
+        plan2 = load_plan(d, "2026-12-31")
+        assert len(plan2["items"]) == 6, plan2["items"]
+        assert Counter(i["candidate_source"]
+                       for i in plan2["items"]) == {
+                           "hidden_gem": 3, "liquidity_core": 3}
+        assert verify_plan(plan2)
+        # 3차 재실행: 쿼터 소진이라 신규 0, 계획은 그대로 6종목.
+        third = run_daily(
+            log_dir=d, run_date="2026-12-31", plan_only=True,
+            shadow=False, **_quota_funnel_kwargs())
+        funnel3 = next(r for r in third
+                       if r.get("record_type") == "candidate_funnel")
+        assert funnel3["prior_new_count"] == 6, funnel3
+        assert funnel3["stage_counts"]["selected"] == 0, funnel3
+        assert len(load_plan(d, "2026-12-31")["items"]) == 6
+
+
+def test_old_plan_without_candidate_source_counts_unknown():
+    import tempfile
+    from execution_window import build_plan, save_plan
+    with tempfile.TemporaryDirectory() as d:
+        # candidate_source 없는 옛 계획 1종목(출처 미상).
+        old = build_plan([{
+            "record_type": "decision", "stock_code": "900001",
+            "corp_name": "옛종목", "band": "safe", "weight_pct": 5.0,
+            "blocked": False, "decision": "PASS",
+            "order_status": "dry_run", "order_amount_krw": 500_000,
+            "held": False, "short_term": {"decision": "PASS"},
+            "disclosure_events": []}],
+            "2026-12-31", created_at="2026-12-31T09:00:00+09:00")
+        assert "candidate_source" not in old["items"][0]
+        save_plan(d, old)
+        usage = today_new_selection_usage(d, "2026-12-31")
+        assert usage["count"] == 1 and usage["unknown_source_count"] == 1
+        records = run_daily(
+            log_dir=d, run_date="2026-12-31", plan_only=True,
+            shadow=False, **_quota_funnel_kwargs())
+        funnel = next(r for r in records
+                      if r.get("record_type") == "candidate_funnel")
+        # 미상 1개가 두 출처 모두에서 차감돼 신규는 2+2=4종목.
+        assert funnel["stage_counts"]["selected"] == 4, funnel
+        plan = load_plan(d, "2026-12-31")
+        assert len(plan["items"]) == 5
+        old_item = next(i for i in plan["items"]
+                        if i["stock_code"] == "900001")
+        assert old_item["candidate_source"] is None
+        assert verify_plan(plan)
+
+
+def test_usage_union_tranche2_and_sold_seat():
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        stamp = "20261231"
+        with open(os.path.join(d, f"decisions-{stamp}.jsonl"), "w",
+                  encoding="utf-8") as f:
+            # 계획된 1차(출처 있음), 분할 2차(신규 아님), dry-run(아님)
+            for r in (
+                    {"record_type": "decision", "date": "2026-12-31",
+                     "run_at": "2026-12-31T09:00:00+09:00",
+                     "stock_code": "000001", "order_status": "planned",
+                     "tranche": 1, "candidate_source": "hidden_gem"},
+                    {"record_type": "decision", "date": "2026-12-31",
+                     "run_at": "2026-12-31T09:00:00+09:00",
+                     "stock_code": "000002", "order_status": "planned",
+                     "tranche": 2, "first_date": "2026-12-30",
+                     "candidate_source": "staged_confirmation"},
+                    {"record_type": "decision", "date": "2026-12-31",
+                     "run_at": "2026-12-31T09:00:00+09:00",
+                     "stock_code": "000003", "order_status": "dry_run",
+                     "candidate_source": "liquidity_core"}):
+                f.write(json.dumps(r) + "\n")
+        with open(os.path.join(d, f"intraday-{stamp}.jsonl"), "w",
+                  encoding="utf-8") as f:
+            # 접수 불명 주문도 점유, 매도는 아님.
+            for r in (
+                    {"record_type": "execution", "date": "2026-12-31",
+                     "run_at": "2026-12-31T10:00:00+09:00",
+                     "stock_code": "000004", "tranche": 1,
+                     "order_side": "buy", "order_submitted": True,
+                     "order_accepted": None, "ordered": False},
+                    {"record_type": "intraday", "date": "2026-12-31",
+                     "run_at": "2026-12-31T10:00:00+09:00",
+                     "stock_code": "000001", "sold": True,
+                     "order_side": "sell"}):
+                f.write(json.dumps(r) + "\n")
+        usage = today_new_selection_usage(
+            d, "2026-12-31", sold_codes={"000001"})
+        assert usage["codes"] == {"000001", "000004"}, usage
+        assert usage["by_source"]["hidden_gem"] == 1
+        assert usage["unknown_source_count"] == 1
+        by_code = {e["stock_code"]: e for e in usage["selections"]}
+        # 당일 매도해도 쿼터는 남고 자리만 비운다.
+        assert by_code["000001"]["occupies_seat"] is False
+        assert by_code["000004"]["occupies_seat"] is True
+
+
+def test_trim_new_plan_items_rechecks_quota_at_save():
+    # 선택 뒤 사용량이 늘어난 경합: 기존 5종목(숨은 진주 3·핵심 2)에
+    # 새 항목 3개를 합치면 핵심 1개만 남는다(합계 6·출처당 3).
+    prior = ([{"stock_code": f"90000{i}",
+               "candidate_source": "hidden_gem"} for i in range(3)]
+             + [{"stock_code": f"90001{i}",
+                 "candidate_source": "liquidity_core"} for i in range(2)])
+    new_items = [
+        {"stock_code": "000001", "candidate_source": "hidden_gem",
+         "tranche": 1},
+        {"stock_code": "100001", "candidate_source": "liquidity_core",
+         "tranche": 1},
+        {"stock_code": "100002", "candidate_source": "liquidity_core",
+         "tranche": 1},
+        {"stock_code": "000002", "candidate_source": "staged_confirmation",
+         "tranche": 2, "first_date": "2026-12-30"},
+    ]
+    kept, dropped = _trim_new_plan_items(
+        new_items, prior, held_codes=set(), run_date="2026-12-31")
+    assert [i["stock_code"] for i in kept] == ["100001", "000002"], kept
+    assert {d["stock_code"] for d in dropped} == {"000001", "100002"}
+    # 보유 19 + 미체결 기존 1 = 자리 20, 새 종목은 잘린다.
+    kept, dropped = _trim_new_plan_items(
+        [{"stock_code": "000001", "candidate_source": "hidden_gem",
+          "tranche": 1}],
+        [{"stock_code": "900001", "candidate_source": "hidden_gem"}],
+        held_codes={f"800{i:03d}" for i in range(19)},
+        run_date="2026-12-31")
+    assert kept == [] and dropped[0]["stock_code"] == "000001"
+
+
+def cli_guard_error(args) -> str | None:
+    """CLI 인자 조합이 운영 규칙을 어기면 오류 문구, 아니면 None.
+
+    순수 함수로 분리해 ops_runner 실제 인자(--skip-held
+    --plan-only --execute)가 허용되는지 테스트로 고정한다.
+    거부만 검사하면 전부 거부하는 버그를 못 잡는다(클로드 지적).
+    """
+    live = args.execute or args.plan_only or args.init_shadow_v2
+    overridden = (args.capital != DEFAULT_CAPITAL
+                  or args.max_per_stock != DEFAULT_MAX_PER_STOCK)
+    prod_dir = (os.path.normcase(os.path.realpath(args.log_dir))
+                == os.path.normcase(os.path.realpath(LOG_DIR)))
+    if live and overridden:
+        return ("--capital/--max-per-stock 변경은 진단용 dry-run "
+                "전용입니다.")
+    if live and (not prod_dir or (args.date and args.date
+                                  != date.today().isoformat())):
+        return "--execute/--plan-only/--init-shadow-v2는 --log-dir/--date 변경 불가입니다."
+    if live and args.no_ml_brake:
+        return "--no-ml-brake는 진단용 dry-run 전용입니다."
+    if live and args.no_shadow:
+        return "--no-shadow는 진단용 dry-run 전용입니다."
+    if not live and prod_dir:
+        return ("진단 dry-run은 운영 폴더에 기록하지 않습니다. "
+                "--log-dir로 별도 폴더를 지정해야 합니다.")
+    return None
 
 
 def main() -> None:
@@ -1394,6 +2958,9 @@ def main() -> None:
     ap.add_argument("--no-ml-brake", action="store_true",
                     help="머신러닝 보조 브레이크를 끈다(진단용, 기본 켜짐)")
     args = ap.parse_args()
+    guard_error = cli_guard_error(args)
+    if guard_error:
+        ap.error(guard_error)
     if args.init_shadow_v2:
         path, created = init_shadow_state_file(args.log_dir, args.capital)
         print(f"그림자 v2 상태 파일 {'초기화' if created else '기존 유지'}: {path}")
@@ -1414,10 +2981,14 @@ def main() -> None:
         try:
             client = KiwoomClient()
         except RuntimeError as e:
-            if args.execute or args.skip_held:
+            if args.execute or args.plan_only or args.skip_held:
                 raise
             print(f"경고: {e} 단기 층은 연기 판정으로 기록됩니다.",
                   file=sys.stderr)
+    if args.plan_only and client is None:
+        # 보유·현금을 모른 채 실행 계획을 만들지 않는다.
+        ap.error("--plan-only에는 키움 클라이언트(잔고·예수금 조회)가 "
+                 "필요합니다.")
     records = run_daily(candidates=args.codes or None, holdings=holdings,
                         execute=args.execute, client=client,
                         capital=args.capital, max_per_stock=args.max_per_stock,

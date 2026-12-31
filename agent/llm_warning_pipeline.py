@@ -24,14 +24,14 @@ import json
 import os
 import re
 import sys
-from datetime import date
+from datetime import date, datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(HERE, "logs")
-RCEPT_RE = re.compile(r"^\d{14}$")
-CODE_RE = re.compile(r"^\d{6}$")
+RCEPT_RE = re.compile(r"^[0-9]{14}\Z")
+CODE_RE = re.compile(r"^[0-9]{6}\Z")
 
 
 def collect_codes(log_dir: str = LOG_DIR) -> dict[str, str]:
@@ -41,7 +41,10 @@ def collect_codes(log_dir: str = LOG_DIR) -> dict[str, str]:
     try:
         with open(private_path, encoding="utf-8") as f:
             private = json.load(f)
-        for h in private.get("holdings") or []:
+        holdings = private.get("holdings") if isinstance(private, dict) else None
+        for h in holdings if isinstance(holdings, list) else []:
+            if not isinstance(h, dict):
+                continue
             code = str(h.get("stock_code") or "")
             if CODE_RE.match(code):
                 codes[code] = "holding"
@@ -52,7 +55,10 @@ def collect_codes(log_dir: str = LOG_DIR) -> dict[str, str]:
         try:
             with open(path, encoding="utf-8") as f:
                 plan = json.load(f)
-            for item in plan.get("items") or []:
+            items = plan.get("items") if isinstance(plan, dict) else None
+            for item in items if isinstance(items, list) else []:
+                if not isinstance(item, dict):
+                    continue
                 code = str(item.get("stock_code") or "")
                 if CODE_RE.match(code) and code not in codes:
                     codes[code] = "target"
@@ -82,10 +88,17 @@ def collect(log_dir: str = LOG_DIR, today: date | None = None,
         result["collect_error"] = f"{type(e).__name__}: {e}"
         return result
     from disclosure_check import assess_events
+    if not isinstance(events, list):
+        result["collect_error"] = "fetch_events 반환이 list 아님"
+        return result
     by_code: dict[str, list[dict]] = {c: [] for c in codes}
     names: dict[str, str] = {}
     for ev in events:
-        company = ev.get("companies") or {}
+        if not isinstance(ev, dict):
+            continue
+        company = ev.get("companies")
+        if not isinstance(company, dict):
+            company = {}
         code = str(company.get("stock_code") or "")
         if code in by_code:
             by_code[code].append(ev)
@@ -113,20 +126,31 @@ def _validate_fragment(frag: dict, today: date) -> tuple[dict | None, str]:
     cited = str(frag.get("cited_rcept_no") or "").strip()
     if not RCEPT_RE.match(cited):
         return None, "근거 접수번호 인용 없음/형식 오류"
-    reason = str(frag.get("judgment") or frag.get("reason") or "").strip()
+    raw_reason = frag.get("judgment") or frag.get("reason")
+    if not isinstance(raw_reason, str):
+        return None, "판단 한 문장 없음(애매하면 올리지 않음)"
+    reason = " ".join(raw_reason.split())
+    if len(reason) > 1000:
+        return None, "판단 문장 과다(1000자 초과)"
     if not reason:
         return None, "판단 한 문장 없음(애매하면 올리지 않음)"
     warning_from = frag.get("warning_from")
     warning_to = frag.get("warning_to")
-    if warning_from not in (0, 1, 2) or warning_to not in (0, 1, 2):
+    if type(warning_from) is not int or type(warning_to) is not int \
+            or warning_from not in (0, 1, 2) or warning_to not in (0, 1, 2):
         return None, "warning_from/to 없음 또는 범위 밖"
     if warning_to <= warning_from:
         return None, "상향이 아님"
     if warning_to > warning_from + 1:
         return None, "규칙 +1 상한 초과"
-    ts = str(frag.get("ts") or "")[:10]
-    if ts and ts != today.isoformat():
+    ts = frag.get("ts")
+    if not isinstance(ts, str) or ts[:10] != today.isoformat():
         return None, "오늘 조각이 아님(오래된 판단 재사용 금지)"
+    if len(ts) > 10:
+        try:
+            datetime.fromisoformat(ts)
+        except ValueError:
+            return None, "조각 ts 형식 오류"
     return {"stock_code": code, "warning": int(warning_to),
             "reason": reason, "cited_rcept_no": cited}, "ok"
 
@@ -137,12 +161,25 @@ def synthesize(fragments_path: str, today: date | None = None) -> dict:
     warnings: dict[str, dict] = {}
     rejected: list[dict] = []
     total = 0
+    usable = 0  # 판단 완료 근거: 파싱된 조각 중 상향이 아닌 것 포함
+    fragments_missing = False
     try:
-        with open(fragments_path, encoding="utf-8") as f:
-            lines = f.readlines()
+        with open(fragments_path, "rb") as f:
+            raw_lines = f.readlines()
     except OSError:
-        lines = []
+        raw_lines = []
+        fragments_missing = True
+    lines = []
+    for raw in raw_lines:
+        try:
+            lines.append(raw.decode("utf-8-sig"))
+        except UnicodeDecodeError:
+            lines.append(None)  # 줄 단위 격리, 아래에서 거부 기록
     for line in lines:
+        if line is None:
+            total += 1
+            rejected.append({"reason": "UTF-8 아님(줄 격리)"})
+            continue
         line = line.strip()
         if not line:
             continue
@@ -152,6 +189,18 @@ def synthesize(fragments_path: str, today: date | None = None) -> dict:
         except ValueError:
             rejected.append({"reason": "JSON 파싱 실패", "line": line[:120]})
             continue
+        if not isinstance(frag, dict):
+            rejected.append({"reason": "조각이 객체 아님",
+                             "line": line[:120]})
+            continue
+        action = frag.get("action")
+        ts = frag.get("ts")
+        if isinstance(action, str) and action and action == action.lower() \
+                and action != "raise_warning" \
+                and CODE_RE.match(str(frag.get("stock_code") or "")) \
+                and isinstance(ts, str) \
+                and ts[:10] == today.isoformat():
+            usable += 1
         entry, why = _validate_fragment(frag, today)
         if entry is None:
             if frag.get("action") == "raise_warning":
@@ -165,6 +214,8 @@ def synthesize(fragments_path: str, today: date | None = None) -> dict:
     return {
         "payload": {"date": today.isoformat(), "warnings": warnings},
         "fragments_total": total,
+        "fragments_missing": fragments_missing,
+        "usable_fragments": usable,
         "accepted": len(warnings),
         "rejected": rejected,
     }
@@ -195,7 +246,10 @@ def _write_synthesis_md(path: str, result: dict) -> None:
     if result["rejected"]:
         lines.append("\n## 버린 조각")
         for r in result["rejected"]:
-            lines.append(f"- {r.get('stock_code') or '?'}: {r['reason']}")
+            code = r.get("stock_code")
+            code = code if isinstance(code, str) and CODE_RE.match(code) \
+                else "?"
+            lines.append(f"- {code}: {r['reason']}")
     lines.append("")
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
@@ -225,12 +279,46 @@ def main() -> int:
                           "out": args.out}, ensure_ascii=False))
         return 0
     result = synthesize(args.fragments, today=today)
+    if result["accepted"] == 0 and result["usable_fragments"] == 0:
+        try:
+            with open(args.out, encoding="utf-8") as f:
+                existing = json.load(f)
+        except (OSError, ValueError):
+            existing = None
+        if isinstance(existing, dict) \
+                and existing.get("date") == today.isoformat() \
+                and existing.get("warnings"):
+            print(json.dumps({"error": "판단 완료 근거 없음(조각 "
+                              "부재·빈 파일·전량 거부): 오늘 경고 "
+                              "파일을 빈 경고로 덮지 않음",
+                              "out": args.out}, ensure_ascii=False))
+            return 2
+    merged = 0
+    try:
+        with open(args.out, encoding="utf-8") as f:
+            existing = json.load(f)
+    except (OSError, ValueError):
+        existing = None
+    if isinstance(existing, dict) \
+            and existing.get("date") == today.isoformat() \
+            and isinstance(existing.get("warnings"), dict):
+        for code, entry in existing["warnings"].items():
+            if not isinstance(entry, dict):
+                continue
+            cur = result["payload"]["warnings"].get(code)
+            if cur is None or (type(entry.get("warning")) is int
+                               and entry["warning"] > cur["warning"]):
+                result["payload"]["warnings"][code] = entry
+                merged += 1
+        result["accepted"] = len(result["payload"]["warnings"])
     _write_json_atomic(args.out, result["payload"])
     if args.synthesis_out:
         _write_synthesis_md(args.synthesis_out, result)
     print(json.dumps({"date": result["payload"]["date"],
                       "warnings": result["accepted"],
                       "rejected": len(result["rejected"]),
+                      "fragments_missing": result["fragments_missing"],
+                      "merged_existing": merged,
                       "out": args.out}, ensure_ascii=False))
     return 0
 

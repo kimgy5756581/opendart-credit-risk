@@ -38,10 +38,16 @@ def allocatable_cash_from_detail(cash: dict | None) -> int:
                 "cash_receivable_krw")
     if any(cash.get(k) is None for k in required):
         return 0
-    if int(cash["cash_receivable_krw"]) > 0:
+    try:
+        vals = [float(cash[k]) for k in required]
+    except (TypeError, ValueError):
         return 0
-    return max(0, int(min(cash["d2_deposit_krw"],
-                          cash["no_receivable_orderable_krw"])))
+    import math
+    if not all(math.isfinite(v) for v in vals):
+        return 0
+    if vals[2] > 0:
+        return 0
+    return max(0, int(min(vals[0], vals[1])))
 
 
 class KiwoomClient:
@@ -52,7 +58,13 @@ class KiwoomClient:
             raise RuntimeError(
                 "KIWOOM_APP_KEY / KIWOOM_SECRET_KEY 환경변수가 없습니다. "
                 "키움 계좌 개설 후 REST API 앱키를 발급받아 설정하세요.")
-        self.mock = os.environ.get("KIWOOM_MOCK", "1") == "1"
+        mock_env = os.environ.get("KIWOOM_MOCK", "1")
+        if mock_env != "1":
+            # 모의 전용 프로젝트다. "0"/"true"/빈 값 등이 실서버로
+            # 새면 실계좌 조회와 모의 계획이 섞인다(챗지피티 지적).
+            raise RuntimeError(
+                "KIWOOM_MOCK은 1(모의)만 허용합니다: " + repr(mock_env))
+        self.mock = True
         self.base = "https://mockapi.kiwoom.com" if self.mock else "https://api.kiwoom.com"
         self.token: str | None = None
         self._last_call_at: float | None = None  # 마지막 _post 시작 시각(monotonic)
@@ -70,7 +82,8 @@ class KiwoomClient:
         return urllib.request.build_opener(
             urllib.request.ProxyHandler()).open(req, timeout=30)
 
-    def _post(self, path: str, body: dict, api_id: str) -> dict:
+    def _post(self, path: str, body: dict, api_id: str,
+              retry: bool = True) -> dict:
         headers = {"Content-Type": "application/json;charset=UTF-8", "api-id": api_id}
         if self.token:
             headers["authorization"] = f"Bearer {self.token}"
@@ -85,7 +98,7 @@ class KiwoomClient:
                 with self._open(req) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
-                if e.code == 429 and attempt < len(RETRY_DELAYS):
+                if retry and e.code == 429 and attempt < len(RETRY_DELAYS):
                     self._sleep(RETRY_DELAYS[attempt])  # 2, 4, 8초 백오프
                     continue
                 raise
@@ -105,7 +118,10 @@ class KiwoomClient:
         """주식 기본정보/현재가 조회 (ka10001)."""
         if not self.token:
             self.issue_token()
-        return self._post("/api/dostk/stkinfo", {"stk_cd": stock_code}, api_id="ka10001")
+        data = self._post("/api/dostk/stkinfo", {"stk_cd": stock_code}, api_id="ka10001")
+        if str(data.get("return_code")) != "0":
+            raise RuntimeError(f"종목 조회 실패: {data.get('return_msg', data)}")
+        return data
 
     def daily_bars(self, stock_code: str, base_dt: str | None = None) -> list[dict]:
         """주식 일봉 차트 조회 (ka10081, 수정주가). 정규화 일봉 목록 반환.
@@ -198,16 +214,28 @@ class KiwoomClient:
             except ValueError:
                 return 0.0
 
+        rows = data.get("acnt_evlt_remn_indv_tot")
+        if not isinstance(rows, list):
+            raise RuntimeError("잔고 응답에 보유 목록 키가 없습니다(fail-closed)")
         out = []
-        for row in data.get("acnt_evlt_remn_indv_tot") or []:
+        seen = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                raise RuntimeError("잔고 행 형식이 깨졌습니다(fail-closed)")
             code = str(row.get("stk_cd", "")).lstrip("A")
-            qty = int(num(row, "rmnd_qty"))
+            try:
+                qty = int(float(str(row.get("rmnd_qty")).replace(",", "")))
+            except (TypeError, ValueError):
+                raise RuntimeError("보유 수량 파싱 실패(fail-closed)")
+            if code in seen and qty > 0:
+                raise RuntimeError("보유 종목 중복 행(fail-closed)")
+            seen.add(code)
             if code and qty > 0:
                 out.append({
                     "stock_code": code,
                     "corp_name": row.get("stk_nm"),
                     "qty": qty,
-                    "tradeable_qty": int(num(row, "trde_able_qty")) or qty,
+                    "tradeable_qty": int(num(row, "trde_able_qty")),
                     "purchase_price": int(num(row, "pur_pric")),
                     "eval_amount": int(abs(num(row, "evlt_amt"))),
                     "profit_rate_pct": num(row, "prft_rt"),
@@ -231,13 +259,16 @@ class KiwoomClient:
             raise RuntimeError(f"예수금 조회 실패: {data.get('return_msg', data)}")
 
         def num(key):
+            # 깨진 값은 0이 아니라 None: 배분 기준이 fail-closed로 막힌다
             try:
-                return int(float(str(data.get(key, "0")).replace(",", "") or 0))
-            except ValueError:
-                return 0
+                v = float(str(data.get(key)).replace(",", ""))
+            except (TypeError, ValueError):
+                return None
+            import math
+            return int(v) if math.isfinite(v) else None
 
-        return {"deposit_krw": num("entr"),
-                "orderable_krw": num("ord_alow_amt"),
+        return {"deposit_krw": num("entr") or 0,
+                "orderable_krw": num("ord_alow_amt") or 0,
                 "d2_deposit_krw": num("d2_entra")
                 if "d2_entra" in data else None,
                 "no_receivable_orderable_krw":
@@ -279,4 +310,5 @@ class KiwoomClient:
         body = {"dmst_stex_tp": "KRX", "stk_cd": stock_code, "ord_qty": str(qty),
                 "ord_uv": str(price), "trde_tp": "3" if price == 0 else "0",
                 "cond_uv": ""}
-        return self._post("/api/dostk/ordr", body, api_id=api_id)
+        # 주문 POST는 재전송 금지(중복 주문 방지)
+        return self._post("/api/dostk/ordr", body, api_id=api_id, retry=False)

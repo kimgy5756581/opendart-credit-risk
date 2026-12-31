@@ -39,11 +39,11 @@ KRX_HOLIDAYS = {
     },
     2027: {
         "2027-01-01",
-        "2027-02-05", "2027-02-08",  # 설날 연휴·대체
+        "2027-02-08", "2027-02-09",  # 설날 연휴·대체 (KRX 대조 2026-12-31)
         "2027-03-01",
         "2027-05-05",
         "2027-05-13",  # 부처님오신날
-        "2027-06-07",  # 현충일 대체
+        "2027-05-03",  # 노동절 대체 (KRX 대조 2026-12-31)
         "2027-07-19",  # 제헌절 대체
         "2027-08-16",  # 광복절 대체
         "2027-09-14", "2027-09-15", "2027-09-16",  # 추석
@@ -83,6 +83,9 @@ def guard(mode: str, now: datetime | None = None) -> dict:
     now = now.astimezone(KST)
     trading, list_missing = is_trading_day(now.date())
     start, end = MODE_WINDOWS[mode]
+    # 2027-01-04 개장식으로 정규장 10:00 개장: intraday는 10시 전 차단
+    if mode == "intraday" and now.date().isoformat() == "2027-01-04":
+        start = max(start, time(10, 0))
     in_window = start <= now.time() <= end
     if mode == "any":
         allowed, reason = True, "any 모드"

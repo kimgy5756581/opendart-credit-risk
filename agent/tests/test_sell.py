@@ -385,7 +385,12 @@ class DailySellIntegrationTest(unittest.TestCase):
             with open(os.path.join(d, "decisions-20261230.jsonl"),
                       encoding="utf-8") as fh:
                 lines = [json.loads(line) for line in fh]
-            self.assertEqual(lines[0]["record_type"], "sell")
+            # 주문 전 의도 기록이 먼저, 결과 기록이 짝으로 뒤에 온다.
+            self.assertEqual(lines[0]["record_type"], "order_intent")
+            sell_line = next(r for r in lines
+                             if r["record_type"] == "sell")
+            self.assertEqual(lines[0]["intent_id"],
+                             sell_line["intent_id"])
 
     def test_dry_run_plans_sell_without_order(self):
         client = FakeClient()

@@ -39,8 +39,8 @@ daily_run은 판단만 내려 계획 파일(logs/plan-YYYYMMDD.json)로 남기�
 - 10:00 전: 대기(WAIT). 장 초반 변동성 구간을 피한다.
 - 안전 게이트: 당일 등락 -5% 이하 급락 또는 +7% 이상 급등,
   아침 이후 새 공시로 인한 긴급 차단(critical/distress 전환,
-  severity 3 신규 공시), 현재가/등락률 조회 실패 중 하나라도
-  있으면 실행하지 않는다. 당일 공시는 credit_events(매일 06:00
+  severity 3 신규 공시), 현재가/등락률 조회 실패(없음/NaN·inf 같은
+  비유한 값/파싱 불가 포함) 중 하나라도 있으면 실행하지 않는다. 당일 공시는 credit_events(매일 06:00
   KST 1회 갱신)가 아니라 장중 OpenDART list.json 직접 조회로
   확인한다(disclosure_check.check_intraday_disclosures). 키가
   없거나 조회에 실패해 당일 공시를 확인하지 못하면 대기하고,
@@ -58,14 +58,18 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 import tempfile
 import time as _time
 from contextlib import contextmanager
-from datetime import datetime, time
+from datetime import timezone, datetime, time
 
 from kiwoom_client import allocatable_cash_from_detail  # noqa: E402
-from order_ledger import acceptance_fields, not_submitted_fields, unknown_fields  # noqa: E402
+from order_ledger import (acceptance_fields, is_reconciliation_resolution,  # noqa: E402
+                          needs_reconciliation, not_submitted_fields,
+                          unknown_fields)
+from risk_budget import normalize_warning  # noqa: E402
 
 # 계정 초기화 시점(2026-12-30 참가취소 후 재신청 완료). 이 시각
 # 전 로그/계획은 옛 계좌 기록이라 매수일·재진입 금지·분할 나머지
@@ -115,13 +119,55 @@ GATE_SHADOW_UP_PCTS = (5.0, 7.0, 10.0)
 # 같은 경계로 거른다(summary.py의 gate_shadow_eligible와 동일
 # 규칙 유지). planned가 없거나 비정수인 항목은 한 번도 살 수
 # 없으므로 표본이 아니다.
-ORDER_BOUNDARY_KRW = 10_000_000
+from config import MAIN_CAP_AMOUNT_KRW  # noqa: E402
+ORDER_BOUNDARY_KRW = MAIN_CAP_AMOUNT_KRW  # 종목당 상한 50만원
 
 
 def orderable_item(planned, tranche) -> bool:
     return (type(planned) is int
             and 0 < planned <= ORDER_BOUNDARY_KRW
             and type(tranche) is int and tranche in (1, 2))
+
+
+def _finite_float(value) -> float | None:
+    """유한한 실수만 통과시킨다. 그 외는 None(조회 실패로 취급).
+
+    NaN은 -5%/+7% 게이트 비교가 전부 False라 그대로 두면
+    EXECUTE로 새고, inf/-inf와 파싱 불가 값은 판정을 크래시시키거나
+    게이트를 왜곡한다. bool은 숫자가 아니므로 거부한다(True=1.0으로
+    등락률이 둔갑하면 안 된다). 숫자 문자열은 기존 동작대로 받되
+    "nan"/"inf" 문자열도 비유한이라 거부된다.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(str(value).replace(",", "").strip()
+                       if isinstance(value, str) else value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _valid_price(value) -> int | None:
+    """양의 유한한 현재가만 int로. 비유한/파싱 불가/0 이하는 None."""
+    number = _finite_float(value)
+    if number is None or int(number) <= 0:
+        return None
+    return int(number)
+
+
+def _quote_fields(quote) -> tuple[int | None, float | None]:
+    """quote dict에서 (현재가, 등락률)을 검증해 꺼낸다.
+
+    깨진 quote(비dict, NaN/inf/파싱 불가 값)는 해당 필드를 None으로
+    바꿔 안전 게이트가 조회 실패로 차단하게 하고, 기록에도 NaN이
+    남아 JSONL을 깨뜨리지 않게 한다.
+    """
+    if not isinstance(quote, dict):
+        return None, None
+    return _valid_price(quote.get("price")), _finite_float(
+        quote.get("change_pct"))
+
 
 # 계획에 들어갈 수 없는 아침 판단 상태. 차단/연기/제외/재진입 금지/
 # 같은 날 매도 종목은 장중 층이 되살릴 수 없다.
@@ -258,19 +304,22 @@ def build_plan(decision_records: list[dict], plan_date: str,
             # 산다. 제한으로 잘린 몫은 취소다(다음 날로 넘기지 않음).
             remaining = int(staged["remaining_amount_krw"])
             already = int(staged["target_amount_krw"]) - remaining
-            today_target_pct = r.get("target_weight_pct")
-            if today_target_pct is not None and capital_krw:
-                today_target = int(capital_krw * float(today_target_pct)
-                                   / 100)
+            # 깨진 경고/목표 비중이 계획 생성을 크래시시키지 않게
+            # 격리한다. 경고는 risk_budget 규약대로 정규화하고
+            # (비유한 값은 2단계로 축소 방향), 목표 비중이 비유한/
+            # 파싱 불가면 목표가 없는 것으로 보고 경고 배수 경로를 탄다.
+            warning = normalize_warning(r.get("llm_warning"))
+            today_target_pct = _finite_float(r.get("target_weight_pct"))
+            capital = _finite_float(capital_krw)
+            if today_target_pct is not None and capital:
+                today_target = int(capital * today_target_pct / 100)
                 planned = min(remaining, max(0, today_target - already))
                 limit_reason = (f"오늘 목표 {today_target:,}원"
                                 f"(목표 비중 {today_target_pct}%, "
-                                f"경고 {r.get('llm_warning', 0)}단계 반영)"
+                                f"경고 {warning}단계 반영)"
                                 f" - 1차 {already:,}원")
             else:
-                warning = r.get("llm_warning") or 0
-                multiplier = {0: 1.0, 1: 1.5, 2: 3.0}.get(
-                    int(warning), 1.0)
+                multiplier = {0: 1.0, 1: 1.5, 2: 3.0}[warning]
                 planned = int(remaining / multiplier)
                 limit_reason = f"오늘 공시 경고 {warning}단계 배수 {multiplier}"
             if planned <= 0:
@@ -606,31 +655,38 @@ def evaluate_item(item: dict, now, quote: dict | None = None,
     if now_t > WINDOW_END:
         return {"action": "SKIP", "reason_code": "window_expired",
                 "reasons": [f"실행 창 종료({WINDOW_END:%H:%M}) 후라 계획 만료"]}
-    price = (quote or {}).get("price")
-    change = (quote or {}).get("change_pct")
+    price, change = _quote_fields(quote)
     # 조회 실패도 안전 게이트다. 현재가나 등락률을 모르면 게이트
     # 통과를 확인할 수 없어 실행하지 않는다. 강제 실행도 못 푼다.
-    if not price or int(price) <= 0 or change is None:
-        missing = "현재가" if not price or int(price or 0) <= 0 else "등락률"
+    # NaN 등락률은 게이트 비교가 전부 False라 조회 실패로 취급하지
+    # 않으면 EXECUTE로 새고, inf/파싱 불가 값도 마찬가지다.
+    if price is None or change is None:
+        missing = "현재가" if price is None else "등락률"
         if now_t >= FORCE_AT:
             return {"action": "SKIP",
                     "reason_code": "quote_unavailable_at_force",
-                    "reasons": [f"강제 실행 시각까지 {missing} 조회 실패로 "
+                    "reasons": [f"강제 실행 시각까지 {missing} 조회 실패"
+                                "(없음/비유한/파싱 불가)로 "
                                 "안전 게이트를 통과하지 못해 건너뜀"
                                 "(fail-closed, 강제 실행이 게이트를 풀지 못함)"]}
         return {"action": "WAIT", "reason_code": "quote_unavailable",
-                "reasons": [f"{missing} 조회 실패로 안전 게이트 확인 불가, 대기"]}
-    gated = float(change) <= down_pct or float(change) >= up_pct
+                "reasons": [f"{missing} 조회 실패(없음/비유한/파싱 불가)로 "
+                            "안전 게이트 확인 불가, 대기"]}
+    down = _finite_float(down_pct)
+    up = _finite_float(up_pct)
+    # 임계값 자체가 깨졌으면 게이트 통과를 증명할 수 없어 차단한다.
+    gated = (down is None or up is None
+             or change <= down or change >= up)
     if gated:
         if now_t >= FORCE_AT:
             return {"action": "SKIP",
                     "reason_code": "safety_gate_at_force",
-                    "reasons": [f"당일 등락 {float(change):+.2f}%가 안전 게이트"
+                    "reasons": [f"당일 등락 {change:+.2f}%가 안전 게이트"
                                 f"({down_pct}%/{up_pct:+}%)"
                                 "에 걸려 강제 실행에서도 건너뜀"
                                 "(강제 실행이 게이트를 풀지 못함)"]}
         return {"action": "WAIT", "reason_code": "safety_gate_wait",
-                "reasons": [f"당일 등락 {float(change):+.2f}%가 안전 게이트"
+                "reasons": [f"당일 등락 {change:+.2f}%가 안전 게이트"
                             f"({down_pct}%/{up_pct:+}%)"
                             "에 걸려 대기"]}
     if now_t >= FORCE_AT:
@@ -653,7 +709,7 @@ def gate_shadow_verdicts(item: dict, now, quote: dict | None = None,
     등락률을 모르면 None이다.
     """
     probe = dict(item, status="pending")
-    change = (quote or {}).get("change_pct")
+    _price, change = _quote_fields(quote)
     combos = []
     for down in GATE_SHADOW_DOWN_PCTS:
         for up in GATE_SHADOW_UP_PCTS:
@@ -667,11 +723,94 @@ def gate_shadow_verdicts(item: dict, now, quote: dict | None = None,
                 "action": v["action"],
                 "reason_code": v["reason_code"],
                 "gated": (None if change is None else bool(
-                    float(change) <= down or float(change) >= up)),
+                    change <= down or change >= up)),
                 "is_live": down == SAFETY_GATE_DOWN_PCT
                            and up == SAFETY_GATE_UP_PCT,
             })
     return {"version": GATE_SHADOW_VERSION, "combos": combos}
+
+
+def _parse_ts(value):
+    """ISO 시각을 시간대 포함 datetime으로. 못 읽으면 가장 이른 값."""
+    try:
+        dt = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def load_unresolved_buy_codes(log_dir: str | None) -> set[str]:
+    """대조 전 불명 매수 종목 집합(재실행에서도 확인, 감사 E').
+
+    불명 매수가 하나라도 남아 있으면 현금이 이미 쓰였을 수 있어
+    남은 신규 매수를 중단한다. 해제는 reconciliation 기록으로만.
+    """
+    codes: set[str] = set()
+    if not log_dir or not os.path.isdir(log_dir):
+        return codes
+    records = []
+    for name in sorted(os.listdir(log_dir)):
+        if not ((name.startswith("decisions-")
+                 or name.startswith("intraday-"))
+                and name.endswith(".jsonl")):
+            continue
+        try:
+            with open(os.path.join(log_dir, name), encoding="utf-8") as f:
+                lines = f.readlines()
+        except OSError:
+            continue
+        for idx, line in enumerate(lines):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(r, dict) and after_account_epoch(
+                    r.get("run_at"), r.get("date")):
+                records.append((str(r.get("date") or ""),
+                                str(r.get("run_at") or ""), name, idx, r))
+    for _d, _t, _n, _i, r in sorted(records):
+        code = r.get("stock_code")
+        if not code:
+            continue
+        if is_reconciliation_resolution(r) \
+                and r.get("order_side") == "buy":
+            codes.discard(code)
+        elif needs_reconciliation(r, "buy"):
+            codes.add(code)
+    # 로그 기록 전에 죽으면 불명 매수는 계획 파일 ordering으로만
+    # 남는다. ordering 항목도 대조 전 불명으로 세어 재실행·익일
+    # 현금 재사용을 막는다(재검수 H1/H5). 해제는 위와 같은
+    # reconciliation 기록으로만 하며, 계획 파일 자체는 고치지
+    # 않으므로 해제된 종목은 codes에서 이미 빠진 뒤 다시 넣지
+    # 않도록 해제 집합을 따로 본다.
+    resolved_at = {}
+    for _d, _t, _n, _i, r in records:
+        if is_reconciliation_resolution(r) \
+                and r.get("order_side") == "buy":
+            resolved_at[r.get("stock_code")] = max(
+                resolved_at.get(r.get("stock_code"), ""),
+                str(r.get("run_at") or ""))
+    for name in sorted(os.listdir(log_dir)):
+        if not (name.startswith("plan-") and name.endswith(".json")):
+            continue
+        try:
+            with open(os.path.join(log_dir, name), encoding="utf-8") as f:
+                plan = json.load(f)
+        except (OSError, ValueError):
+            codes.add("__plan_unreadable__")  # 못 읽으면 halt(fail-closed)
+            continue
+        if not isinstance(plan, dict):
+            codes.add("__plan_unreadable__")
+            continue
+        if not after_account_epoch(plan.get("created_at"), None):
+            continue
+        for item in plan.get("items") or []:
+            if isinstance(item, dict) and item.get("status") == "ordering":
+                code = item.get("stock_code")
+                if code and _parse_ts(resolved_at.get(code)) < _parse_ts(
+                        plan.get("created_at")):
+                    codes.add(code)
+    return codes
 
 
 def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
@@ -681,7 +820,8 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
                          run_at: str | None = None,
                          available_cash_krw: int | None = None,
                          persist_plan=None,
-                         disclosure_unverified: dict | None = None
+                         disclosure_unverified: dict | None = None,
+                         unresolved_buy_codes: set[str] | None = None
                          ) -> list[dict]:
     """잠금을 잡은 상태에서만 부르는 실행 본체(execute_plan 참조).
 
@@ -699,6 +839,13 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
     disclosure_unverified = disclosure_unverified or {}
     run_date = run_date or plan.get("plan_date")
     run_at = run_at or datetime.now().astimezone().isoformat(timespec="seconds")
+    # 판정 시각을 따로 남긴다. run_at은 실행 시작 시각이라 시세·공시
+    # 조회 뒤 판정 시각과 15:00 경계를 사이에 두고 갈릴 수 있고,
+    # 게이트 그림자 재생 분석은 판정 시각으로 대조해야 한다.
+    try:
+        verdict_at = f"{run_date}T{_parse_time(now).isoformat()}+09:00"
+    except (TypeError, ValueError):
+        verdict_at = None
     if execute:
         if client is None:
             raise RuntimeError("--execute에는 키움 클라이언트가 필요합니다.")
@@ -721,13 +868,25 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
     # 계정 초기화 전 계획은 같은 날짜라도 실행하지 않는다.
     # created_at이 없으면 초기화 이후임을 증명할 수 없어 차단한다.
     epoch_ok = after_account_epoch(plan.get("created_at"), None)
+    # 불명 매수가 남아 있으면 남은 신규 매수를 중단한다(E').
+    # 기준가 현금 유보는 체결가보다 작을 수 있어 중단으로 한다.
+    halt_new_buys = bool(unresolved_buy_codes)
+    halt_reason = ("접수 여부 불명 매수가 대조 전이라 남은 신규 "
+                   "매수를 중단함(현금 재사용 방지)")
     records: list[dict] = []
     for item in plan.get("items") or []:
         code = item["stock_code"]
+        # 기록에는 검증된 시세만 남긴다. NaN/inf/파싱 불가 값은
+        # None으로 바꿔 게이트 차단 사유와 기록이 어긋나지 않고
+        # JSONL에 비표준 NaN 토큰이 남지 않게 한다.
+        quote_price, quote_change = _quote_fields(quotes.get(code))
         record = {
             "record_type": "execution",
             "date": run_date,
             "run_at": run_at,
+            "verdict_at": verdict_at,
+            "plan_checksum": plan.get("checksum"),
+            "urgent_block_reason": urgent_blocks.get(code),
             "plan_date": plan.get("plan_date"),
             "stock_code": code,
             "corp_name": item.get("corp_name"),
@@ -739,8 +898,8 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
             "action": None,
             "reason_code": None,
             "reasons": [],
-            "current_price": (quotes.get(code) or {}).get("price"),
-            "change_pct": (quotes.get(code) or {}).get("change_pct"),
+            "current_price": quote_price,
+            "change_pct": quote_change,
             "order_qty": None,
             "ordered": False,
             **not_submitted_fields("buy"),
@@ -812,8 +971,19 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
             if execute:
                 item["status"] = "skipped"
                 item["skip_reason_code"] = "order_boundary"
+        elif halt_new_buys and execute:
+            # 항목 상태는 pending으로 남긴다. 대조 뒤 다음 실행에서
+            # 다시 판정할 수 있어야 하고, skipped로 소멸시키지 않는다.
+            record["action"] = "WAIT"
+            record["reason_code"] = "unknown_order_reconciliation_halt"
+            record["reasons"] = record["reasons"] + [halt_reason]
+            record["reason"] = " / ".join(record["reasons"])
+            record["order_status"] = "waiting_reconciliation"
+            record["reconciliation_required"] = True
         else:  # EXECUTE
-            price = int(quotes[code]["price"])
+            # EXECUTE 판정은 검증된 현재가가 있을 때만 나오므로
+            # quote_price는 None이 아니다(evaluate_item과 같은 검증).
+            price = quote_price
             budget = int(item["planned_amount_krw"])
             if cash_remaining is not None:
                 budget = min(budget, max(0, cash_remaining))
@@ -860,9 +1030,14 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
                     resp = client.order(code, qty, price=0,
                                         side="buy", dry_run=False)
                     record.update(acceptance_fields(resp, "buy"))
-                    record["ordered"] = record["order_accepted"]
-                    record["order_status"] = resp.get("return_msg", "unknown")
-                    record["ord_no"] = resp.get("ord_no")
+                    record["ordered"] = record["order_accepted"] is True
+                    record["order_status"] = (
+                        record.get("return_msg") or "accepted"
+                        if record["ordered"] else
+                        "unknown" if record["order_accepted"] is None
+                        else record.get("return_msg") or "rejected")
+                    if record["order_accepted"] is None:
+                        halt_new_buys = True
                     if record["ordered"]:
                         if cash_remaining is not None:
                             cash_remaining -= qty * price
@@ -884,6 +1059,7 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
                     record.update(unknown_fields("buy"))
                     record["order_status"] = "order_error_ordering_kept"
                     record["order_error"] = str(e)
+                    halt_new_buys = True
         records.append(record)
     return records
 
@@ -901,10 +1077,14 @@ def _blocked_records(plan: dict, quotes: dict, run_date, run_at,
     records = []
     for item in plan.get("items") or []:
         code = item.get("stock_code")
+        quote_price, quote_change = _quote_fields(
+            (quotes or {}).get(code))
         records.append({
             "record_type": "execution",
             "date": run_date,
             "run_at": run_at,
+            "verdict_at": None,
+            "plan_checksum": plan.get("checksum"),
             "plan_date": plan.get("plan_date"),
             "stock_code": code,
             "corp_name": item.get("corp_name"),
@@ -917,8 +1097,8 @@ def _blocked_records(plan: dict, quotes: dict, run_date, run_at,
             "reason_code": reason_code,
             "reasons": [reason],
             "reason": reason,
-            "current_price": (quotes.get(code) or {}).get("price"),
-            "change_pct": (quotes.get(code) or {}).get("change_pct"),
+            "current_price": quote_price,
+            "change_pct": quote_change,
             "order_qty": None,
             "ordered": False,
             **not_submitted_fields("buy"),
@@ -980,7 +1160,9 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
             urgent_blocks=urgent_blocks, run_date=run_date,
             run_at=run_at, available_cash_krw=available_cash_krw,
             persist_plan=persist,
-            disclosure_unverified=disclosure_unverified)
+            disclosure_unverified=disclosure_unverified,
+            unresolved_buy_codes=load_unresolved_buy_codes(log_dir)
+            if execute else None)
 
     if not log_dir:
         try:

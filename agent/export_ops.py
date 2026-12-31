@@ -21,7 +21,7 @@ import os
 from datetime import datetime
 
 from config import CAPITAL_KRW
-from summary import LOG_DIR, load_logs, summarize
+from summary import LOG_DIR, load_logs, public_summary, summarize
 
 DEFAULT_OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "..", "docs", "ops_summary.json")
@@ -210,8 +210,12 @@ def export(log_dir: str = LOG_DIR, out_path: str = DEFAULT_OUT,
     else:
         holdings = _previous_holdings(private_path)
     generated_at = datetime.now().astimezone().isoformat(timespec="seconds")
-    # 공개 파일: 운영 기록과 그림자만. 보유/수익률/한줄평/계획 제외.
-    payload = {**summary, "generated_at": generated_at}
+    # 공개 파일: 허용 목록(public_summary)만. 보유/수익률/한줄평/
+    # 계획과 매도·차단 종목 실명, 그림자 선택 종목·계획 파일·
+    # 계획 금액·cost는 제외한다. summarize 전체를 펼치면 새 키가
+    # 자동으로 공개되므로 펼치지 않는다.
+    payload = {**public_summary(summary),
+               "generated_at": generated_at}
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)

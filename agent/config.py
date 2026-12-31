@@ -122,3 +122,31 @@ ML_BRAKE_MODEL_VERSION = "ml-brake-v1-20261230"
 # 저장소 루트 기준 상대 경로.
 ML_BRAKE_FROZEN_ARTIFACT = "agent/models/ml_brake_frozen.pkl"
 ML_BRAKE_FROZEN_MANIFEST = "agent/models/ml_brake_frozen.json"
+
+
+def _validate() -> None:
+    """파생 상수 관계가 깨진 채 운영이 시작되지 않게 한다.
+
+    값을 바꾸는 것 자체는 막지 않는다. 다만 자리·상한·하루 신규
+    관계가 서로 어긋난 상태(예: 출처 상한이 하루 상한보다 큼,
+    종목당 상한이 자리 금액과 다름)는 조용히 다른 한도로
+    주문하게 되므로 import 시점에 실패시킨다.
+    """
+    problems = []
+    if CAPITAL_KRW <= 0 or MAX_HOLDINGS <= 0:
+        problems.append("capital/holdings must be positive")
+    if SEAT_AMOUNT_KRW * MAX_HOLDINGS != CAPITAL_KRW:
+        problems.append("seat amount x holdings != capital")
+    if MAIN_CAP_AMOUNT_KRW != SEAT_AMOUNT_KRW:
+        problems.append("main cap != seat amount")
+    if not 0 < MAX_NEW_PER_SOURCE <= MAX_NEW_PER_DAY <= MAX_HOLDINGS:
+        problems.append("new-per-source/day/holdings order broken")
+    if MAX_PRICE_KRW * 2 != SEAT_AMOUNT_KRW:
+        problems.append("max price != half seat")
+    if not 0 < ML_BRAKE_TOP_RATIO < 1:
+        problems.append("ml brake ratio out of range")
+    if problems:
+        raise ValueError("config invariant broken: " + "; ".join(problems))
+
+
+_validate()

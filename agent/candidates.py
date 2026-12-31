@@ -24,7 +24,15 @@ risk_budget의 위험 예산이 정한다. 결측 백분위는 50으로 둔다.
 통째로 제외되지는 않는다.
 
 선택 상한: 최대 보유 20종목, 하루 신규 최대 6종목, 출처별 최대
-3종목. 한 출처 대기열이 비어도 다른 출처로 채우지 않는다.
+3종목. 이 상한은 실행 1회가 아니라 하루 누적이다. 오늘 이미
+계획·주문한 신규 종목(prior_new_selections, daily_run이 기존
+계획 파일과 주문 기록의 합집합으로 만들어 넘긴다)은 개수와
+출처별 개수를 차감하고 다시 선택하지 않는다. 미체결 계획 종목은
+보유에 없어도 자리 1개를 점유한 것으로 센다(occupies_seat).
+당일 매도해도 사용량은 복원되지 않는다. 출처를 모르는 기존
+종목은 어느 출처였는지 알 수 없어 두 출처 쿼터 모두에서
+1개씩 차감한다(fail-closed, 과소 선택은 있어도 초과는 없다).
+한 출처 대기열이 비어도 다른 출처로 채우지 않는다.
 같은 종목이 양쪽 대기열에 있으면 한 번만 선택하고 다음 순위를
 탐색해 빈자리를 만들지 않는다.
 거래대금 순위 조회가 실패하면 유동성 핵심 대기열은 비운다.
@@ -51,6 +59,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import urllib.parse
 from collections import Counter
 from datetime import date
@@ -129,6 +138,118 @@ WATCH_PANEL: list[tuple[str, str, str]] = [
 WATCH_PANEL_CODES = {code for code, _name, _band in WATCH_PANEL}
 
 
+def normalize_stock_code(code) -> str:
+    """종목코드 정규화: 공백·A 접두사 제거, 숫자면 6자리 패딩.
+
+    행 쪽만이 아니라 held/banned/기존 계획·주문 기록 쪽 코드에도
+    같은 정규화를 적용해야 제외·누적 차감이 표기 변형으로
+    우회되지 않는다(2026-12-31 후보 깔때기 감사 중간 4).
+    """
+    if isinstance(code, bool) or code is None:
+        return ""
+    out = str(code).strip().upper()
+    if out.startswith("A") and out[1:].isascii() and out[1:].isdigit():
+        out = out[1:]
+    return out.zfill(6) if out.isascii() and out.isdigit() else out
+
+
+_CODE_RE = re.compile(r"[0-9A-Z]{6}")
+_BAND_RANK = {"safe": 0, "grey": 1, "distress": 2, "critical": 3}
+
+
+def _worse_row(a: dict, b: dict) -> dict:
+    """중복 행 중 더 나쁜 구간·낮은 Z″ 쪽(차단 우회 방지)."""
+    def key(r):
+        z2 = r.get("z2")
+        return (_BAND_RANK.get(r.get("band"), 4),
+                -(z2 if z2 is not None else -1e18))
+    return b if key(b) > key(a) else a
+
+
+def _raw_codes(codes) -> list:
+    if not codes:
+        return []
+    if isinstance(codes, (str, bytes)) or (
+            isinstance(codes, dict) and "stock_code" in codes):
+        codes = [codes]
+    out = []
+    for c in codes:
+        if isinstance(c, dict):
+            c = c.get("stock_code")
+        elif isinstance(c, (list, tuple)):
+            c = c[0] if c else None
+        out.append(c)
+    return out
+
+
+def invalid_code_inputs(*inputs) -> list:
+    """제외·차감 입력 중 6자리 코드가 아닌 항목.
+
+    행 쪽과 달리 제외 집합은 코드가 안 맞으면 제외 누락 =
+    초과 매수 방향으로 새므로, 버리지 않고 세서 신규를 닫는다.
+    """
+    return [c for inp in inputs for c in _raw_codes(inp)
+            if not _CODE_RE.fullmatch(normalize_stock_code(c))]
+
+
+def normalize_prior_new_selections(prior) -> list[dict]:
+    """오늘 이미 계획·주문한 신규 종목 목록을 공통 모양으로 맞춘다.
+
+    입력은 dict 목록({stock_code, candidate_source, occupies_seat}),
+    (코드, 출처) 쌍, 코드 문자열(출처 미상), 또는 {코드: 출처}
+    매핑을 받는다. 같은 종목은 한 번만 세고 출처는 최초 귀속을
+    고정한다(먼저 기록된 매수 출처가 이기고, 미상이면 나중에
+    확인된 출처로 채운다). 매수 출처가 아닌 값은 미상으로 둔다.
+    """
+    if not prior:
+        return []
+    if isinstance(prior, (str, bytes)):
+        prior = [prior.decode() if isinstance(prior, bytes) else prior]
+    if isinstance(prior, dict) and "stock_code" in prior:
+        prior = [prior]
+    if isinstance(prior, dict):
+        entries = [{"stock_code": code, "candidate_source": source}
+                   for code, source in prior.items()]
+    else:
+        entries = []
+        for entry in prior:
+            if isinstance(entry, dict):
+                entries.append(entry)
+            elif isinstance(entry, (list, tuple)) and entry:
+                entries.append({
+                    "stock_code": entry[0],
+                    "candidate_source": entry[1] if len(entry) > 1 else None})
+            else:
+                entries.append({"stock_code": entry,
+                                "candidate_source": None})
+    by_code: dict[str, dict] = {}
+    for entry in entries:
+        code = normalize_stock_code(entry.get("stock_code"))
+        if not code:
+            continue
+        source = entry.get("candidate_source")
+        if source not in BUY_SOURCES:
+            source = None
+        existing = by_code.get(code)
+        if existing is None:
+            by_code[code] = {
+                "stock_code": code,
+                "candidate_source": source,
+                "occupies_seat": entry.get("occupies_seat", True)
+                if isinstance(entry.get("occupies_seat", True), bool)
+                else True,
+            }
+        else:
+            if existing["candidate_source"] is None and source is not None:
+                existing["candidate_source"] = source
+            # 자리 점유는 한 번이라도 점유로 기록되면 유지한다.
+            _occ = entry.get("occupies_seat", True)
+            existing["occupies_seat"] = bool(
+                existing["occupies_seat"]
+                or (_occ if isinstance(_occ, bool) else True))
+    return list(by_code.values())
+
+
 def _num(value) -> float | None:
     if value is None or isinstance(value, bool):
         return None
@@ -141,11 +262,11 @@ def _num(value) -> float | None:
 
 def normalize_row(row: dict) -> dict:
     """candidate_inputs 행 또는 테스트 행을 공통 모양으로 맞춘다."""
-    companies = row.get("companies") or {}
-    code = str(row.get("stock_code") or companies.get("stock_code")
-               or "").strip().lstrip("A")
-    if code.isdigit():
-        code = code.zfill(6)
+    companies = row.get("companies")
+    if not isinstance(companies, dict):
+        companies = {}
+    code = normalize_stock_code(
+        row.get("stock_code") or companies.get("stock_code"))
     out = dict(row)
     out["stock_code"] = code
     out["corp_name"] = row.get("corp_name") or companies.get("corp_name")
@@ -188,10 +309,58 @@ def fetch_candidate_rows(page_size: int = 1000) -> dict[str, dict]:
         for raw in page:
             row = normalize_row(raw)
             if row["stock_code"]:
-                rows[row["stock_code"]] = row
+                prev = rows.get(row["stock_code"])
+                rows[row["stock_code"]] = (
+                    _worse_row(prev, row) if prev else row)
         if len(page) < page_size:
             return rows
         offset += page_size
+
+
+def _code_set(codes) -> set[str]:
+    """코드 집합 정규화. 검사와 같은 해석기(_raw_codes)를 쓴다."""
+    out = {normalize_stock_code(c) for c in _raw_codes(codes)}
+    out.discard("")
+    return out
+
+
+def _keyed_by_code(mapping: dict | None, kind: str = "market") -> dict:
+    """종목코드 키 dict의 키를 정규화한다(A 접두사 표기 차이 흡수).
+
+    같은 종목이 두 표기로 충돌하면 위험 판정이 사라지지 않게
+    나쁜 쪽을 남긴다: 공시는 경고 최댓값(불명 포함 시 차단),
+    단기는 PASS 아닌 쪽, 시장은 상충 시 제외(None).
+    """
+    if not isinstance(mapping, dict):
+        return {}
+    out = {}
+    for key, value in mapping.items():
+        code = normalize_stock_code(key)
+        if not code:
+            continue
+        if code not in out:
+            out[code] = value
+            continue
+        prev = out[code]
+        if kind == "disclosures":
+            def _w(v):
+                if isinstance(v, dict) and type(v.get("warning")) is int \
+                        and v["warning"] in (0, 1, 2):
+                    return v["warning"]
+                return None
+            pw, vw = _w(prev), _w(value)
+            out[code] = ({"warning": max(pw, vw)}
+                         if pw is not None and vw is not None
+                         else {"warning": None})
+        elif prev == value and type(prev) is type(value):
+            continue
+        elif kind == "short_terms":
+            def _d(v):
+                return v.get("decision") if isinstance(v, dict) else None
+            out[code] = prev if _d(prev) != "PASS" else value
+        else:
+            out[code] = None
+    return out
 
 
 def _percentiles(values: list[float | None], higher_is_better: bool) -> list[float]:
@@ -257,7 +426,7 @@ def add_quality_scores(items: list[dict]) -> list[dict]:
 
 
 def _market_metric(raw: dict | None) -> dict | None:
-    if not raw:
+    if not isinstance(raw, dict) or not raw:
         return None
     price = _num(raw.get("price", raw.get("last_close")))
     avg_value = _num(raw.get("avg_trading_value_20d_krw"))
@@ -265,12 +434,18 @@ def _market_metric(raw: dict | None) -> dict | None:
     surge = _num(raw.get("surge_ratio"))
     if surge is None and last_value is not None and avg_value:
         surge = last_value / avg_value
+    volatility = _num(raw.get("volatility_20d_pct"))
     return {
-        "price": int(abs(price)) if price else None,
-        "avg_trading_value_20d_krw": int(avg_value) if avg_value else None,
-        "last_trading_value_krw": int(last_value) if last_value else None,
-        "surge_ratio": round(surge, 3) if surge is not None else None,
-        "volatility_20d_pct": _num(raw.get("volatility_20d_pct")),
+        "price": int(price) if price and price > 0 else None,
+        "avg_trading_value_20d_krw": (
+            int(avg_value) if avg_value and avg_value > 0 else None),
+        "last_trading_value_krw": (
+            int(last_value) if last_value and last_value > 0 else None),
+        "surge_ratio": (round(surge, 3)
+                        if surge is not None and surge >= 0 else None),
+        "volatility_20d_pct": (
+            volatility if volatility is not None and volatility >= 0
+            else None),
     }
 
 
@@ -278,21 +453,27 @@ def _warning(disclosures: dict | None, code: str) -> int | None:
     if disclosures is None:
         return None
     item = disclosures.get(code)
-    if item is None:
+    if not isinstance(item, dict):
         return None
-    return int(item.get("warning") or 0)
+    warning = item.get("warning")
+    # 0.9를 int로 잘라 0(경고 없음)으로 만들지 않는다. 생산자는
+    # 정수만 내므로 정수가 아니면 미확인으로 막는다.
+    if type(warning) is not int or warning not in (0, 1, 2):
+        return None
+    return warning
 
 
 def _short_decision(short_terms: dict | None, code: str) -> str | None:
     if short_terms is None:
         return None
     item = short_terms.get(code)
-    return item.get("decision") if item else None
+    return item.get("decision") if isinstance(item, dict) else None
 
 
 def _eligible_queue(pool: list[dict], source: str,
                     market: dict, disclosures: dict | None,
-                    short_terms: dict | None) -> tuple[list[dict], dict]:
+                    short_terms: dict | None,
+                    run_day: date | None = None) -> tuple[list[dict], dict]:
     """공통 안전 조건을 적용하고 단계별 통과 수를 센다."""
     counts = {
         "pool": len(pool),
@@ -304,6 +485,15 @@ def _eligible_queue(pool: list[dict], source: str,
     eligible = []
     for row in pool:
         code = row["stock_code"]
+        if run_day is not None and row.get("snapshot_date"):
+            try:
+                _snap = date.fromisoformat(
+                    str(row["snapshot_date"])[:10])
+            except ValueError:
+                continue
+            _age = (run_day - _snap).days
+            if _age < 0 or _age > SNAPSHOT_MAX_AGE_DAYS:
+                continue
         metric = _market_metric(market.get(code))
         if metric is None:
             continue
@@ -370,7 +560,8 @@ def one_share_skip_record(item: dict, source: str,
     1차 금액이 주가와 같으면 1주를 살 수 있어 선택한다.
     """
     price = _num((item.get("market") or {}).get("price"))
-    if not price or price <= 0 or not capital_krw:
+    if not price or price <= 0 or not capital_krw \
+            or not math.isfinite(capital_krw):
         return None
     target_krw, first_tranche_krw = expected_amounts(item, capital_krw)
     if first_tranche_krw >= price:
@@ -406,29 +597,58 @@ def build_candidates(rows: dict[str, dict] | list[dict],
                      max_holdings: int = MAX_HOLDINGS,
                      liquidity_ranking_failed: bool = False,
                      ml_scores: dict | None = None,
-                     capital_krw: float = CAPITAL_KRW) -> dict:
+                     capital_krw: float = CAPITAL_KRW,
+                     prior_new_selections=None,
+                     reserved_codes: set[str] | None = None) -> dict:
     """순수 깔때기. 네트워크 없이 단계별 개수와 선택 결과를 낸다.
 
     rows는 전 종목 candidate_inputs 행, market은 종목별 시장 지표,
     disclosures/short_terms는 종목별 공시 경고/단기 판정이다.
     시장·공시·단기 자료가 없는 종목은 통과시키지 않는다(fail-closed).
+    prior_new_selections는 오늘 이미 계획·주문한 신규 종목으로,
+    하루 신규 6·출처당 3·최대 보유 20 자리에서 누적 차감한다
+    (재실행해도 상한이 리셋되지 않는다). reserved_codes는 신규
+    쿼터는 쓰지 않지만 자리만 점유하는 종목(확인형 분할 2차
+    대기 등)이다.
     """
-    market = market or {}
-    held_codes = set(held_codes or set())
-    banned_codes = set(banned_codes or set())
+    def _mat(x):
+        return list(x) if hasattr(x, "__next__") else x
+    prior_new_selections = _mat(prior_new_selections)
+    held_codes, banned_codes, reserved_codes = (
+        _mat(held_codes), _mat(banned_codes), _mat(reserved_codes))
+    invalid_inputs = invalid_code_inputs(
+        prior_new_selections, held_codes, banned_codes, reserved_codes)
+    market = _keyed_by_code(market)
+    disclosures = (_keyed_by_code(disclosures, "disclosures")
+                   if disclosures else disclosures)
+    short_terms = (_keyed_by_code(short_terms, "short_terms")
+                   if short_terms else short_terms)
+    held_codes = _code_set(held_codes)
+    banned_codes = _code_set(banned_codes)
+    prior_new = normalize_prior_new_selections(prior_new_selections)
+    prior_codes = {r["stock_code"] for r in prior_new}
+    reserved = _code_set(reserved_codes)
     if isinstance(rows, dict):
         all_rows = [normalize_row(r) for r in rows.values()]
     else:
         all_rows = [normalize_row(r) for r in rows]
-    # 같은 종목 중복 행은 마지막 것만 남긴다.
-    by_code = {r["stock_code"]: r for r in all_rows if r["stock_code"]}
+    # 같은 종목 중복 행은 더 나쁜 구간·낮은 Z″ 쪽을 남긴다.
+    # 마지막 행이 안전 구간으로 덮어써 차단을 우회하지 못하게 한다.
+    by_code: dict[str, dict] = {}
+    for r in all_rows:
+        code = r["stock_code"]
+        if not code:
+            continue
+        prev = by_code.get(code)
+        by_code[code] = _worse_row(prev, r) if prev else r
     # ML 브레이크 표시를 전 행에 붙인다. 점수가 없으면 표시만
     # missing으로 남고 대기열 순서는 품질 순서 그대로다.
     by_code = {code: annotate_ml_brake(row, ml_scores)
                for code, row in by_code.items()}
     all_rows = list(by_code.values())
     band_counts = Counter(r.get("band") or "unknown" for r in all_rows)
-    excluded = held_codes | banned_codes | WATCH_PANEL_CODES
+    excluded = (held_codes | banned_codes | WATCH_PANEL_CODES
+                | prior_codes | reserved)
     # 스냅샷 신선도: 가장 최신 snapshot_date 기준 3일 초과면 신규
     # 선택을 막는다. 날짜가 아예 없으면 여기서 막지 않고(테스트
     # 주입 등) 가드레일/실제 입력의 날짜로 판정한다.
@@ -444,6 +664,12 @@ def build_candidates(rows: dict[str, dict] | list[dict],
                 str(r.get("snapshot_date") or "")[:10]))
         except ValueError:
             continue
+    def _valid_snap(r):
+        try:
+            date.fromisoformat(str(r.get("snapshot_date") or "")[:10])
+            return True
+        except ValueError:
+            return False
     snapshot_date = max(_snap_dates) if _snap_dates else None
     snapshot_age_days = ((_run_day - snapshot_date).days
                          if snapshot_date else None)
@@ -463,7 +689,8 @@ def build_candidates(rows: dict[str, dict] | list[dict],
     ]
     gem_pool = [r for r in gem_profit if r["stock_code"] not in excluded]
     gem_queue, gem_counts = _eligible_queue(
-        gem_pool, SOURCE_HIDDEN_GEM, market, disclosures, short_terms)
+        gem_pool, SOURCE_HIDDEN_GEM, market, disclosures, short_terms,
+        run_day=_run_day)
 
     safe_grey = [r for r in all_rows if r.get("band") in ("safe", "grey")]
     if liquidity_ranking_failed:
@@ -471,8 +698,12 @@ def build_candidates(rows: dict[str, dict] | list[dict],
         # 다른 출처 종목을 핵심으로 라벨링하지 않는다.
         core_seed = []
     elif liquidity_seed_codes is not None:
-        seed_order = {code: i for i, code in enumerate(liquidity_seed_codes)}
-        core_seed = [by_code[code] for code in liquidity_seed_codes
+        _seeds = ([liquidity_seed_codes]
+                  if isinstance(liquidity_seed_codes, (str, bytes))
+                  else liquidity_seed_codes)
+        seed_codes = [normalize_stock_code(c) for c in _seeds]
+        seed_order = {code: i for i, code in enumerate(seed_codes)}
+        core_seed = [by_code[code] for code in seed_codes
                      if code in by_code
                      and by_code[code].get("band") in ("safe", "grey")]
         core_seed.sort(key=lambda r: (
@@ -495,7 +726,8 @@ def build_candidates(rows: dict[str, dict] | list[dict],
     core_seed = core_seed[:CORE_SEED_SIZE]
     core_pool = [r for r in core_seed if r["stock_code"] not in excluded]
     core_queue, core_counts = _eligible_queue(
-        core_pool, SOURCE_LIQUIDITY_CORE, market, disclosures, short_terms)
+        core_pool, SOURCE_LIQUIDITY_CORE, market, disclosures, short_terms,
+        run_day=_run_day)
 
     # 관심 급증은 감시 전용이다. 차단 구간이어도 기록은 하되 선택하지 않는다.
     surge = []
@@ -518,10 +750,33 @@ def build_candidates(rows: dict[str, dict] | list[dict],
         SOURCE_LIQUIDITY_CORE: core_queue,
         SOURCE_HIDDEN_GEM: gem_queue,
     }
-    if snapshot_blocked:
+    if snapshot_blocked or invalid_inputs:
         queues = {source: [] for source in queues}
-    seats = max(0, max_holdings - len(held_codes))
-    capacity = min(seats, MAX_NEW_PER_DAY)
+    # 자리: 보유 + 미체결 계획 등 자리 점유 기존 종목 + 예약 종목.
+    # 이미 보유가 된 기존 종목은 held_codes에 있어 이중으로 세지
+    # 않는다. 당일 매도한 종목은 daily_run이 occupies_seat=False로
+    # 넘겨 자리는 비지만 하루 쿼터 사용량은 그대로 남는다.
+    if isinstance(max_holdings, bool) \
+            or not isinstance(max_holdings, int) or max_holdings < 0:
+        max_holdings = 0
+    max_holdings = min(max_holdings, MAX_HOLDINGS)
+    seat_occupied = held_codes | reserved | {
+        r["stock_code"] for r in prior_new if r["occupies_seat"]}
+    seats = max(0, max_holdings - len(seat_occupied))
+    prior_by_source = Counter(
+        r["candidate_source"] for r in prior_new
+        if r["candidate_source"] in BUY_SOURCES)
+    prior_unknown_source = sum(
+        1 for r in prior_new if r["candidate_source"] is None)
+    capacity = min(seats, max(0, MAX_NEW_PER_DAY - len(prior_new)))
+    if isinstance(capital_krw, bool) \
+            or not isinstance(capital_krw, (int, float)) \
+            or not math.isfinite(capital_krw) or capital_krw <= 0:
+        # 자본금을 모르면 1주 판정도 예상 금액도 만들 수 없어
+        # 신규 선택을 하지 않는다(NaN 크래시 방지 포함).
+        capacity = 0
+    if invalid_inputs:
+        capacity = 0
     priority = _source_priority(run_date)
     selected: list[dict] = []
     selected_codes: set[str] = set()
@@ -530,7 +785,14 @@ def build_candidates(rows: dict[str, dict] | list[dict],
     # 출처를 번갈아 뽑는다: 자리가 적어도 한 출처가 독점하지 않고,
     # 중복 종목과 1주도 못 사는 종목(N4)은 건너뛰고 같은 출처
     # 다음 순위를 탐색한다. 건너뛴 종목은 출처 쿼터를 쓰지 않는다.
-    taken_by_source = {source: 0 for source in priority}
+    # 출처별 누적: 오늘 이미 쓴 개수에서 시작한다. 출처 미상은
+    # 어느 출처였는지 몰라 두 출처 모두에서 차감한다(fail-closed).
+    taken_by_source = {
+        source: prior_by_source.get(source, 0) + prior_unknown_source
+        for source in priority}
+    remaining_by_source_before = {
+        source: max(0, MAX_NEW_PER_SOURCE - taken_by_source[source])
+        for source in BUY_SOURCES}
     while len(selected) < capacity:
         progressed = False
         for source in priority:
@@ -593,6 +855,24 @@ def build_candidates(rows: dict[str, dict] | list[dict],
         "held_count": len(held_codes),
         "max_holdings": max_holdings,
         "seats": seats,
+        "seat_occupied_count": len(seat_occupied),
+        "reserved_codes": sorted(reserved),
+        # 하루 누적 상한 차감 내역(재실행 리셋 방지 증거).
+        "prior_new_count": len(prior_new),
+        "prior_new_codes": sorted(prior_codes),
+        "prior_new_by_source": {
+            source: prior_by_source.get(source, 0)
+            for source in BUY_SOURCES},
+        "prior_new_unknown_source_count": prior_unknown_source,
+        "max_new_per_day": MAX_NEW_PER_DAY,
+        "max_new_per_source": MAX_NEW_PER_SOURCE,
+        "remaining_new_capacity": capacity,
+        "invalid_exclusion_inputs": [repr(c) for c in invalid_inputs],
+        "remaining_by_source_before_selection":
+            remaining_by_source_before,
+        "remaining_by_source": {
+            source: max(0, MAX_NEW_PER_SOURCE - taken_by_source[source])
+            for source in BUY_SOURCES},
         "new_capacity": capacity,
         "source_priority": list(priority),
         "hidden_gem": {
@@ -635,9 +915,19 @@ def build_candidates(rows: dict[str, dict] | list[dict],
                           if snapshot_date else None),
         "snapshot_age_days": snapshot_age_days,
         "snapshot_blocked": snapshot_blocked,
+        "snapshot_future_count": sum(
+            1 for d in _snap_dates if d > _run_day),
+        "snapshot_stale_count": sum(
+            1 for d in _snap_dates
+            if (_run_day - d).days > SNAPSHOT_MAX_AGE_DAYS),
+        "snapshot_missing_count": sum(
+            1 for r in all_rows if not r.get("snapshot_date")),
+        "snapshot_invalid_count": sum(
+            1 for r in all_rows if r.get("snapshot_date") and not _valid_snap(r)),
     }
     return {
         "rule_version": RULE_VERSION,
+        "prior_new_selections": prior_new,
         "selected": selected,
         "skipped": skipped,
         "queues": queues,
@@ -674,7 +964,9 @@ def collect_candidate_inputs(rows: dict[str, dict], client,
                              banned_codes: set[str] | None = None,
                              disclosure_checker=None,
                              run_date: str | None = None,
-                             ml_scores: dict | None = None) -> dict:
+                             ml_scores: dict | None = None,
+                             prior_new_selections=None,
+                             reserved_codes: set[str] | None = None) -> dict:
     """실제 실행용 입력 수집. DB 필터를 먼저 적용해 일봉 호출을 줄인다.
 
     유동성 핵심 씨앗은 키움 거래대금 상위 순위(ka10032)에서 받고,
@@ -683,9 +975,15 @@ def collect_candidate_inputs(rows: dict[str, dict], client,
     일봉으로 검증한다. 주문은 하지 않는다.
     """
     today = date.fromisoformat(run_date) if run_date else date.today()
-    held_codes = set(held_codes or set())
-    banned_codes = set(banned_codes or set())
-    excluded = held_codes | banned_codes | WATCH_PANEL_CODES
+    held_codes = _code_set(held_codes)
+    banned_codes = _code_set(banned_codes)
+    # 오늘 이미 계획·주문한 신규 종목과 자리 예약 종목은 다시
+    # 후보로 수집하지 않는다(누적 상한 차감과 같은 제외 집합).
+    prior_codes = {r["stock_code"] for r in
+                   normalize_prior_new_selections(prior_new_selections)}
+    reserved = _code_set(reserved_codes)
+    excluded = (held_codes | banned_codes | WATCH_PANEL_CODES
+                | prior_codes | reserved)
     # 숨은 진주 예비 순서에도 ML 후순위를 적용해, 브레이크 종목만
     # 먼저 확인하다 대기열이 차서 비브레이크 종목을 못 보는 일을 막는다.
     by_code = {code: annotate_ml_brake(normalize_row(row), ml_scores)
@@ -726,7 +1024,7 @@ def collect_candidate_inputs(rows: dict[str, dict], client,
     if client is not None and hasattr(client, "trading_value_ranking"):
         try:
             ranking = client.trading_value_ranking()
-            seed_codes = [str(r.get("stock_code") or "").lstrip("A").zfill(6)
+            seed_codes = [normalize_stock_code(r.get("stock_code"))
                           for r in ranking if r.get("stock_code")]
             fetch_counts["ranking_rows"] = len(seed_codes)
             if not seed_codes:
@@ -782,7 +1080,8 @@ def collect_candidate_inputs(rows: dict[str, dict], client,
                 and _short_decision(short_terms, r["stock_code"]) == "PASS"
             ])
             queue, _counts = _eligible_queue(
-                gem_pool, SOURCE_HIDDEN_GEM, market, disclosures, short_terms)
+                gem_pool, SOURCE_HIDDEN_GEM, market, disclosures,
+                short_terms, run_day=today)
             eligible = len(queue)
             fetch_counts["hidden_gem_batches"] += 1
             if eligible >= QUEUE_SIZE:
@@ -796,6 +1095,110 @@ def collect_candidate_inputs(rows: dict[str, dict], client,
         "liquidity_ranking_failed": ranking_failed,
         "fetch_counts": dict(fetch_counts),
     }
+
+
+def _quota_test_inputs():
+    """누적 상한 테스트용 입력: 숨은 진주·유동성 핵심 대기열이 찬다."""
+    rows, market, disclosures, short_terms = {}, {}, {}, {}
+    for i in range(100):
+        code = f"{i + 1:06d}"
+        rows[code] = {
+            "stock_code": code, "corp_name": f"회사{code}",
+            "band": "safe", "z2": 20 - i * 0.1,
+            "prev_z2": 19.5 - i * 0.1, "impairment_pct": -10.0,
+            "bsns_year": 2025, "snapshot_date": "2026-12-30",
+            "operating_profit": 100, "prev_operating_profit": 90,
+            "revenue": 1000, "operating_margin_pct": 10.0,
+            "debt_ratio_pct": 50.0}
+        market[code] = {"price": 10_000,
+                        "avg_trading_value_20d_krw": 1_000_000_000,
+                        "last_trading_value_krw": 1_000_000_000,
+                        "surge_ratio": 1.0, "volatility_20d_pct": 1.0}
+        disclosures[code] = {"warning": 0}
+        short_terms[code] = {"decision": "PASS"}
+    seed = []
+    for i in range(10):
+        code = f"100{i + 1:03d}"
+        seed.append(code)
+        rows[code] = dict(rows["000001"], stock_code=code,
+                          corp_name=f"회사{code}", band="grey", z2=1.0)
+        market[code] = dict(market["000001"],
+                            avg_trading_value_20d_krw=5_000_000_000)
+        disclosures[code] = {"warning": 0}
+        short_terms[code] = {"decision": "PASS"}
+    return rows, market, disclosures, short_terms, seed
+
+
+def test_prior_new_selections_deduct_daily_and_source_quota():
+    rows, market, disclosures, short_terms, seed = _quota_test_inputs()
+    prior = [
+        {"stock_code": "900001", "candidate_source": SOURCE_HIDDEN_GEM},
+        {"stock_code": "900002", "candidate_source": SOURCE_LIQUIDITY_CORE},
+    ]
+    result = build_candidates(
+        rows, market=market, disclosures=disclosures,
+        short_terms=short_terms, liquidity_seed_codes=seed,
+        run_date="2026-12-31", prior_new_selections=prior)
+    selected = result["selected"]
+    # 하루 6 중 2개를 이미 썼으므로 이번 실행은 4개, 출처당 합계 3 이하.
+    assert len(selected) == 4, selected
+    by_source = Counter(r["candidate_source"] for r in selected)
+    assert by_source[SOURCE_HIDDEN_GEM] <= 2
+    assert by_source[SOURCE_LIQUIDITY_CORE] <= 2
+    assert not ({"900001", "900002"}
+                & {r["stock_code"] for r in selected})
+    counts = result["stage_counts"]
+    assert counts["prior_new_count"] == 2
+    assert counts["remaining_new_capacity"] == 4
+
+
+def test_prior_new_exhausted_and_unknown_source_fail_closed():
+    rows, market, disclosures, short_terms, seed = _quota_test_inputs()
+    six = [{"stock_code": f"90000{i}",
+            "candidate_source": BUY_SOURCES[i % 2]} for i in range(6)]
+    result = build_candidates(
+        rows, market=market, disclosures=disclosures,
+        short_terms=short_terms, liquidity_seed_codes=seed,
+        run_date="2026-12-31", prior_new_selections=six)
+    assert result["selected"] == []
+    # 출처 미상 1개는 두 출처 모두에서 차감돼 이번 선택은 2+2=4개 이하.
+    result = build_candidates(
+        rows, market=market, disclosures=disclosures,
+        short_terms=short_terms, liquidity_seed_codes=seed,
+        run_date="2026-12-31",
+        prior_new_selections=[{"stock_code": "900001"}])
+    assert len(result["selected"]) == 4, result["selected"]
+    assert result["stage_counts"]["prior_new_unknown_source_count"] == 1
+
+
+def test_unfilled_prior_occupies_holding_seat():
+    rows, market, disclosures, short_terms, seed = _quota_test_inputs()
+    held = {f"800{i:03d}" for i in range(19)}
+    prior = [{"stock_code": "900001",
+              "candidate_source": SOURCE_HIDDEN_GEM}]
+    result = build_candidates(
+        rows, market=market, disclosures=disclosures,
+        short_terms=short_terms, held_codes=held,
+        liquidity_seed_codes=seed, run_date="2026-12-31",
+        prior_new_selections=prior)
+    # 보유 19 + 미체결 계획 1 = 자리 20개가 차서 신규 0.
+    assert result["stage_counts"]["seats"] == 0
+    assert result["selected"] == []
+    # 그 종목이 체결돼 보유에 들어오면 이중으로 세지 않는다.
+    result = build_candidates(
+        rows, market=market, disclosures=disclosures,
+        short_terms=short_terms, held_codes=held | {"900001"},
+        liquidity_seed_codes=seed, run_date="2026-12-31",
+        prior_new_selections=prior)
+    assert result["stage_counts"]["seats"] == 0  # 보유 20
+    result = build_candidates(
+        rows, market=market, disclosures=disclosures,
+        short_terms=short_terms,
+        held_codes={f"800{i:03d}" for i in range(18)} | {"900001"},
+        liquidity_seed_codes=seed, run_date="2026-12-31",
+        prior_new_selections=prior)
+    assert result["stage_counts"]["seats"] == 1
+    assert len(result["selected"]) == 1
 
 
 def main() -> None:

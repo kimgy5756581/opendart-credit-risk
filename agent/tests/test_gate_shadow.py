@@ -341,7 +341,7 @@ class GateShadowTest(unittest.TestCase):
     def test_caller_shadow_key_uses_order_boundary(self):
         from execution_window import _checksum, orderable_item
         from summary import gate_shadow_eligible
-        for planned, tranche in ((10000000, 1), (10000001, 1),
+        for planned, tranche in ((500000, 1), (500001, 1),
                                  (500000, 3), (500000.0, 1),
                                  (None, 1), (500000, 2)):
             eligible = orderable_item(planned, tranche)
@@ -421,7 +421,8 @@ class GateShadowTest(unittest.TestCase):
         by = {r["combo"]: r for r in result["combos"]}
         self.assertEqual(by["-5/+7"]["n_5d"], 1)
         self.assertEqual(by["-5/+7"]["portfolio_5d_pct"], 0.0)
-        self.assertEqual(by["-7/+7"]["portfolio_5d_pct"], 5.0)
+        # E4: 계획 50만원 중 53주×9,400=498,200원만 투자돼 현금 드래그 반영.
+        self.assertEqual(by["-7/+7"]["portfolio_5d_pct"], 4.982)
         self.assertEqual(by["-5/+7"]["diverged_mature_5d_vs_live"], 0)
         self.assertEqual(by["-7/+7"]["diverged_mature_5d_vs_live"], 1)
 
@@ -441,9 +442,11 @@ class GateShadowTest(unittest.TestCase):
                    "000660": [("2026-12-31", 1000.0)] +
                    [(f"2027-01-0{d}", 1000.0) for d in (4, 5, 6, 7, 8)]}
         result = analyze(records, stalled)
+        # E6: 재개 후 종가가 있어도 주 분석에는 넣지 않고 따로 센다.
         self.assertTrue(all(r["n_5d"] == 0 for r in result["combos"]))
-        self.assertEqual(result["maturity_counts"]["5d"]["stalled"], 1)
-        self.assertEqual(result["stalled_diverged_5d"], 1)
+        self.assertEqual(
+            result["maturity_counts"]["5d"]["stalled_resolved"], 1)
+        self.assertEqual(result["stalled_diverged_5d"], 0)
         # prices={}는 분석 요청이나 유효 가격 없음, None은 미요청.
         empty = analyze(records, {})
         self.assertTrue(all(r["n_5d"] == 0 for r in empty["combos"]))

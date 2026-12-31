@@ -17,6 +17,8 @@ ML 브레이크는 그 아래로 줄인다. 확신 배수는 상한을 넘기지
 """
 from __future__ import annotations
 
+import math
+
 from config import BASE_RISK_BUDGET, MAIN_CAP_PCT, SEAT_PCT
 
 # 구간 기본 위험량은 백테스트 구간별 1년 이벤트율 비율에서 왔다.
@@ -69,8 +71,11 @@ def normalize_warning(value) -> int:
     if value is None or isinstance(value, bool):
         return 0
     try:
-        level = int(float(value)) if isinstance(value, str) else int(value)
-    except (TypeError, ValueError):
+        f = float(value)
+        if not math.isfinite(f):
+            return 2  # 깨진 경고는 강한 경고로 취급(축소 방향)
+        level = int(f)
+    except (TypeError, ValueError, OverflowError):
         return 0
     return max(0, min(2, level))
 
@@ -82,6 +87,12 @@ def base_risk_units(item: dict) -> float:
         raise ValueError(f"주문 대상이 아닌 구간: {band}")
     risk = BASE_RISK[band]
     z2 = item.get("z2")
+    try:
+        z2 = float(z2) if z2 is not None else None
+    except (TypeError, ValueError):
+        z2 = None
+    if z2 is not None and not math.isfinite(z2):
+        z2 = None
     if z2 is None:
         risk += MISSING_Z2_ADD  # 점수 없음은 안전이 아님
     else:
@@ -109,8 +120,6 @@ def conviction_multiplier(item: dict) -> float:
     민감도 확인: 배수 곡선을 선형/볼록/상한 2배로 바꿔 판단
     로그의 목표 비중과 현금 비중 변화를 비교한다.
     """
-    if item.get("band") != "safe" or item.get("ml_brake"):
-        return 1.0
     raw = item.get("quality_score")
     if raw is None:
         raw = item.get("candidate_quality_score")
@@ -118,8 +127,15 @@ def conviction_multiplier(item: dict) -> float:
         quality = float(raw)
     except (TypeError, ValueError):
         return 1.0
+    if not math.isfinite(quality):
+        return 1.0
     quality = max(0.0, min(100.0, quality))
-    return round((quality / 50.0) ** 2, 4)
+    mult = round((quality / 50.0) ** 2, 4)
+    # grey·ML 브레이크는 감액만 보존: 배수를 1로 복원해 저품질
+    # 감액을 지우지 않는다(축소 전용 불변식).
+    if item.get("band") != "safe" or item.get("ml_brake"):
+        return min(1.0, mult)
+    return mult
 
 
 
@@ -142,6 +158,9 @@ def allocate(items: list[dict], total_budget: float = DEFAULT_BUDGET,
     """
     if not items:
         return []
+    if not (math.isfinite(total_budget) and math.isfinite(cap_pct)
+            and math.isfinite(risk_cap) and math.isfinite(base_pct)):
+        raise ValueError("배분 상수가 유한하지 않음")
     enriched = []
     for item in items:
         e = dict(item)

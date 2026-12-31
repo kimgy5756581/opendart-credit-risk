@@ -173,14 +173,16 @@ class LlmWarningsFileTest(unittest.TestCase):
         self.assertEqual(assessment["warning"], 1)
         with tempfile.TemporaryDirectory() as d:
             # 인용 없이 상향 -> 거부
-            path = self._write(d, {"005930": {"warning": 2}})
+            path = self._write(d, {"date": TODAY.isoformat(),
+                                   "warnings": {"005930": {"warning": 2}}})
             out = apply_llm_warnings_file({"005930": assessment}, path,
                                           today=TODAY)
             self.assertEqual(out["005930"]["warning"], 1)
             self.assertIn("llm_uplift_rejected", out["005930"])
             # 낮게 매겨도 규칙 단계 아래로 내리지 않는다
-            path = self._write(d, {"005930": {
-                "warning": 0, "cited_rcept_no": "20261230000001"}})
+            path = self._write(d, {"date": TODAY.isoformat(),
+                "warnings": {"005930": {
+                    "warning": 0, "cited_rcept_no": "20261230000001"}}})
             out = apply_llm_warnings_file({"005930": assessment}, path,
                                           today=TODAY)
             self.assertEqual(out["005930"]["warning"], 1)
@@ -200,8 +202,9 @@ class LlmWarningsFileTest(unittest.TestCase):
     def test_check_disclosures_reads_file_and_daily_run_applies(self):
         events = [ev("trading_halt", 1, 60)]
         with tempfile.TemporaryDirectory() as d:
-            path = self._write(d, {"005930": {
-                "warning": 2, "cited_rcept_no": "20261230000001"}})
+            path = self._write(d, {"date": TODAY.isoformat(),
+                "warnings": {"005930": {
+                    "warning": 2, "cited_rcept_no": "20261230000001"}}})
             result = check_disclosures(["005930"], events=events,
                                        today=TODAY,
                                        llm_warnings_path=path)

@@ -17,7 +17,7 @@ from summary import load_logs, summarize  # noqa: E402
 DATE = "2026-12-30"
 
 
-def decision(code="005930", amount=1_000_001, blocked=False,
+def decision(code="005930", amount=999_999, blocked=False,
              status="dry_run", verdict="PASS", held=False):
     return {"record_type": "decision", "stock_code": code,
             "corp_name": "삼성전자", "band": "safe", "weight_pct": 10.0,
@@ -50,9 +50,9 @@ class BuildPlanTest(unittest.TestCase):
         plan = build_plan([decision()], DATE)
         item = plan["items"][0]
         self.assertEqual(item["tranche"], 1)
-        self.assertEqual(item["target_amount_krw"], 1_000_001)
-        self.assertEqual(item["planned_amount_krw"], 500_001)  # 절반 올림
-        self.assertEqual(item["remaining_after_krw"], 500_000)
+        self.assertEqual(item["target_amount_krw"], 999_999)
+        self.assertEqual(item["planned_amount_krw"], 500_000)  # 절반 올림
+        self.assertEqual(item["remaining_after_krw"], 499_999)
         self.assertEqual(item["status"], "pending")
         self.assertTrue(verify_plan(plan))
         self.assertEqual(plan["window"],
@@ -341,7 +341,7 @@ class StagedStateFileTest(unittest.TestCase):
             save_plan(d, plan)
             state = load_staged_state(d, DATE)
             self.assertEqual(state["005930"]["remaining_amount_krw"],
-                             500_000)
+                             499_999)
             self.assertEqual(load_plan(d, "2026-12-29")["plan_date"],
                              "2026-12-29")
 

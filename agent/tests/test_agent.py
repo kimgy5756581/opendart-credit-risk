@@ -95,10 +95,8 @@ class KiwoomTest(unittest.TestCase):
         os.environ["KIWOOM_APP_KEY"] = "test"
         os.environ["KIWOOM_SECRET_KEY"] = "test"
         os.environ["KIWOOM_MOCK"] = "0"
-        c = KiwoomClient()
-        self.assertEqual(c.order("005930", 1)["status"], "dry_run")
         with self.assertRaises(RuntimeError):
-            c.order("005930", 1, dry_run=False)
+            KiwoomClient()  # 모의 전용: 실서버 클라이언트 생성 거부
 
 
     def _client_with_fake_clock(self):

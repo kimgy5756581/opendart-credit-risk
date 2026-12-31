@@ -558,10 +558,9 @@ def _apply_llm_level(assessment: dict, llm_level, cited,
     current = int(assessment.get("warning") or 0)
     if llm_level is None or isinstance(llm_level, bool):
         return assessment
-    try:
-        llm_level = int(llm_level)
-    except (TypeError, ValueError):
-        return assessment
+    if type(llm_level) is not int:
+        return dict(assessment, llm_uplift_rejected=(
+            f"LLM 경고 단계 {llm_level!r} 거부: 정수 0/1/2만 허용"))
     if llm_level not in (0, 1, 2):
         return dict(assessment, llm_uplift_rejected=(
             f"LLM 경고 단계 {llm_level} 거부: 0/1/2만 허용"))
@@ -598,22 +597,20 @@ def apply_llm_uplift(assessment: dict, llm_text: str) -> dict:
 
 
 def _normalize_llm_warning_entries(data, today: date) -> dict[str, dict]:
-    """경고 파일 내용 -> {종목코드: entry}. 형식이 달라도 받아준다."""
-    if isinstance(data, dict) and isinstance(data.get("warnings"),
-                                             (dict, list)):
-        file_date = str(data.get("date") or data.get("generated_at")
-                        or "")[:10]
-        if file_date and file_date != today.isoformat():
-            return {}  # 오래된 경고 파일은 재사용하지 않는다
-        data = data["warnings"]
-    entries: dict[str, dict] = {}
-    if isinstance(data, dict):
-        items = data.items()
-    elif isinstance(data, list):
-        items = [(e.get("stock_code") or e.get("code"), e)
-                 for e in data if isinstance(e, dict)]
-    else:
+    """경고 파일 내용 -> {종목코드: entry}.
+
+    생산자는 llm_warning_pipeline.synthesize 하나뿐이라 형식은
+    {"date": 오늘, "warnings": {종목코드: entry}}만 허용한다.
+    날짜 없는 파일·옛 형식은 오래된 판단이 무기한 재사용되므로
+    거부한다(규칙 경고만으로 동작).
+    """
+    if not isinstance(data, dict) \
+            or not isinstance(data.get("warnings"), dict):
         return {}
+    if data.get("date") != today.isoformat():
+        return {}  # 날짜 없거나 오래된 경고 파일은 재사용하지 않는다
+    entries: dict[str, dict] = {}
+    items = data["warnings"].items()
     for code, entry in items:
         if not code:
             continue

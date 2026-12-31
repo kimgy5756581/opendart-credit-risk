@@ -250,10 +250,30 @@ class IntradayDedupLogTest(unittest.TestCase):
             with open(os.path.join(d, "intraday-20261230.jsonl"),
                       encoding="utf-8") as fh:
                 lines = [json.loads(line) for line in fh]
-            self.assertEqual(len(lines), 2)
-            self.assertEqual(lines[0]["record_type"], "intraday")
+            # 의도 기록 1줄 + 감시 기록 2줄. 의도는 결과와 짝지어진다.
+            self.assertEqual(len(lines), 3)
+            self.assertEqual(lines[0]["record_type"], "order_intent")
+            self.assertEqual(lines[1]["record_type"], "intraday")
+            self.assertEqual(lines[0]["intent_id"],
+                             lines[1]["intent_id"])
             keys = load_sold_trigger_keys(d)
             self.assertIn("sev3:005930:20261230000001", keys)
+
+    def test_stale_trigger_keys_still_blocked_in_lock(self):
+        # 실행 초기에 읽은 완료 트리거가 낡아 있어도(동시 실행이
+        # 그 사이 접수 완료) 잠금 재확인이 중복 매도를 막는다.
+        client = FakeClient()
+        with tempfile.TemporaryDirectory() as d:
+            kwargs = dict(
+                holdings=[dict(HOLDING)], execute=True, client=client,
+                scores={"005930": score("safe", 5)},
+                disclosures={"005930": disclosure(2, [sev3_event(0)])},
+                log_dir=d, run_date=RUN_DATE)
+            first = run_intraday(**kwargs)
+            self.assertTrue(first[0]["sold"])
+            second = run_intraday(sold_trigger_keys=set(), **kwargs)
+            self.assertFalse(second[0]["sold"])
+            self.assertEqual(len(client.orders), 1)
 
     def test_tradeable_qty_caps_sell(self):
         client = FakeClient()

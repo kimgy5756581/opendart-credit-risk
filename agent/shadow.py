@@ -82,7 +82,7 @@ from __future__ import annotations
 import json
 import os
 
-from config import (BASE_RISK_BUDGET, MAIN_BASE_PCT, MAIN_CAP_PCT,
+from config import (BASE_RISK_BUDGET, CAPITAL_KRW, MAIN_BASE_PCT, MAIN_CAP_PCT,
                     MAIN_RISK_CAP_PCT, MAX_HOLDINGS,
                     MAX_NEW_PER_DAY, MAX_NEW_PER_SOURCE, SEAT_PCT,
                     SHADOW_BOLD_BASE_PCT, SHADOW_BOLD_BUDGET,
@@ -91,7 +91,7 @@ from config import (BASE_RISK_BUDGET, MAIN_BASE_PCT, MAIN_CAP_PCT,
                     SHADOW_CAUTIOUS_BUDGET, SHADOW_CAUTIOUS_CAP_PCT,
                     SHADOW_CAUTIOUS_MULTIPLIER, SHADOW_CAUTIOUS_RISK_CAP)
 from ml_brake import apply_ml_brake, ml_fields
-from risk_budget import allocate
+from risk_budget import allocate, normalize_warning
 from sell_rules import plan_sells
 from short_term import apply_short_term
 
@@ -320,6 +320,81 @@ def _position_value(positions: dict, prices: dict) -> float:
     return total
 
 
+# 본판단이 거부한 ML 점수 상태. 그림자 재판정(embedded 재적용)은
+# ml_percentile/ml_top_decile만 보고 날짜를 항목 날짜로 바꿔
+# 브레이크를 되살리므로, 이 상태는 프로필 재판정에서 상속한다.
+_ML_REJECTED_STATUSES = ("snapshot_mismatch", "missing",
+                         "not_rule_pass")
+
+
+def _base_warning(item: dict) -> int:
+    """ML 가산 전 공시/LLM 경고. 본체 가산이 섞인 llm_warning을
+    그대로 쓰면 ml_no_brake 대조군이 오염되므로 가산 전 값에서
+    프로필별로 다시 계산한다."""
+    if item.get("warning_before_ml") is not None:
+        return normalize_warning(item["warning_before_ml"])
+    uplift = item.get("ml_warning_uplift")
+    if uplift:
+        try:
+            return normalize_warning(
+                normalize_warning(item.get("llm_warning", 0))
+                - int(uplift))
+        except (TypeError, ValueError):
+            pass
+    if item.get("ml_brake") \
+            and item.get("disclosure_warning") is not None:
+        return normalize_warning(item["disclosure_warning"])
+    return normalize_warning(item.get("llm_warning", 0))
+
+
+def _ml_score_rejected(item: dict) -> str | None:
+    """거부된 점수면 거부 사유 상태, 아니면 None."""
+    status = item.get("ml_score_status")
+    if status in _ML_REJECTED_STATUSES:
+        return status
+    ml_date = str(item.get("ml_snapshot_date") or "")[:10]
+    item_date = str(item.get("snapshot_date") or "")[:10]
+    if ml_date and item_date and ml_date != item_date:
+        return "snapshot_mismatch"
+    return None
+
+
+def _apply_profile_ml(item: dict, enabled: bool) -> dict:
+    """프로필 조건으로 ML 브레이크를 독립 적용한 복사본.
+
+    입력 llm_warning에 본체 ML 가산이 이미 섞여 있어도 가산 전
+    경고에서 다시 계산하므로 ml_no_brake는 가산이 빠지고,
+    브레이크 켠 프로필은 한 번만 가산된다. 본판단이 거부한
+    점수(snapshot_mismatch 등)는 어떤 프로필에서도 되살리지
+    않는다(점수 필드는 기록용으로만 남기고 ml_brake=False).
+    """
+    row = dict(item)
+    base = _base_warning(row)
+    row["llm_warning"] = base
+    row["disclosure_warning"] = base
+    rejected = _ml_score_rejected(row)
+    if rejected is None:
+        return apply_ml_brake([row], enabled=enabled)[0]
+    saved = {k: row.get(k) for k in (
+        "ml_score", "ml_percentile", "ml_rank", "ml_pass_count",
+        "ml_top_decile", "ml_model_version", "ml_model_hash",
+        "ml_snapshot_date")}
+    for key in ("ml_score", "ml_percentile", "ml_rank",
+                "ml_pass_count"):
+        row[key] = None
+    row["ml_top_decile"] = False
+    out = apply_ml_brake([row], enabled=enabled)[0]
+    out.update(saved)
+    out["ml_brake"] = False
+    out["ml_score_status"] = rejected
+    out["ml_warning_uplift"] = 0
+    out["disclosure_warning"] = base
+    out["warning_before_ml"] = base
+    out["warning_after_ml"] = base
+    out["llm_warning"] = base
+    return out
+
+
 def _candidate_cost(cfg: dict, item: dict,
                     equity: float) -> tuple[float, int, int]:
     """후보 1종목의 위험 예산 사용량, 1차 계획 금액, 예상 목표 금액.
@@ -329,8 +404,8 @@ def _candidate_cost(cfg: dict, item: dict,
     유형 차이는 배수 파생 값(base_pct/risk_cap)에서만 나온다.
     1차 계획 금액은 확인형 분할 첫날 금액으로 목표의 절반이다.
     """
-    entry = apply_ml_brake(
-        [dict(item)], enabled=cfg.get("ml_brake_enabled", True))[0]
+    entry = _apply_profile_ml(
+        item, enabled=cfg.get("ml_brake_enabled", True))
     alloc = allocate([entry], total_budget=1e18,
                      cap_pct=cfg["cap_pct"], risk_cap=cfg["risk_cap"],
                      base_pct=cfg["base_pct"])[0]
@@ -513,9 +588,8 @@ def _targets(profile_cfg: dict, pass_items: list[dict],
         if code not in prices:
             missing.append(code)
             continue
-        entry = apply_ml_brake(
-            [dict(item)], enabled=profile_cfg.get(
-                "ml_brake_enabled", True))[0]
+        entry = _apply_profile_ml(
+            item, enabled=profile_cfg.get("ml_brake_enabled", True))
         if profile_cfg["grey_base_risk_as_safe"] and entry.get("band") == "grey":
             # grey 허용 확대: 구간 기본 위험량만 safe로 계산한다.
             # 원래 구간은 original_band에 남겨 기록에서 구분한다.
@@ -757,7 +831,9 @@ def _run_profile(name: str, cfg: dict, profile: dict,
     stale = [c for c in positions if c not in prices]
 
     # 정상 목표 비중(경고 0 기준): plan_sells 경고 축소의 기준이다.
-    normal_items = [dict(p, llm_warning=0, disclosure_warning=0)
+    normal_items = [dict(p, llm_warning=0, disclosure_warning=0,
+                         warning_before_ml=0, warning_after_ml=0,
+                         ml_warning_uplift=0)
                     for p in pass_items]
     _nt, normal_details, _nm = _targets(
         cfg, normal_items, {}, prices, equity_before, positions,
@@ -826,8 +902,14 @@ def _run_profile(name: str, cfg: dict, profile: dict,
                 "corp_name": item.get("corp_name"),
             }
             disclosures[code] = {
+                # 매도 경고도 프로필별로 독립 계산한다. 공통 입력의
+                # llm_warning(본체 ML 가산 포함)을 그대로 넘기면
+                # ml_no_brake까지 경고 축소 매도를 한다.
                 "warning": 0 if code in disclosure_failed
-                           else item.get("llm_warning", 0),
+                           else _apply_profile_ml(
+                               item, enabled=cfg.get(
+                                   "ml_brake_enabled", True)
+                           )["llm_warning"],
                 "events": [] if code in disclosure_failed
                           else item.get("disclosure_events") or [],
                 "reason": item.get("disclosure_reason", ""),
@@ -1190,7 +1272,7 @@ def run_shadow(pass_items: list[dict],
                prices: dict | None = None,
                run_date: str = "",
                run_at: str = "",
-               capital: int = 10_000_000,
+               capital: int = CAPITAL_KRW,
                log_dir: str | None = None,
                state: dict | None = None,
                banned_codes: set[str] | None = None,
@@ -1236,8 +1318,8 @@ def run_shadow(pass_items: list[dict],
                              and p["stock_code"] in clean]
             held_budget_used = sum(
                 a["budget_used"] for a in allocate(
-                    [apply_ml_brake([p], enabled=cfg.get(
-                        "ml_brake_enabled", True))[0]
+                    [_apply_profile_ml(p, enabled=cfg.get(
+                        "ml_brake_enabled", True))
                      for p in held_eligible],
                     total_budget=1e18, cap_pct=cfg["cap_pct"],
                     risk_cap=cfg["risk_cap"],
