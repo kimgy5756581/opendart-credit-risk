@@ -74,5 +74,41 @@ class TestOssFdr(unittest.TestCase):
             )
 
 
+    def test_retroactive_manifest_marks_unrecoverable_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pairs = [[1700000000, 1000.0], [1700086400, 1010.0]]
+            (tmp_path / "001140.json").write_text(
+                json.dumps({"code": "001140", "suffix": "FDR", "pairs": pairs}),
+                encoding="utf-8",
+            )
+            (tmp_path / "005930.json").write_text(
+                json.dumps({"code": "005930", "suffix": "KS", "pairs": pairs}),
+                encoding="utf-8",
+            )
+            written = mod.retroactive_manifest(
+                tmp_path, hashed_at="2026-12-30T19:33:00+09:00"
+            )
+            self.assertEqual(written, 1)
+            lines = (tmp_path / "fdr_manifest.jsonl").read_text(
+                encoding="utf-8"
+            ).splitlines()
+            self.assertEqual(len(lines), 1)
+            rec = json.loads(lines[0])
+            self.assertEqual(rec["manifest_type"], "retroactive_hash")
+            self.assertEqual(rec["pairs_sha256"], mod.pairs_sha256(pairs))
+            self.assertEqual(rec["rows"], 2)
+            self.assertIsNone(rec["fdr_version"])
+            self.assertEqual(rec["fdr_version_status"], "unrecoverable")
+            self.assertIsNone(rec["fetched_at"])
+            self.assertEqual(rec["fetched_at_status"], "unrecoverable")
+            self.assertIsNone(rec["start"])
+            self.assertIsNone(rec["end"])
+            self.assertEqual(rec["requested_range_status"], "unrecoverable")
+            self.assertEqual(rec["hashed_at"], "2026-12-30T19:33:00+09:00")
+            # 같은 해시는 재실행해도 중복 기록하지 않는다
+            self.assertEqual(mod.retroactive_manifest(tmp_path), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

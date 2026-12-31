@@ -45,6 +45,63 @@ def fetch_close_pairs(code, start, end, reader=None):
     return pairs
 
 
+def retroactive_manifest(cache_dir, hashed_at=None):
+    """매니페스트 없이 채워진 기존 FDR 캐시에 소급 해시를 남긴다.
+
+    지금 파일에 있는 pairs의 해시·행수·실제 구간은 확정할 수 있지만,
+    원래 받은 시각과 그때 쓴 FDR 버전, 요청 구간은 파일에 없어 복원할 수
+    없다. 그 셋은 null과 "unrecoverable"로 명시해, 소급 기록이 실제
+    수집 기록인 것처럼 읽히지 않게 한다. hashed_at은 해시를 만든 시각일
+    뿐 받은 시각이 아니다. 같은 종목·같은 해시가 이미 있으면 다시 쓰지
+    않는다. 새로 쓴 줄 수를 반환한다.
+    """
+    cache = Path(cache_dir)
+    manifest = cache / MANIFEST_NAME
+    existing = set()
+    if manifest.exists():
+        for line in manifest.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            existing.add((rec.get("code"), rec.get("pairs_sha256")))
+    if hashed_at is None:
+        hashed_at = datetime.now(KST).isoformat(timespec="seconds")
+    written = 0
+    for cf in sorted(cache.glob("*.json")):
+        data = json.loads(cf.read_text(encoding="utf-8"))
+        if data.get("suffix") != "FDR" or not data.get("pairs"):
+            continue
+        pairs = data["pairs"]
+        digest = pairs_sha256(pairs)
+        if (data["code"], digest) in existing:
+            continue
+        record = {
+            "code": data["code"],
+            "source": "FinanceDataReader",
+            "manifest_type": "retroactive_hash",
+            "cache_file": cf.name,
+            "fdr_version": None,
+            "fdr_version_status": "unrecoverable",
+            "start": None,
+            "end": None,
+            "requested_range_status": "unrecoverable",
+            "rows": len(pairs),
+            "first_epoch": pairs[0][0],
+            "last_epoch": pairs[-1][0],
+            "pairs_sha256": digest,
+            "file_sha256": hashlib.sha256(cf.read_bytes()).hexdigest(),
+            "fetched_at": None,
+            "fetched_at_status": "unrecoverable",
+            "hashed_at": hashed_at,
+        }
+        with manifest.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        existing.add((data["code"], digest))
+        written += 1
+    print(f"retroactive_manifest_written={written}")
+    return written
+
+
 def supplement_cache(cache_dir, start, end, reader=None, limit=None):
     """캐시에서 pairs가 빈 종목만 골라 FDR 종가로 채운다. 채운 수를 반환."""
     cache = Path(cache_dir)
@@ -101,7 +158,15 @@ def main():
     parser.add_argument("--start", default="2021-01-01")
     parser.add_argument("--end", default="2026-12-29")
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument(
+        "--retroactive-manifest",
+        action="store_true",
+        help="기존 FDR 캐시에 소급 해시만 남긴다(네트워크·주문 없음)",
+    )
     args = parser.parse_args()
+    if args.retroactive_manifest:
+        retroactive_manifest(args.cache)
+        return
     supplement_cache(args.cache, args.start, args.end, limit=args.limit)
 
 
