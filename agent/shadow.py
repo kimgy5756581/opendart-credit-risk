@@ -43,7 +43,9 @@ v2(2027-01-04 시작, 사용자 승인 2026-12-30): v1 상태 파일
 배수(1/1.5/3)로 나누며, 현금 비례 축소로 잘린 2차 몫은
 remaining_after로 다음 날에 넘긴다. 그림자는 오늘 목표를 현재
 평가액 x 오늘 목표 비중(ML·단기 층 반영)으로 구하고 경고 배수
-나눗셈이 없으며, 현금 축소로 잘린 몫은 취소한다. 이 차이는
+나눗셈이 없으며, 현금 축소로 잘린 몫은 취소한다. 본체 목표
+비중은 경고·ML 반영값이지만 단기 층 축소는 금액에만 반영되고
+목표 비중 자체에는 반영되지 않는 점도 다르다. 이 차이는
 기록 execution_conditions.second_tranche_formula에도 명시한다.
 그림자는 아침 09:30 가상 체결이라
 본체 장중 안전 게이트(-5%/+7%)와 당일 공시 즉시 매도를 적용하지
@@ -98,6 +100,10 @@ STATE_FILENAME_V1_FROZEN = "shadow_state.json"
 STATE_FILENAME = "shadow_state_v2.json"
 SHADOW_VERSION = 2
 SHADOW_V2_START_DATE = "2027-01-04"
+# 늦은 개장일: 2027-01-04는 개장식으로 정규장이 10:00 개장이다
+# (한국거래소 안내, 2026-12-30 보도). 09:30 아침 실행의 현재가는
+# 사실상 전일 종가이므로 개장 전 가격으로는 거래하지 않는다.
+LATE_OPEN_TIMES = {"2027-01-04": "10:00"}
 # 비용은 상태에 반영하지 않는다. 매도 제세금 0.20%는 법정 세율
 # 참고값으로 기록에만 남기고, 수수료는 모의계좌 요율 미확정이라
 # 지어 넣지 않는다. 보고 단계에서 buy_krw/sell_krw로 시나리오 계산.
@@ -252,6 +258,37 @@ def save_state(log_dir: str | None, state: dict) -> None:
         json.dump(state, f, ensure_ascii=False, indent=2)
         f.write("\n")
     os.replace(tmp, path)
+
+
+def init_state_file(log_dir: str, capital: int) -> tuple[str, bool]:
+    """v2 상태 파일을 명시적으로 초기화한다(시작 전 실행용).
+
+    이미 있으면 검증만 하고 덮지 않는다(실험 기록 보호). 없으면
+    현금 100% 초기 상태를 저장한다. 시작일이 실패해 파일이 없는
+    상태가 영구 오류가 되는 것을 막는 명시 경로다.
+    반환: (파일 경로, 새로 만들었는지).
+    """
+    if not log_dir:
+        raise ValueError("그림자 v2 초기화에는 log_dir가 필요합니다")
+    os.makedirs(log_dir, exist_ok=True)
+    path = os.path.join(log_dir, STATE_FILENAME)
+    if os.path.exists(path):
+        load_state(log_dir, capital, SHADOW_V2_START_DATE)
+        return path, False
+    save_state(log_dir, initial_state(capital))
+    return path, True
+
+
+def is_preopen(run_date: str, run_at: str) -> bool:
+    """늦은 개장일 개장 전 실행인지. run_at 시각이 없으면 False."""
+    open_time = LATE_OPEN_TIMES.get(run_date or "")
+    if not open_time or not run_at:
+        return False
+    text = str(run_at)
+    if text[:10] != run_date:
+        return False
+    clock = text[11:16] if len(text) >= 16 and text[10] in "T " else ""
+    return bool(clock) and clock < open_time
 
 
 def needed_price_codes(state: dict, pass_items: list[dict]) -> list[str]:
@@ -548,7 +585,8 @@ def _run_profile(name: str, cfg: dict, profile: dict,
 
     price_sources = dict(price_sources or {})
     fallback_codes = {c for c, s in price_sources.items()
-                      if s == "last_close_fallback"}
+                      if s in ("last_close_fallback",
+                               "preopen_last_close")}
     deferred_trades: list[dict] = []
     disclosure_failed = set(disclosure_failed_codes or set())
     positions = profile.setdefault("positions", {})
@@ -606,6 +644,8 @@ def _run_profile(name: str, cfg: dict, profile: dict,
             "price_priority": "current_price_then_last_close_fallback",
             "fallback_price_trade_held": True,
             "fallback_price_use": "valuation_only_no_trade",
+            "market_open_time": LATE_OPEN_TIMES.get(run_date, "09:00"),
+            "preopen_price_trade_held": is_preopen(run_date, run_at),
             "second_tranche_formula": {
                 "shadow": "min(remaining, max(0, equity_before x "
                           "today_weight_pct(ML/short-term applied) "
@@ -616,7 +656,9 @@ def _run_profile(name: str, cfg: dict, profile: dict,
                                    "- already_planned_first_tranche)), "
                                    "or remaining / warning multiplier "
                                    "(1/1.5/3) when no target pct; "
-                                   "cash-scaled cut carries to next day",
+                                   "target pct reflects warning/ML but "
+                                   "not short-term scaling; cash-scaled "
+                                   "cut carries to next day",
                 "differs_from_main": True,
             },
             "intraday_gate_applied": False,
@@ -813,7 +855,7 @@ def _run_profile(name: str, cfg: dict, profile: dict,
             plan["virtual_sell_deferred"] = "fallback_price_trade_held"
             deferred_trades.append({
                 "stock_code": code, "side": "virtual_sell",
-                "qty": sell_qty, "price_source": "last_close_fallback",
+                "qty": sell_qty, "price_source": price_sources.get(code, "last_close_fallback"),
                 "reason_code": "fallback_price_trade_held",
                 "reason": "현재가 조회 실패로 전일 종가 대체, "
                           "대체 가격 거래 보류"})
@@ -868,7 +910,7 @@ def _run_profile(name: str, cfg: dict, profile: dict,
             deferred_trades.append({
                 "stock_code": code, "side": "virtual_buy", "tranche": 2,
                 "remaining_amount_krw": remaining,
-                "price_source": "last_close_fallback",
+                "price_source": price_sources.get(code, "last_close_fallback"),
                 "reason_code": "fallback_price_trade_held",
                 "reason": "현재가 조회 실패로 전일 종가 대체, "
                           "대체 가격 거래 보류(2차 나머지는 유지)"})
@@ -933,7 +975,7 @@ def _run_profile(name: str, cfg: dict, profile: dict,
         if code in fallback_codes:
             deferred_trades.append({
                 "stock_code": code, "side": "virtual_buy", "tranche": 1,
-                "price_source": "last_close_fallback",
+                "price_source": price_sources.get(code, "last_close_fallback"),
                 "reason_code": "fallback_price_trade_held",
                 "reason": "현재가 조회 실패로 전일 종가 대체, "
                           "대체 가격 거래 보류"})
@@ -1169,6 +1211,10 @@ def run_shadow(pass_items: list[dict],
         state = load_state(log_dir, capital, run_date) if started \
             else initial_state(capital)
     clean = _clean_prices(prices)
+    if started and is_preopen(run_date, run_at):
+        # 개장 전 현재가는 전일 종가와 같아 밤사이 갭을 피하게
+        # 된다. 출처를 개장 전으로 다시 표시해 거래를 보류한다.
+        price_sources = {c: "preopen_last_close" for c in clean}
     banned = set(banned_codes or set())
     records = []
     for name, cfg in PROFILES.items():

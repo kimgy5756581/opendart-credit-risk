@@ -7,7 +7,8 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from daily_run import collect_shadow_prices, run_daily  # noqa: E402
 from shadow import (PROFILES, TYPE_PROFILES, initial_state,  # noqa: E402
-                    load_state, run_shadow, select_from_queues_detailed)
+                    init_state_file, is_preopen, load_state, run_shadow,
+                    select_from_queues_detailed)
 from summary import load_logs, summarize  # noqa: E402
 
 PASS = [
@@ -59,7 +60,7 @@ class ShadowProfileTest(unittest.TestCase):
 
     def test_bold_and_cautious_amounts_from_multiplier_only(self):
         records = run_shadow(PASS, prices=PRICES, run_date="2027-01-04",
-                             run_at="2027-01-04T09:30:00+09:00",
+                             run_at="2027-01-04T10:05:00+09:00",
                              capital=10_000_000, log_dir=None,
                              state=initial_state(10_000_000))
         by_profile = {r["profile"]: r for r in records}
@@ -311,6 +312,43 @@ class ShadowV2Test(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_state(d, 10_000_000, "2027-01-05")
 
+    def test_preopen_late_open_day_holds_trades(self):
+        # 2027-01-04 정규장은 10:00 개장이라 09:30 가격은 전일
+        # 종가다. 그 가격으로 사면 밤사이 갭을 피하게 된다.
+        self.assertTrue(is_preopen("2027-01-04",
+                                   "2027-01-04T09:30:00+09:00"))
+        self.assertFalse(is_preopen("2027-01-04",
+                                    "2027-01-04T10:05:00+09:00"))
+        self.assertFalse(is_preopen("2027-01-05",
+                                    "2027-01-05T09:30:00+09:00"))
+        state = initial_state(10_000_000)
+        records = run_shadow(
+            self.ONE, prices={"005930": 20_000}, run_date="2027-01-04",
+            run_at="2027-01-04T09:30:00+09:00", capital=10_000_000,
+            log_dir=None, state=state,
+            price_sources={"005930": "current"})
+        rec = {r["profile"]: r for r in records}["ml_brake"]
+        self.assertEqual(rec["trades"], [])
+        self.assertEqual(rec["price_sources"]["005930"],
+                         "preopen_last_close")
+        self.assertTrue(rec["execution_conditions"]
+                        ["preopen_price_trade_held"])
+        self.assertEqual(rec["execution_conditions"]
+                         ["market_open_time"], "10:00")
+        self.assertEqual(state["ml_brake"]["positions"], {})
+
+    def test_init_state_file_creates_then_keeps_existing(self):
+        with tempfile.TemporaryDirectory() as d:
+            path, created = init_state_file(d, 10_000_000)
+            self.assertTrue(created)
+            self.assertTrue(os.path.exists(path))
+            # 시작일 이후에도 파일이 있어 조용히 재시작하지 않는다.
+            state = load_state(d, 10_000_000, "2027-01-05")
+            self.assertEqual(set(state), set(PROFILES))
+            path2, created2 = init_state_file(d, 10_000_000)
+            self.assertEqual(path2, path)
+            self.assertFalse(created2)
+
     def test_missing_v2_state_after_start_raises(self):
         with tempfile.TemporaryDirectory() as d:
             # 시작일 당일에는 파일 없음이 정상(첫 시작)이다.
@@ -404,6 +442,21 @@ class ShadowDailyIntegrationTest(unittest.TestCase):
         self.assertIn("공시 조회 실패", rec["cancelled_staged"][0]["reason"])
         self.assertIn("005930", state["ml_brake"]["positions"])
         self.assertNotEqual(rec["sell_plans"][0]["decision"], "REDUCE")
+
+    def test_daily_missing_state_after_start_not_silent_restart(self):
+        # daily_run 경로가 run_date를 넘기지 않으면 시작일 이후
+        # 빈 로그 폴더에서 현금 100%로 조용히 재시작된다.
+        with tempfile.TemporaryDirectory() as d:
+            records = run_daily(["005930"], scores=SCORES, log_dir=d,
+                                run_date="2027-01-05",
+                                shadow_prices=PRICES)
+            shadows = [r for r in records
+                       if r["record_type"] == "shadow"]
+            self.assertEqual(len(shadows), 1)
+            self.assertEqual(shadows[0]["status"], "error")
+            self.assertIn("상태 파일 없음", shadows[0]["error"])
+            self.assertFalse(os.path.exists(
+                os.path.join(d, "shadow_state_v2.json")))
 
     def test_no_shadow_flag(self):
         records = run_daily(["005930"], scores=SCORES, log_dir=None,

@@ -70,6 +70,7 @@ from ml_brake import apply_ml_brake, fetch_ml_scores, ml_fields  # noqa: E402
 from order_ledger import acceptance_fields, not_submitted_fields, unknown_fields  # noqa: E402
 from risk_budget import allocate  # noqa: E402
 from sell_rules import SEVERITY3_REENTRY_BAN_DAYS, plan_sells  # noqa: E402
+from shadow import init_state_file as init_shadow_state_file  # noqa: E402
 from shadow import load_state as load_shadow_state  # noqa: E402
 from shadow import needed_price_codes as shadow_needed_codes  # noqa: E402
 from shadow import SHADOW_V2_START_DATE, run_shadow  # noqa: E402
@@ -1387,9 +1388,16 @@ def main() -> None:
                          "(장중 감시가 10:00~15:20에 실행, 확인형 분할)")
     ap.add_argument("--no-shadow", action="store_true",
                     help="그림자 포트폴리오 기록을 끈다(기본 켜짐)")
+    ap.add_argument("--init-shadow-v2", action="store_true",
+                    help="그림자 v2 상태 파일만 명시 초기화하고 종료"
+                         "(이미 있으면 검증만 하고 덮지 않음, 주문 없음)")
     ap.add_argument("--no-ml-brake", action="store_true",
                     help="머신러닝 보조 브레이크를 끈다(진단용, 기본 켜짐)")
     args = ap.parse_args()
+    if args.init_shadow_v2:
+        path, created = init_shadow_state_file(args.log_dir, args.capital)
+        print(f"그림자 v2 상태 파일 {'초기화' if created else '기존 유지'}: {path}")
+        return
     if (args.execute or args.plan_only) and (
             args.codes or args.legacy_universe):
         # 실제 운영의 후보 원천은 후보 깔때기 하나다. 명시 종목이나
