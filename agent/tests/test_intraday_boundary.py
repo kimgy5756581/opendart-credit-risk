@@ -15,7 +15,9 @@ from datetime import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from execution_window import build_plan  # noqa: E402
+import intraday_check  # noqa: E402
 from intraday_check import (  # noqa: E402
+    _error_record, _sev3_rcept_no,
     load_reconciliation_trigger_keys, load_sold_trigger_keys,
     run_intraday)
 
@@ -147,13 +149,9 @@ class HoldingsBoundaryTest(unittest.TestCase):
                      **kwargs(client))
         self.assertEqual(client.orders, [(CODE, 4, "sell")])
 
-        client = FakeClient()
-        run_intraday(holdings=[holding(tradeable_qty=2.9)],
-                     **kwargs(client))
-        self.assertEqual(client.orders, [(CODE, 2, "sell")])
-
+        # 소수는 내림이 아니라 깨짐이다(챗지피티 검수 H2 정책).
         for tq in ("abc", float("nan"), float("inf"), -3, True,
-                   [4], None):
+                   [4], None, 2.9, "1,0", "1,,000", "2.9"):
             with self.subTest(tradeable_qty=repr(tq)):
                 client = FakeClient()
                 records = run_intraday(
@@ -473,6 +471,191 @@ class LogBoundaryTest(unittest.TestCase):
         self.assertEqual(client.orders, [])
         self.assertEqual(records[0]["sell_status"],
                          "reconciliation_required")
+
+class ClaudeReviewTest(unittest.TestCase):
+    """클로드 검수 H1·권장·(a)(b)(c) 회귀."""
+
+    def test_error_record_has_reason_for_main_output(self):
+        # H1: main()이 r["reason"]을 출력한다. error record에
+        # reason이 없으면 보유 조회 실패 등에서 KeyError로 죽는다.
+        rec = _error_record(RUN_DATE, "2026-12-31T10:00:00+09:00",
+                            "no_sell_holdings_error", "잔고 조회 실패")
+        self.assertEqual(rec["reason"], "잔고 조회 실패")
+        line = (f"{rec.get('stock_code') or '-'} "
+                f"{rec['decision']} {rec['sell_status']} - "
+                f"{rec['reason']}")
+        self.assertIn("잔고 조회 실패", line)
+        # 실제 경로: 보유 조회 실패 기록도 같은 키를 갖는다.
+        client = FakeClient(None)
+        with tempfile.TemporaryDirectory() as td:
+            records = run_intraday(**kwargs(client, log_dir=td))
+        self.assertEqual(records[0]["reason"],
+                         records[0]["reasons"][0])
+        # 계획 깨짐 기록도 같다.
+        client = FakeClient()
+        records = run_intraday(holdings=[holding()], **kwargs(
+            client, plan=[{"stock_code": CODE}]))
+        self.assertEqual(records[-1]["reason_code"],
+                         "plan_broken_no_buy")
+        self.assertEqual(records[-1]["reason"],
+                         records[-1]["reasons"][0])
+
+    def test_initial_loader_abort_logs_then_raises(self):
+        # 권장: 깨진 코드 접수 기록의 전체 중단은 유지하되
+        # log_abort_no_trade 기록을 남긴 뒤 raise한다.
+        client = FakeClient()
+        with tempfile.TemporaryDirectory() as td:
+            write_log(td, [{**BASE_LOG, "stock_code": ["x"],
+                            "sold": True}])
+            with self.assertRaises(RuntimeError):
+                run_intraday(holdings=[holding()], **kwargs(
+                    client, log_dir=td, sold_trigger_keys=None))
+            with open(os.path.join(
+                    td, "intraday-20261231.jsonl")) as f:
+                rows = [json.loads(line) for line in f]
+        self.assertEqual(client.orders, [])
+        abort = [r for r in rows
+                 if r.get("reason_code") == "log_abort_no_trade"]
+        self.assertEqual(len(abort), 1)
+        self.assertEqual(abort[0]["reason"], abort[0]["reasons"][0])
+        self.assertFalse(abort[0]["sold"])
+
+    def test_injection_boundary_error_not_logged_as_abort(self):
+        # 주입 경계 TypeError/ValueError는 잡지 않고, 중단 기록도
+        # 남기지 않는다.
+        client = FakeClient()
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises((TypeError, ValueError)):
+                run_intraday(holdings=[holding()], **kwargs(
+                    client, log_dir=td, sold_trigger_keys=CODE))
+            self.assertFalse(os.path.exists(
+                os.path.join(td, "intraday-20261231.jsonl")))
+        self.assertEqual(client.orders, [])
+
+    def test_plan_stage_holds_failure_preserves_sell_record(self):
+        # (a): 계획 단계 보류 조회가 매도 뒤에 실패해도 매도
+        # 기록이 보존되고 계획 매수는 fail-closed로 막힌다.
+        client = FakeClient()
+        original = intraday_check.load_reconciliation_holds
+        calls = {"n": 0}
+
+        def flaky(log_dir, run_date, strict=False):
+            calls["n"] += 1
+            if calls["n"] >= 3:  # 초기·매도 잠금 뒤 계획 단계
+                raise RuntimeError("깨진 코드 불명 기록")
+            return original(log_dir, run_date, strict=strict)
+
+        intraday_check.load_reconciliation_holds = flaky
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                records = run_intraday(holdings=[holding()], **kwargs(
+                    client, log_dir=td, plan=make_plan(),
+                    plan_quotes={CODE: {"price": 100000,
+                                        "change_pct": -1.0}}))
+                with open(os.path.join(
+                        td, "intraday-20261231.jsonl")) as f:
+                    logged = [json.loads(line) for line in f]
+        finally:
+            intraday_check.load_reconciliation_holds = original
+        self.assertEqual(client.orders, [(CODE, 10, "sell")])
+        self.assertEqual(records[-1]["reason_code"],
+                         "plan_reconciliation_error_no_buy")
+        self.assertEqual(records[-1]["reason"],
+                         records[-1]["reasons"][0])
+        self.assertTrue(any(r.get("sold") is True for r in logged))
+        self.assertTrue(any(
+            r.get("reason_code") == "plan_reconciliation_error_no_buy"
+            for r in logged))
+
+    def test_normalized_key_collision_drops_input(self):
+        # (b) 점수 충돌: 먼저/나중 값 어느 쪽도 쓰지 않는다.
+        # critical 신호만으로는 팔지 않고, severity 3 공시가
+        # 있으면 그 신호로 판다. 계획 매수는 data_error로 막힌다.
+        for scores in ({CODE: score("safe"),
+                        "A005930": score()},
+                       {CODE: score(),
+                        "A005930": score("safe")}):
+            client = FakeClient()
+            records = run_intraday(holdings=[holding()], **kwargs(
+                client, scores=scores))
+            self.assertEqual(client.orders, [])
+            self.assertIn("충돌", records[0]["data_error"])
+        client = FakeClient()
+        records = run_intraday(holdings=[holding()], **kwargs(
+            client,
+            scores={CODE: score("safe"), "A005930": score()},
+            disclosures={CODE: disc([sev3()], warning=2)}))
+        self.assertEqual(client.orders, [(CODE, 10, "sell")])
+        self.assertEqual(records[0]["trigger"], "sell_severity3")
+
+        # 공시 충돌: severity 3을 버리되 critical 매도는 유지.
+        client = FakeClient()
+        run_intraday(holdings=[holding()], **kwargs(
+            client, disclosures={CODE: disc([sev3()], warning=2),
+                                 "A005930": disc()}))
+        self.assertEqual(client.orders, [(CODE, 10, "sell")])
+        client = FakeClient()
+        records = run_intraday(holdings=[holding()], **kwargs(
+            client, scores={CODE: score("safe")},
+            disclosures={CODE: disc([sev3()], warning=2),
+                         "A005930": disc()}))
+        self.assertEqual(client.orders, [])
+        self.assertIn("충돌", records[0]["data_error"])
+
+        # 당일 공시 직접 조회 충돌: 미확인으로 계획 매수 차단.
+        client = FakeClient()
+        both = {**checked(), **checked(("A005930",))}
+        records = run_intraday(holdings=[], **kwargs(
+            client, plan=make_plan(), scores={CODE: score("safe")},
+            intraday_disclosures=both,
+            plan_quotes={CODE: {"price": 100000,
+                                "change_pct": -1.0}}))
+        self.assertEqual(client.orders, [])
+        self.assertTrue(any(r.get("record_type") == "execution"
+                            for r in records))
+
+        # 계획 시세 충돌: 조회 실패로 게이트가 막는다.
+        client = FakeClient()
+        run_intraday(holdings=[], **kwargs(
+            client, plan=make_plan(), scores={CODE: score("safe")},
+            plan_quotes={CODE: {"price": 100000, "change_pct": -1.0},
+                         "A005930": {"price": 100000,
+                                     "change_pct": -1.0}}))
+        self.assertEqual(client.orders, [])
+
+        # 현재가 충돌: 가격만 버리고 긴급 매도는 유지.
+        client = FakeClient()
+        records = run_intraday(holdings=[holding()], **kwargs(
+            client, prices={CODE: 100000, "A005930": 100000}))
+        self.assertEqual(client.orders, [(CODE, 10, "sell")])
+        self.assertIsNone(records[0]["current_price"])
+
+        # 매수일 충돌(날짜 다름): 버리고 data_error로 표시.
+        client = FakeClient()
+        h = holding()
+        del h["purchase_date"]
+        records = run_intraday(holdings=[h], **kwargs(
+            client, purchase_dates={CODE: "2026-12-01",
+                                    "A005930": "2026-12-20"}))
+        self.assertEqual(client.orders, [(CODE, 10, "sell")])
+        self.assertIn("충돌", records[0]["data_error"])
+
+    def test_sev3_rcept_no_dateless_is_oldest(self):
+        # (c): 날짜 없는 이벤트가 str(None) 비교로 최신이 되면
+        # 안 된다. 순서와 무관하게 날짜 있는 최신 것을 고른다.
+        dated = {**sev3("2026-12-30"),
+                 "rcept_no": "20261230000001"}
+        undated = {**sev3(None), "rcept_no": "20261231000099"}
+        for events in ([dated, undated], [undated, dated]):
+            self.assertEqual(
+                _sev3_rcept_no({"events": events}),
+                "20261230000001")
+        self.assertEqual(_sev3_rcept_no({"events": [undated]}),
+                         "20261231000099")
+        newer = {**sev3(RUN_DATE), "rcept_no": "20261231000002"}
+        self.assertEqual(
+            _sev3_rcept_no({"events": [dated, undated, newer]}),
+            "20261231000002")
 
 
 if __name__ == "__main__":

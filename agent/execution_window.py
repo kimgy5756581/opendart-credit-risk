@@ -67,8 +67,8 @@ from datetime import timezone, datetime, time
 
 from kiwoom_client import allocatable_cash_from_detail  # noqa: E402
 from order_ledger import (acceptance_fields, is_reconciliation_resolution,  # noqa: E402
-                          needs_reconciliation, not_submitted_fields,
-                          unknown_fields)
+                          log_file_before_date, needs_reconciliation,
+                          not_submitted_fields, unknown_fields)
 from risk_budget import normalize_warning  # noqa: E402
 
 # 계정 초기화 시점(2026-12-30 참가취소 후 재신청 완료). 이 시각
@@ -93,6 +93,21 @@ def after_account_epoch(timestamp=None, date_str=None) -> bool:
     if date_str:
         return str(date_str)[:10] > ACCOUNT_EPOCH[:10]
     return False
+
+
+def log_file_before_account_epoch(name: str) -> bool:
+    """로그 파일명 날짜가 계정 초기화 날짜보다 확실히 이전인가.
+
+    decisions-/intraday-YYYYMMDD.jsonl의 날짜가 초기화 날짜
+    (ACCOUNT_EPOCH 날짜 부분)보다 앞이면 그 파일 전체가 옛
+    계좌 기록이라, strict 로더가 깨진 행 하나로 현재 주문을
+    중단할 근거가 없다(클로드 최종 재검수 낮은 지적).
+    초기화 당일 파일은 초기화 시각 이후 기록이 섞여 있을 수
+    있어 건너뛰지 않는다(after_account_epoch의 날짜 판정이
+    당일을 옛 기록으로 보는 것과 같은 경계: 당일은 시각으로
+    가려야 한다). 날짜 판정 불가 파일명도 건너뛰지 않는다.
+    """
+    return log_file_before_date(name, ACCOUNT_EPOCH[:10])
 
 WINDOW_START = time(10, 0)   # 실행 창 시작
 FORCE_AT = time(15, 0)       # 미실행 계획 강제 실행 시각
@@ -744,28 +759,48 @@ def load_unresolved_buy_codes(log_dir: str | None) -> set[str]:
 
     불명 매수가 하나라도 남아 있으면 현금이 이미 쓰였을 수 있어
     남은 신규 매수를 중단한다. 해제는 reconciliation 기록으로만.
+    손상 JSONL 행(파싱 불가·dict 아님)이나 읽기 실패가 있으면
+    그 행이 불명 매수였을 가능성을 배제할 수 없어
+    "__log_unreadable__" 표시를 넣어 신규 매수를 중단한다
+    (챗지피티 재검수 H5). 중단 판정은 영구 SKIP이 아니라
+    재판정 가능 대기(WAIT)다(_execute_plan_locked). 빈 줄만
+    건너뛴다.
     """
     codes: set[str] = set()
     if not log_dir or not os.path.isdir(log_dir):
         return codes
+    try:
+        names = sorted(os.listdir(log_dir))
+    except OSError:
+        return {"__log_unreadable__"}
     records = []
-    for name in sorted(os.listdir(log_dir)):
+    for name in names:
         if not ((name.startswith("decisions-")
                  or name.startswith("intraday-"))
                 and name.endswith(".jsonl")):
             continue
+        if log_file_before_account_epoch(name):
+            continue  # 초기화 전 옛 계좌 파일은 중단 근거 아님
         try:
             with open(os.path.join(log_dir, name), encoding="utf-8") as f:
                 lines = f.readlines()
+        except FileNotFoundError:
+            continue
         except OSError:
+            codes.add("__log_unreadable__")
             continue
         for idx, line in enumerate(lines):
+            if not line.strip():
+                continue
             try:
                 r = json.loads(line)
             except ValueError:
+                codes.add("__log_unreadable__")
                 continue
-            if isinstance(r, dict) and after_account_epoch(
-                    r.get("run_at"), r.get("date")):
+            if not isinstance(r, dict):
+                codes.add("__log_unreadable__")
+                continue
+            if after_account_epoch(r.get("run_at"), r.get("date")):
                 records.append((str(r.get("date") or ""),
                                 str(r.get("run_at") or ""), name, idx, r))
     for _d, _t, _n, _i, r in sorted(records):
@@ -790,7 +825,7 @@ def load_unresolved_buy_codes(log_dir: str | None) -> set[str]:
             resolved_at[r.get("stock_code")] = max(
                 resolved_at.get(r.get("stock_code"), ""),
                 str(r.get("run_at") or ""))
-    for name in sorted(os.listdir(log_dir)):
+    for name in names:
         if not (name.startswith("plan-") and name.endswith(".json")):
             continue
         try:
@@ -871,8 +906,18 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
     # 불명 매수가 남아 있으면 남은 신규 매수를 중단한다(E').
     # 기준가 현금 유보는 체결가보다 작을 수 있어 중단으로 한다.
     halt_new_buys = bool(unresolved_buy_codes)
-    halt_reason = ("접수 여부 불명 매수가 대조 전이라 남은 신규 "
-                   "매수를 중단함(현금 재사용 방지)")
+    # 손상 JSONL·읽기 실패(H5)는 불명 매수 대조와 구분한다.
+    # 어느 쪽이든 영구 SKIP이 아니라 pending을 남기는 WAIT다.
+    log_unreadable_halt = bool(unresolved_buy_codes) and (
+        "__log_unreadable__" in unresolved_buy_codes
+        or "__plan_unreadable__" in unresolved_buy_codes)
+    halt_reason = (
+        "로그/계획 파일을 읽을 수 없어(손상 JSONL·읽기 실패) "
+        "불명 매수 여부를 확인할 수 없으므로 신규 매수를 "
+        "중단하고 재판정 대기로 둠(fail-closed)"
+        if log_unreadable_halt else
+        "접수 여부 불명 매수가 대조 전이라 남은 신규 "
+        "매수를 중단함(현금 재사용 방지)")
     records: list[dict] = []
     for item in plan.get("items") or []:
         code = item["stock_code"]
@@ -972,14 +1017,20 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
                 item["status"] = "skipped"
                 item["skip_reason_code"] = "order_boundary"
         elif halt_new_buys and execute:
-            # 항목 상태는 pending으로 남긴다. 대조 뒤 다음 실행에서
-            # 다시 판정할 수 있어야 하고, skipped로 소멸시키지 않는다.
+            # 항목 상태는 pending으로 남긴다. 대조/복구 뒤 다음
+            # 실행에서 다시 판정할 수 있어야 하고, skipped로
+            # 소멸시키지 않는다(읽기 오류도 WAIT, H5).
             record["action"] = "WAIT"
-            record["reason_code"] = "unknown_order_reconciliation_halt"
+            record["reason_code"] = (
+                "log_unreadable_halt" if log_unreadable_halt
+                else "unknown_order_reconciliation_halt")
             record["reasons"] = record["reasons"] + [halt_reason]
             record["reason"] = " / ".join(record["reasons"])
-            record["order_status"] = "waiting_reconciliation"
-            record["reconciliation_required"] = True
+            record["order_status"] = (
+                "waiting" if log_unreadable_halt
+                else "waiting_reconciliation")
+            if not log_unreadable_halt:
+                record["reconciliation_required"] = True
         else:  # EXECUTE
             # EXECUTE 판정은 검증된 현재가가 있을 때만 나오므로
             # quote_price는 None이 아니다(evaluate_item과 같은 검증).

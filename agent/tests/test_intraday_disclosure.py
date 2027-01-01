@@ -289,7 +289,10 @@ class IntradayIntegrationTest(unittest.TestCase):
     def _plan_run(self, now_time, client, **kwargs):
         return run_intraday(
             holdings=[], execute=True, client=client,
-            scores={CODE: score()}, disclosures={},
+            scores={CODE: score()},
+            # check_disclosures 계약: 사건 없어도 종목 행이 있다.
+            disclosures={CODE: {"warning": 0, "reason": "없음",
+                                "events": []}},
             plan=make_plan(),
             plan_quotes={CODE: {"price": 100_000, "change_pct": -1.0}},
             now_time=now_time, log_dir=None, run_date=RUN_DATE,

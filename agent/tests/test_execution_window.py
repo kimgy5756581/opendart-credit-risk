@@ -485,7 +485,11 @@ class IntradayPlanExecutionTest(unittest.TestCase):
         return run_intraday(
             holdings=[], execute=True, client=client,
             scores=scores if scores is not None else SCORES,
-            disclosures=disclosures if disclosures is not None else {},
+            # check_disclosures 계약: 사건 없어도 종목 행이 있다.
+            # 행 누락은 H3 완전성 검사에서 계획 매수 차단이다.
+            disclosures=disclosures if disclosures is not None else {
+                c: {"warning": 0, "reason": "없음", "events": []}
+                for c in ("005930", "341170")},
             intraday_disclosures=checked_intraday("005930", "341170"),
             log_dir=d, run_date=DATE, now_time=now_time)
 
@@ -581,7 +585,11 @@ class SummaryExecutionCountTest(unittest.TestCase):
             run_daily(["005930", "341170"], scores=SCORES, log_dir=d,
                       run_date=DATE, plan_only=True)
             run_intraday(holdings=[], execute=True, client=client,
-                         scores=SCORES, disclosures={}, log_dir=d,
+                         scores=SCORES, log_dir=d,
+                         disclosures={c: {"warning": 0,
+                                          "reason": "없음",
+                                          "events": []}
+                                      for c in SCORES},
                          intraday_disclosures=checked_intraday(
                              "005930", "341170"),
                          run_date=DATE, now_time="10:30")

@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time as _time
 import uuid
 from contextlib import contextmanager
+from datetime import datetime
 
 # 미접수(거부) 의미가 실응답으로 검증된 return_code 집합.
 # 검증 전에는 비워 둔다: 비0 코드는 전부 unknown으로 남는다.
@@ -304,40 +306,92 @@ def append_order_intent(log_dir: str | None, filename: str,
                         record: dict) -> bool:
     """의도 기록 한 줄을 로그에 즉시 append하고 fsync한다.
 
-    실패하면 False. 호출자는 주문하지 않아야 한다.
+    실패하면 False. 호출자는 주문하지 않아야 한다. 쓰기는
+    log_append_lock 안에서 한다: 실행 끝 일괄 append
+    (daily_run._append_jsonl_records)와 같은 파일을 쓰므로,
+    Windows에서 append 한 번 쓰기가 원자적이라는 보장이 없어
+    두 쓰기가 섞이면 깨진 행이 생기고 strict 재확인이 이후
+    주문을 전부 보류한다(클로드 최종 재검수 운영 확인 4).
+    잠금 순서는 order_submit_lock -> log_append_lock 한
+    방향뿐이고, 일괄 append는 log_append_lock만 잡으므로
+    순환 대기는 없다. 이 함수는 log_append_lock 안에서 다시
+    호출되지 않는다(재진입 불가 잠금).
     """
     if not log_dir:
         return False
     try:
         os.makedirs(log_dir, exist_ok=True)
         path = os.path.join(log_dir, filename)
-        # 마지막 줄이 잘린 채 끝난 로그(강제 종료 흔적)에 그대로
-        # 붙이면 의도까지 한 줄로 합쳐져 읽히지 않는다(재검수 H3).
-        # 구분 개행을 먼저 넣어 의도 줄을 분리한다. 잘린 조각은
-        # 그 자체로 건너뛰어지고, 그 주문의 의도는 짝 없이 남아
-        # 보류가 유지된다.
-        prefix = ""
-        if os.path.exists(path) and os.path.getsize(path) > 0:
-            with open(path, "rb") as fh:
-                fh.seek(-1, os.SEEK_END)
-                if fh.read(1) != b"\n":
-                    prefix = "\n"
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(prefix + json.dumps(record, ensure_ascii=False)
-                    + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-    except (OSError, TypeError, ValueError):
+        with log_append_lock(log_dir):
+            # 마지막 줄이 잘린 채 끝난 로그(강제 종료 흔적)에
+            # 그대로 붙이면 의도까지 한 줄로 합쳐져 읽히지
+            # 않는다(재검수 H3). 구분 개행을 먼저 넣어 의도
+            # 줄을 분리한다. 잘린 조각은 그 자체로
+            # 건너뛰어지고, 그 주문의 의도는 짝 없이 남아
+            # 보류가 유지된다. 마지막 바이트 확인과 append가
+            # 같은 잠금 안에 있어야 동시 append와 어긋나지
+            # 않는다.
+            prefix = ""
+            if os.path.exists(path) and os.path.getsize(path) > 0:
+                with open(path, "rb") as fh:
+                    fh.seek(-1, os.SEEK_END)
+                    if fh.read(1) != b"\n":
+                        prefix = "\n"
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(prefix
+                        + json.dumps(record, ensure_ascii=False)
+                        + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+    except (OSError, TypeError, ValueError,
+            LogAppendLockUnavailable):
         return False
     return True
 
 
-def unreadable_log_files(log_dir: str | None) -> list:
+_LOG_FILE_RE = re.compile(
+    r"^(?:decisions|intraday)-(\d{8})\.jsonl$")
+
+
+def log_file_date(name: str) -> str | None:
+    """decisions-/intraday-YYYYMMDD.jsonl 파일명 날짜(ISO).
+
+    형식이 정확히 맞고 달력상 유효한 날짜일 때만 돌려준다.
+    그 밖(decisions-abc.jsonl, 20261340 같은 무효 날짜,
+    접미사가 붙은 이름)은 None이라 호출자가 날짜 판정 불가로
+    보고 기존 strict 정책을 유지한다.
+    """
+    match = _LOG_FILE_RE.match(name or "")
+    if not match:
+        return None
+    try:
+        return datetime.strptime(
+            match.group(1), "%Y%m%d").date().isoformat()
+    except ValueError:
+        return None
+
+
+def log_file_before_date(name: str, cutoff_date: str) -> bool:
+    """파일명 날짜가 기준 날짜보다 확실히 이전인가.
+
+    날짜 판정 불가 파일은 False다(건너뛰지 않는다).
+    """
+    file_date = log_file_date(name)
+    return file_date is not None and file_date < cutoff_date
+
+
+def unreadable_log_files(log_dir: str | None,
+                         before_date: str | None = None) -> list:
     """읽을 수 없는 판단/장중 로그 파일 목록.
 
     읽지 못한 원장을 "기록 없음"으로 취급하면 보류가 사라진다.
     주문 전 잠금 재확인에서 이 목록이 비어 있지 않으면 주문하지
-    않는다(재검수 H3).
+    않는다(재검수 H3). before_date(계정 초기화 날짜)를 주면
+    파일명 날짜가 그보다 확실히 이전인 옛 계좌 파일은 건너뛴다:
+    초기화 전 기록은 어느 로더도 상태로 되살리지 않으므로,
+    그 파일을 못 읽는다는 이유로 현재 주문을 막을 근거가 없다
+    (클로드 최종 재검수 낮은 지적). 날짜 판정 불가 파일은
+    기존대로 검사한다.
     """
     bad = []
     if not log_dir or not os.path.isdir(log_dir):
@@ -346,6 +400,8 @@ def unreadable_log_files(log_dir: str | None) -> list:
         if not ((name.startswith("decisions-")
                  or name.startswith("intraday-"))
                 and name.endswith(".jsonl")):
+            continue
+        if before_date and log_file_before_date(name, before_date):
             continue
         try:
             # 소비자와 같은 텍스트 읽기로 전체를 읽는다.
@@ -361,20 +417,27 @@ class OrderLockUnavailable(RuntimeError):
     pass
 
 
-@contextmanager
-def order_submit_lock(log_dir: str | None, timeout: float = 120.0):
-    """주문 전송 구간 프로세스 간 배타 잠금.
+class LogAppendLockUnavailable(RuntimeError):
+    pass
 
-    daily 매도와 intraday 매도가 겹쳐도 한쪽만 [보류 재확인 ->
-    의도 기록 -> 주문]을 진행한다. OS 잠금이라 프로세스가 죽으면
-    자동 해제된다. log_dir가 없으면 잠금 없이 진행한다(의도 기록
-    단계에서 fail-closed로 막힌다).
+
+@contextmanager
+def _os_file_lock(path: str, timeout: float, unavailable, label: str):
+    """프로세스 간 배타 잠금 공용 구현. Windows는 msvcrt, 그 외는
+    fcntl. OS 잠금이라 프로세스가 죽으면 자동 해제돼 stale 잠금
+    파일 처리가 필요 없다. 잠금 파일 자체는 지우지 않는다.
+    지우면 지운 쪽과 새로 만든 쪽이 서로 다른 파일에 잠금을
+    걸어 배제가 깨진다. 재진입 불가: 같은 프로세스에서 같은
+    잠금을 다시 잡으려 하면 timeout 뒤 실패한다.
+
+    execution_window._file_lock도 같은 구현이지만 그쪽은
+    PlanLockUnavailable을 던지는 계획 전용이고, 이 모듈을
+    execution_window가 import하므로 여기서 그쪽을 가져오면
+    순환이 된다. 그래서 잠금 구현은 이 모듈(order_ledger)이
+    공용으로 갖고, 계획 잠금은 기존대로 둔다.
     """
-    if not log_dir:
-        yield None
-        return
-    os.makedirs(log_dir, exist_ok=True)
-    path = os.path.join(log_dir, "order-submit.lock")
+    os.makedirs(os.path.dirname(os.path.abspath(path)),
+                exist_ok=True)
     fd = os.open(path, os.O_CREAT | os.O_RDWR
                  | getattr(os, "O_NOFOLLOW", 0), 0o644)
     deadline = _time.monotonic() + max(0.0, timeout)
@@ -384,7 +447,7 @@ def order_submit_lock(log_dir: str | None, timeout: float = 120.0):
                 if os.name == "nt":
                     import msvcrt
                     if os.fstat(fd).st_size == 0:
-                        os.write(fd, b"\0")
+                        os.write(fd, b"\0")  # 잠글 바이트를 만든다
                     os.lseek(fd, 0, os.SEEK_SET)
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                 else:
@@ -394,8 +457,8 @@ def order_submit_lock(log_dir: str | None, timeout: float = 120.0):
             except OSError as e:
                 remaining = deadline - _time.monotonic()
                 if remaining <= 0:
-                    raise OrderLockUnavailable(
-                        f"주문 잠금 획득 실패({path}): {e}") from e
+                    raise unavailable(
+                        f"{label} 잠금 획득 실패({path}): {e}") from e
                 _time.sleep(min(0.05, remaining))
         try:
             yield path
@@ -409,6 +472,47 @@ def order_submit_lock(log_dir: str | None, timeout: float = 120.0):
                     import fcntl
                     fcntl.flock(fd, fcntl.LOCK_UN)
             except OSError:
-                pass
+                pass  # fd를 닫으면 OS가 해제한다
     finally:
         os.close(fd)
+
+
+@contextmanager
+def order_submit_lock(log_dir: str | None, timeout: float = 120.0):
+    """주문 전송 구간 프로세스 간 배타 잠금.
+
+    daily 매도와 intraday 매도가 겹쳐도 한쪽만 [보류 재확인 ->
+    의도 기록 -> 주문]을 진행한다. OS 잠금이라 프로세스가 죽으면
+    자동 해제된다. log_dir가 없으면 잠금 없이 진행한다(의도 기록
+    단계에서 fail-closed로 막힌다).
+    """
+    if not log_dir:
+        yield None
+        return
+    os.makedirs(log_dir, exist_ok=True)
+    with _os_file_lock(os.path.join(log_dir, "order-submit.lock"),
+                       timeout, OrderLockUnavailable, "주문") as path:
+        yield path
+
+
+@contextmanager
+def log_append_lock(log_dir: str, timeout: float = 120.0):
+    """로그 JSONL append 구간 프로세스 간 배타 잠금.
+
+    order-submit.lock와 별도 파일(log-append.lock)을 쓴다:
+    실행 끝 일괄 append는 주문 잠금 밖에서 일어나고, 의도·결과
+    append는 주문 잠금 안에서 일어나므로, 같은 잠금을 재사용하면
+    주문 잠금 안 경로가 자기 교착에 빠진다. 잠금 순서는
+    order_submit_lock -> log_append_lock 한 방향뿐이다.
+    일괄 append(daily_run._append_jsonl_records)는 이 잠금만
+    잡고 그 안에서 다른 잠금을 잡지 않으며, 이 잠금 안에서
+    다시 호출되는 append 경로는 없다(재진입 불가).
+    Windows에서는 append 모드 한 번 쓰기도 원자적이라는 보장이
+    없어(클로드 최종 재검수 운영 확인 4), 동시 append의 줄
+    섞임·잘림을 이 잠금으로 막는다. fsync는 아니다.
+    """
+    os.makedirs(log_dir, exist_ok=True)
+    with _os_file_lock(os.path.join(log_dir, "log-append.lock"),
+                       timeout, LogAppendLockUnavailable,
+                       "로그 append") as path:
+        yield path

@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -48,6 +50,15 @@ def allocatable_cash_from_detail(cash: dict | None) -> int:
     if vals[2] > 0:
         return 0
     return max(0, int(min(vals[0], vals[1])))
+
+
+# 수량 파싱 규칙은 qty_parse 공용 모듈 하나만 쓴다. daily_run을
+# import하면 순환이 되므로 분리했고(챗지피티 최종 재검수 H8),
+# 보유 수량(rmnd_qty)도 daily_run._validate_holdings와 같은
+# 규칙으로 파싱해 손상된 원본이 조용히 사라지지 않게 한다.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from qty_parse import parse_holding_qty  # noqa: E402
+from qty_parse import parse_tradeable_qty as _parse_tradeable_raw  # noqa: E402,F401
 
 
 class KiwoomClient:
@@ -198,7 +209,22 @@ class KiwoomClient:
         """보유 종목 상세 목록 (계좌평가잔고내역 kt00018).
 
         [{stock_code, corp_name, qty, purchase_price, eval_amount,
-        profit_rate_pct}] 수량 0인 행은 뺀다. 매도 판단의 입력이다.
+        profit_rate_pct}] 정확히 0주인 행만 뺀다. 매도 판단의
+        입력이다. rmnd_qty가 음수·비정수·잘못된 쉼표("1,0")거나
+        종목코드가 비었는데 수량이 양수면 손상된 보유가 조용히
+        사라지지 않게 예외를 던진다(챗지피티 최종 재검수 H8):
+        호출자는 보유 조회 실패로 보고 매도·계획 매수 양쪽을
+        막아야 한다. float 절단으로 "0.9"를 0주로 만들거나
+        쉼표 제거로 "1,0"을 10주로 만들지 않는다. 파싱 규칙은
+        daily_run._validate_holdings와 같은 qty_parse 공용
+        모듈이다.
+        tradeable_qty(매도 가능 수량)는 trde_able_qty 키가 있고
+        빈 값이 아닐 때만 넣는다. 키 부재/빈 값은 "모름"이라
+        필드 자체를 넣지 않는다: 0으로 만들면 필드가 없는 응답에서
+        의무 매도가 전부 막힌다(챗지피티 재검수 H6). 값이 있는데
+        깨졌으면(소수·음수·잘못된 쉼표 등) None으로 표시해
+        호출자(daily_run._validate_holdings)가 깨짐으로 보고
+        매도를 0주로 막게 하고, 정상 값은 int로 넣는다.
         """
         if not self.token:
             self.issue_token()
@@ -222,24 +248,51 @@ class KiwoomClient:
         for row in rows:
             if not isinstance(row, dict):
                 raise RuntimeError("잔고 행 형식이 깨졌습니다(fail-closed)")
-            code = str(row.get("stk_cd", "")).lstrip("A")
+            raw_code = row.get("stk_cd")
+            if isinstance(raw_code, bool) \
+                    or not isinstance(raw_code, (str, int)):
+                code = ""
+            else:
+                code = str(raw_code).strip().lstrip("A")
             try:
-                qty = int(float(str(row.get("rmnd_qty")).replace(",", "")))
-            except (TypeError, ValueError):
-                raise RuntimeError("보유 수량 파싱 실패(fail-closed)")
-            if code in seen and qty > 0:
+                qty = parse_holding_qty(row.get("rmnd_qty"))
+            except ValueError:
+                raise RuntimeError(
+                    "보유 수량 파싱 실패(fail-closed): "
+                    f"{code or raw_code!r} {row.get('rmnd_qty')!r}")
+            if qty < 0:
+                raise RuntimeError(
+                    "보유 수량이 음수입니다(fail-closed): "
+                    f"{code or raw_code!r} {row.get('rmnd_qty')!r}")
+            if qty == 0:
+                continue  # 정확히 0주인 행만 건너뛴다(H8)
+            if not code:
+                raise RuntimeError(
+                    "종목코드가 비었는데 보유 수량이 양수입니다"
+                    f"(fail-closed): {row.get('rmnd_qty')!r}")
+            if code in seen:
                 raise RuntimeError("보유 종목 중복 행(fail-closed)")
             seen.add(code)
-            if code and qty > 0:
-                out.append({
-                    "stock_code": code,
-                    "corp_name": row.get("stk_nm"),
-                    "qty": qty,
-                    "tradeable_qty": int(num(row, "trde_able_qty")),
-                    "purchase_price": int(num(row, "pur_pric")),
-                    "eval_amount": int(abs(num(row, "evlt_amt"))),
-                    "profit_rate_pct": num(row, "prft_rt"),
-                })
+            entry = {
+                "stock_code": code,
+                "corp_name": row.get("stk_nm"),
+                "qty": qty,
+                "purchase_price": int(num(row, "pur_pric")),
+                "eval_amount": int(abs(num(row, "evlt_amt"))),
+                "profit_rate_pct": num(row, "prft_rt"),
+            }
+            # trde_able_qty 부재/빈 값은 모름이라 필드를 넣지
+            # 않는다(H6). num() 기본값 0으로 만들면 필드 없는
+            # 응답에서 전 의무 매도가 막힌다. 깨진 값은 None
+            # (깨짐 표시), 정상 값은 int다.
+            if "trde_able_qty" in row:
+                raw_tradeable = row.get("trde_able_qty")
+                if raw_tradeable is not None and not (
+                        isinstance(raw_tradeable, str)
+                        and not raw_tradeable.strip()):
+                    entry["tradeable_qty"] = _parse_tradeable_raw(
+                        raw_tradeable)
+            out.append(entry)
         return out
 
     def cash_detail(self) -> dict:

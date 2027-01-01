@@ -62,7 +62,6 @@ import os
 import re
 import sys
 from datetime import date, datetime, timedelta
-from decimal import Decimal, InvalidOperation
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from config import (BASE_RISK_BUDGET, CAPITAL_KRW,  # noqa: E402
@@ -76,15 +75,20 @@ from candidates import (  # noqa: E402
 from disclosure_check import (  # noqa: E402
     apply_llm_warnings_file, attach_warnings, check_disclosures)
 from execution_window import (  # noqa: E402
-    PlanLockUnavailable, _checksum, after_account_epoch, build_plan,
-    load_plan, load_staged_state, plan_file_lock, save_plan, verify_plan)
+    ACCOUNT_EPOCH, PlanLockUnavailable, _checksum,
+    after_account_epoch, build_plan, load_plan, load_staged_state,
+    log_file_before_account_epoch, plan_file_lock, save_plan,
+    verify_plan)
 from kiwoom_client import allocatable_cash_from_detail  # noqa: E402
+from qty_parse import parse_holding_qty as _parse_holding_qty  # noqa: E402
+from qty_parse import parse_tradeable_qty as _parse_tradeable_qty  # noqa: E402,F401
 from guardrail import decide, fetch_scores  # noqa: E402
 from ml_brake import apply_ml_brake, fetch_ml_scores, ml_fields  # noqa: E402
 from order_ledger import (OrderLockUnavailable, acceptance_fields,  # noqa: E402
                           append_order_intent, intent_fields,
                           is_order_intent, is_reconciliation_resolution,
-                          needs_reconciliation, new_intent_id,
+                          log_append_lock, needs_reconciliation,
+                          new_intent_id,
                           intent_by_id, is_valid_outcome,
                           not_submitted_fields,
                           order_submit_lock, outcome_intent_ids,
@@ -167,6 +171,45 @@ DEFAULT_MAX_PER_STOCK = MAIN_CAP_AMOUNT_KRW  # 상한 50만원(5%)
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 
 
+def _append_jsonl_records(path: str, records: list[dict]) -> None:
+    """기록 묶음을 JSONL 파일 끝에 한 번의 쓰기로 append한다.
+
+    실행 끝 일괄 기록은 주문 잠금 밖에서 일어나므로, 기록마다
+    버퍼 쓰기를 반복하면 동시 실행의 줄과 섞이거나 잘려 깨진
+    행이 생길 수 있고, strict 재확인이 그 한 줄 때문에 이후
+    매도를 전부 보류한다(클로드 재검수 N2). 전체 payload를
+    문자열 하나로 만들어 append 모드 fd에 os.write 한 번으로
+    쓴다. 다만 운영 환경 Windows에서는 append 한 번 쓰기도
+    원자적이라는 보장이 없어, 별도 log-append.lock 잠금으로
+    감싼다(클로드 최종 재검수 운영 확인 4). order-submit.lock
+    재사용은 금지다: 의도·결과 append(append_order_intent)가
+    주문 잠금 안에서 같은 log_append_lock를 잡으므로 잠금
+    순서는 order_submit -> log_append 한 방향이고, 이 함수는
+    log_append_lock 안에서 다시 호출되지 않는다(호출부는
+    daily 실행 끝과 intraday _append_log뿐이며 둘 다 잠금
+    밖이다). outcome_persisted 기록은 주문 직후 이미
+    기록됐으므로 건너뛴다. 부분 쓰기는 조용히 넘기지 않고
+    OSError로 알린다. 잠금 획득 실패는
+    LogAppendLockUnavailable로 전파돼 기록 없이 조용히
+    넘어가지 않는다.
+    """
+    payload = "".join(
+        json.dumps(r, ensure_ascii=False) + "\n"
+        for r in records if not r.get("outcome_persisted")
+    ).encode("utf-8")
+    log_dir = os.path.dirname(os.path.abspath(path))
+    with log_append_lock(log_dir):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                     0o644)
+        try:
+            written = os.write(fd, payload) if payload else 0
+        finally:
+            os.close(fd)
+    if written != len(payload):
+        raise OSError(
+            f"로그 부분 쓰기: {path} {written}/{len(payload)}바이트")
+
+
 def load_env() -> None:
     """프로젝트 루트 .env를 읽고 키움 모의 키 이름을 클라이언트 이름으로 잇는다.
 
@@ -245,51 +288,11 @@ def _parse_optional_number(value):
     return None
 
 
-# 보유 수량 문자열 문법(챗지피티 검수 N3): 쉼표 없는 정수 또는
-# 올바른 천단위 쉼표(앞 1~3자리 뒤 3자리씩)만 받고, 소수·지수
-# 형식은 Decimal로 정확히 정수일 때만 받는다. float로 파싱하면
-# "1,0"이 쉼표 제거로 10이 되고, "1.000...01"은 1.0으로 반올림
-# 되며, "0.0001e-400"은 0.0으로 언더플로해 0주 건너뜀이 된다.
-# 0주 건너뜀은 정확히 0인 값에만 허용한다.
-_QTY_TEXT_RE = re.compile(
-    r"^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?$")
-_QTY_MAX = 10 ** 15
-
-
-def _parse_holding_qty(raw) -> int:
-    """보유 수량을 정확한 정수로 파싱한다. 실패하면 ValueError."""
-    if isinstance(raw, bool):
-        raise ValueError(f"bool 수량: {raw!r}")
-    if isinstance(raw, int):
-        value = raw
-    elif isinstance(raw, float):
-        if not math.isfinite(raw) or not raw.is_integer():
-            raise ValueError(f"정수가 아닌 수량: {raw!r}")
-        value = int(raw)
-    elif isinstance(raw, Decimal):
-        if not raw.is_finite() or raw != raw.to_integral_value():
-            raise ValueError(f"정수가 아닌 수량: {raw!r}")
-        if raw and raw.adjusted() > 15:
-            raise ValueError(f"수량이 너무 큼: {raw!r}")
-        value = int(raw)
-    elif isinstance(raw, str):
-        text = raw.strip()
-        if len(text) > 64 or not _QTY_TEXT_RE.match(text):
-            raise ValueError(f"수량 문자열 형식 오류: {raw!r}")
-        try:
-            parsed = Decimal(text.replace(",", ""))
-        except (InvalidOperation, ValueError, OverflowError):
-            raise ValueError(f"수량 문자열 파싱 실패: {raw!r}")
-        if parsed and parsed.adjusted() > 15:
-            raise ValueError(f"수량이 너무 큼: {raw!r}")
-        if parsed != parsed.to_integral_value():
-            raise ValueError(f"정수가 아닌 수량: {raw!r}")
-        value = int(parsed)
-    else:
-        raise ValueError(f"수량 자료형 오류: {raw!r}")
-    if abs(value) > _QTY_MAX:
-        raise ValueError(f"수량이 너무 큼: {raw!r}")
-    return value
+# 보유·매도 가능 수량 파싱은 qty_parse 공용 모듈이 맡는다.
+# kiwoom_client(kt00018 원본)와 같은 규칙을 써야 하는데
+# kiwoom_client가 daily_run을 import하면 순환이 되므로
+# 분리했다(챗지피티 최종 재검수 H8). 위 import의
+# _parse_holding_qty/_parse_tradeable_qty 별칭이 그 규칙이다.
 
 
 def _validate_holdings(holdings) -> list[dict]:
@@ -336,12 +339,103 @@ def _validate_holdings(holdings) -> list[dict]:
         entry = dict(h)
         entry["stock_code"] = code
         entry["qty"] = qty
-        for key in ("profit_rate_pct", "eval_amount", "purchase_price",
-                    "tradeable_qty"):
+        for key in ("profit_rate_pct", "eval_amount", "purchase_price"):
             if key in entry:
                 entry[key] = _parse_optional_number(entry[key])
+        if "tradeable_qty" in entry:
+            # 원본이 사라지기 전에 엄격 검증한다(H2). 깨진 값은
+            # None으로 표시해 intraday/daily 매도가 0주로 막히고,
+            # 필드 누락(키 없음)과 구분된다.
+            entry["tradeable_qty"] = _parse_tradeable_qty(
+                entry["tradeable_qty"])
         out.append(entry)
     return out
+
+
+def _sell_coverage(record: dict, intent: dict | None = None) -> str:
+    """접수된 매도가 전량인지 부분인지: full/partial/unknown.
+
+    held_qty/sell_qty를 기록에서, 없으면 짝 의도에서 읽는다.
+    수량 정보가 없거나 깨진 옛 기록은 unknown이며 호출자는
+    기존 동작(전량 완료로 취급)을 유지한다. 부분 접수
+    (sell_qty<held_qty)를 전량 완료로 세면 잔량이 영원히
+    already_sold로 막힌다(챗지피티 검수 H1).
+    """
+    def qty(key):
+        for source in (record, intent):
+            if isinstance(source, dict) and key in source:
+                try:
+                    return _parse_holding_qty(source[key])
+                except ValueError:
+                    return None
+        return None
+
+    held = qty("held_qty")
+    sell = qty("sell_qty")
+    if held is None or sell is None or held <= 0 or sell < 0:
+        return "unknown"
+    return "partial" if sell < held else "full"
+
+
+# 긴급 전량 매도 사유. 부분 접수 종목 단위 보류(H4)는 이 둘만
+# 대상이다. 일반 부분 축소 매도(reduce_*)는 제외한다.
+URGENT_SELL_REASONS = {"sell_critical", "sell_severity3"}
+
+
+def _is_partial_urgent_sell(record: dict, intent: dict | None,
+                            run_date: str) -> bool:
+    """당일 부분 수량으로 접수된 긴급 전량 매도 시도인가(H4).
+
+    트리거 키 단위 보류만으로는 부족하다: 부분 접수 뒤 다른
+    severity 3 접수번호가 뜨거나 critical↔severity 3으로
+    트리거가 바뀌면 잔량+기존 미체결을 넘는 주문이 나갈 수
+    있다(보유 10/가능 4 접수 뒤 보유 10/가능 10으로 10주 추가
+    재현, 챗지피티 재검수 H4). 그래서 당일 부분 접수된 긴급
+    전량 매도는 종목 단위 보류로도 유지한다. 해제는 익일
+    daily 처리(시도 날짜가 run_date보다 과거면 보류 아님)나
+    전량 대조 기록(load_reconciliation_holds의 해제 경로)이다.
+    대조 기록은 시도 날짜를 짝 의도 날짜로 본다: 다음 날
+    부분 접수를 확인한 대조가 그날 daily 잔량 처리를 막으면
+    안 된다. 날짜를 모르거나 깨졌으면 보류 쪽으로 본다.
+    """
+    # 비문자열 reason_code(목록 등)는 집합 조회에서 unhashable
+    # 크래시가 난다. 문자열인 쪽만 사유로 본다. trigger_key
+    # 접두사 폴백은 사유가 없거나 비문자열일 때만 쓴다(클로드
+    # 최종 재검수 낮은 지적): 문자열 사유가 긴급이 아니면
+    # (reduce_* 등) trigger_key가 sev3:/critical:여도 긴급
+    # 부분 접수로 보지 않는다. 명시된 사유가 트리거 키보다
+    # 우선한다. 빈 문자열은 사유 없음으로 본다.
+    reason = record.get("reason_code")
+    if not isinstance(reason, str) or not reason.strip():
+        reason = (intent or {}).get("reason_code")
+    if not isinstance(reason, str) or not reason.strip():
+        reason = None
+    if reason is None:
+        # 사유가 없는 대조 기록은 trigger_key 접두사로 특정한다.
+        keys = [record.get("trigger_key"),
+                (intent or {}).get("trigger_key")]
+        if not any(isinstance(k, str)
+                   and k.startswith(("sev3:", "critical:"))
+                   for k in keys):
+            return False
+    elif reason not in URGENT_SELL_REASONS:
+        return False
+    if _order_record_verdict(record) != "accepted":
+        return False
+    if _sell_coverage(record, intent) != "partial":
+        return False
+    if is_reconciliation_resolution(record) and intent:
+        attempt_date = intent.get("date")
+    else:
+        attempt_date = record.get("date")
+    if isinstance(attempt_date, str):
+        try:
+            if date.fromisoformat(attempt_date[:10]).isoformat() \
+                    < run_date:
+                return False  # 익일 daily가 잔량을 처리한다
+        except ValueError:
+            pass  # 날짜 깨짐은 보류 유지(fail-closed)
+    return True
 
 
 def _valid_intent_id(value) -> bool:
@@ -623,25 +717,8 @@ def today_traded_codes(log_dir: str | None, run_date: str,
     stamp = run_date.replace("-", "")
     rows = []
     for name in (f"decisions-{stamp}.jsonl", f"intraday-{stamp}.jsonl"):
-        path = os.path.join(log_dir, name)
-        if not os.path.exists(path):
-            continue
-        try:
-            with open(path, encoding="utf-8", errors="replace") as fh:
-                lines = fh.readlines()
-        except FileNotFoundError:
-            continue
-        except OSError:
-            if strict:
-                raise
-            continue
-        for line in lines:
-            try:
-                r = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(r, dict):
-                rows.append(r)
+        rows.extend(_iter_jsonl_records(
+            os.path.join(log_dir, name), strict=strict))
     rows, invalid_intent_codes = _sanitize_log_records(
         rows, strict_unknown_code=True)
     bought |= invalid_intent_codes
@@ -695,7 +772,10 @@ def today_full_sold_codes(log_dir: str | None, run_date: str,
 
     부분 축소 뒤 장중 severity3로 잔량을 파는 경로는 막지 않는다.
     전량 매도가 이미 접수됐는데 장중이 같은 종목을 다시 파는 것만
-    막는다(2027-01-01 재검수 H1).
+    막는다(2027-01-01 재검수 H1). 부분 접수(sell_qty<held_qty,
+    예: 보유 10주 중 매도 가능 4주만 접수)는 전량이 아니므로
+    세지 않는다(챗지피티 검수 H1). 수량 정보가 없는 옛 기록은
+    구분할 수 없어 기존대로 전량으로 센다.
     """
     codes = set()
     if not log_dir:
@@ -725,6 +805,8 @@ def today_full_sold_codes(log_dir: str | None, run_date: str,
                          intents[r["intent_id"]], r))))
         if (accepted
                 and reason in ("sell_severity3", "sell_critical")
+                and _sell_coverage(
+                    r, intents.get(r.get("intent_id"))) != "partial"
                 and after_account_epoch(r.get("run_at"),
                                         r.get("date"))):
             codes.add(r.get("stock_code"))
@@ -733,6 +815,16 @@ def today_full_sold_codes(log_dir: str | None, run_date: str,
 
 
 def _iter_jsonl_records(path: str, strict: bool = False):
+    """JSONL 기록 순회. strict면 깨진 행에서 중단한다(M1).
+
+    비strict는 깨진 행을 건너뛴다(초기 로드·이력 조회). strict는
+    주문 직전 잠금 재확인용이라, 파싱 불가 행이나 dict 아닌
+    JSON을 조용히 건너뛰면 그 행이 접수·불명 증거였을 때
+    보류가 사라진다. 빈 줄만 건너뛰고 나머지는 RuntimeError로
+    중단해 호출자가 log_unreadable 보류로 남기게 한다. 운영
+    로그에 깨진 행이 있으면 주문이 보류되므로 개장 전 전체
+    파싱 사전 점검이 필요하다(감사 문서 체크리스트).
+    """
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
             lines = fh.readlines()
@@ -742,13 +834,23 @@ def _iter_jsonl_records(path: str, strict: bool = False):
         if strict:
             raise
         return
-    for line in lines:
+    for idx, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
         try:
             record = json.loads(line)
         except ValueError:
+            if strict:
+                raise RuntimeError(
+                    f"로그 행 파싱 불가(fail-closed 중단): "
+                    f"{os.path.basename(path)}:{idx}")
             continue
         if isinstance(record, dict):
             yield record
+        elif strict:
+            raise RuntimeError(
+                f"로그 행이 dict가 아닙니다(fail-closed 중단): "
+                f"{os.path.basename(path)}:{idx}")
 
 
 def _is_new_buy_evidence(record: dict, run_date: str) -> bool:
@@ -1064,6 +1166,23 @@ def load_reconciliation_holds(log_dir: str | None, run_date: str,
     불명 매도는 같은 종목을 다시 팔아 목표를 넘기지 않도록
     매도도 보류한다. 해제는 잔고 자동 대조가 아니라
     reconciliation 기록으로만 한다. 계정 초기화 전 기록 제외.
+    당일 부분 수량으로 접수된 긴급 전량 매도(sell_critical/
+    sell_severity3, sell_qty<held_qty)도 종목 단위 매도 보류에
+    넣는다(챗지피티 재검수 H4): 트리거 키가 바뀌어도(다른
+    접수번호, critical↔severity 3 전환) 잔량+미체결을 넘는
+    중복 매도를 막는다. 일반 부분 축소 매도는 제외한다.
+    해제는 익일 daily 처리(시도 날짜가 과거면 보류 아님)나
+    전량 대조 기록이다. 전량 대조는 완료 상태 전환이지 같은
+    트리거 잔량 재주문이 아니며, 실제 주문 내역 근거가 있어야
+    한다(부분 접수 4주를 10주로 기록해 해제 금지, M6).
+    부분 접수 보류는 출처별로 따로 관리한다(챗지피티 최종
+    재검수 H7): intent_id가 있는 부분 접수는 ID별 보류라
+    ID 없는 대조나 다른 ID 대조로 풀리지 않고, 같은 ID의
+    부분 접수 확인 대조도 보류를 유지하며, 같은 ID의 유효한
+    전량 확인(sell_qty>=held_qty 명시)이나 익일 정책으로만
+    풀린다. 수량 없는 접수 확인으로는 풀리지 않는다.
+    ID 없는 부분 접수는 ID 없는 대조의 전량 확인으로만
+    풀리는 구형 출처로 따로 둔다.
     """
     buy_hold_from_buy: set[str] = set()
     buy_hold_from_sev3_sell: set[str] = set()
@@ -1075,6 +1194,10 @@ def load_reconciliation_holds(log_dir: str | None, run_date: str,
         if not ((name.startswith("decisions-")
                  or name.startswith("intraday-"))
                 and name.endswith(".jsonl")):
+            continue
+        if log_file_before_account_epoch(name):
+            # 초기화 전 옛 계좌 파일은 strict 중단 근거가
+            # 아니다. 기록 단위 epoch 필터와 같은 경계다.
             continue
         for idx, r in enumerate(_iter_jsonl_records(
                 os.path.join(log_dir, name), strict=strict)):
@@ -1098,6 +1221,12 @@ def load_reconciliation_holds(log_dir: str | None, run_date: str,
     # 다른 ID·ID 없는 대조가 종목 단위로 지우지 못하게 분리한다
     # (재검수 H5). 충돌 결과가 있는 의도는 paired에 없어 남는다.
     intent_hold_by_id: dict = {}
+    # 부분 접수 보류 출처(H7). 종목 단위 sell_hold에 섞으면
+    # ID 없는/다른 ID 매도 대조 한 건이 sell_hold를 지워
+    # 부분 접수 보류까지 해제해 버린다. ID 있는 부분 접수는
+    # ID별로, ID 없는 부분 접수는 구형 출처로 분리한다.
+    partial_hold_by_id: dict = {}
+    partial_hold_no_id: set[str] = set()
     for _d, _t, _n, _i, r in sorted(records):
         code = r.get("stock_code")
         if not code:
@@ -1113,19 +1242,42 @@ def load_reconciliation_holds(log_dir: str | None, run_date: str,
             # 대조는 그 의도가 검증된 짝일 때만 유효하고, ID 없는
             # 대조는 의도 보류를 지우지 못한다.
             rid = r.get("intent_id")
+            intent = intents_map.get(rid) if rid else None
             if rid:
-                intent = intents_map.get(rid)
                 if (rid not in paired or intent is None
                         or not is_valid_outcome(intent, r)):
                     continue
                 intent_hold_by_id.pop(rid, None)
             # ID 없는 대조는 ID 없는 구형 기록의 보류만 푼다.
-            # intent_id가 있는 주문은 ID 단위로만 풀린다(H8).
+            # intent_id가 있는 주문은 ID 단위로만 풀린다.
+            # 부분 접수 보류도 출처가 맞는 대조로만 풀린다(H7):
+            # ID 있는 부분 접수는 같은 ID 전량 확인으로만,
+            # ID 없는 부분 접수는 ID 없는 전량 확인으로만.
             if r.get("order_side") == "buy":
-                buy_hold_from_buy.discard(code)
+                if not rid:
+                    buy_hold_from_buy.discard(code)
             elif r.get("order_side") == "sell":
-                sell_hold.discard(code)
-                buy_hold_from_sev3_sell.discard(code)
+                if _is_partial_urgent_sell(r, intent, run_date):
+                    # 부분 접수 확인 대조는 해제가 아니다: 당일
+                    # 종목 단위 보류를 출처별로 유지한다(H4/H7).
+                    # 전량 대조(sell_qty>=held_qty)만 아래
+                    # 해제로 간다.
+                    if rid:
+                        partial_hold_by_id[rid] = code
+                    else:
+                        partial_hold_no_id.add(code)
+                else:
+                    if _sell_coverage(r, intent) == "full":
+                        # 유효한 전량 확인만 부분 접수 보류를
+                        # 푼다. 수량 없는 확인(unknown)은 풀지
+                        # 않는다(H1/M6).
+                        if rid:
+                            partial_hold_by_id.pop(rid, None)
+                        else:
+                            partial_hold_no_id.discard(code)
+                    if not rid:
+                        sell_hold.discard(code)
+                        buy_hold_from_sev3_sell.discard(code)
             continue
         if needs_reconciliation(r, "buy") or \
                 needs_reconciliation(r, "sell"):
@@ -1138,6 +1290,16 @@ def load_reconciliation_holds(log_dir: str | None, run_date: str,
                 sell_hold.add(code)
                 if r.get("reason_code") == "sell_severity3":
                     buy_hold_from_sev3_sell.add(code)
+        elif _is_partial_urgent_sell(
+                r, intents_map.get(r.get("intent_id")), run_date):
+            # 당일 부분 접수된 긴급 전량 매도는 트리거가 바뀌어도
+            # 종목 단위로 보류한다(H4). 일반 부분 축소는 제외.
+            # 보류 출처를 분리한다(H7): ID 있으면 ID별, 없으면
+            # 구형 출처. ID 없는/다른 ID 대조로 풀리지 않는다.
+            if _valid_intent_id(r.get("intent_id")):
+                partial_hold_by_id[r["intent_id"]] = code
+            else:
+                partial_hold_no_id.add(code)
     intent_buy_hold = {c for c, side, reason
                        in intent_hold_by_id.values()
                        if side == "buy" or reason == "sell_severity3"}
@@ -1145,7 +1307,9 @@ def load_reconciliation_holds(log_dir: str | None, run_date: str,
                         in intent_hold_by_id.values()
                         if side == "sell"}
     return (buy_hold_from_buy | buy_hold_from_sev3_sell
-            | intent_buy_hold), sell_hold | intent_sell_hold
+            | intent_buy_hold), (sell_hold | intent_sell_hold
+                                 | set(partial_hold_by_id.values())
+                                 | partial_hold_no_id)
 
 
 def load_quality_history(log_dir: str | None, run_date: str) -> dict:
@@ -1872,6 +2036,7 @@ def run_daily(candidates: list[str] | None = None,
                                   selected_by_code, quality_history),
                               ml_scores,
                               enabled=ml_brake_enabled))}
+        holding_by_code = {h["stock_code"]: h for h in holdings}
         for plan in plan_sells(holdings, score_by_code,
                                disclosures=sell_disclosures,
                                short_terms=sell_short_terms,
@@ -1923,8 +2088,30 @@ def run_daily(candidates: list[str] | None = None,
                 "sell_error": None,
                 "ord_no": None,
             }
+            # 유효한 tradeable_qty 캡(H6): 클라이언트가 키 부재/
+            # 빈 값을 필드 없음(모름)으로 구분하므로, 필드가 있고
+            # 정상 int면 그 수량을 넘기지 않는다(0주면 0주,
+            # 4주면 최대 4주). 필드 없음은 기존 전량, 깨짐(None)은
+            # 아래 분기에서 0주다. 캡으로 부분 접수가 되면 H4
+            # 종목 단위 보류가 당일 중복 매도를 막는다.
+            _holding = holding_by_code.get(plan["stock_code"], {})
+            _sell_qty_before_cap = plan["sell_qty"]
+            _tradeable = _holding.get("tradeable_qty")
+            _tradeable_zero = False
+            if plan["sell_qty"] > 0 \
+                    and isinstance(_tradeable, int) \
+                    and not isinstance(_tradeable, bool) \
+                    and _tradeable >= 0 \
+                    and _tradeable < plan["sell_qty"]:
+                record["reasons"] = record["reasons"] + [
+                    f"매도 가능 수량(tradeable_qty) {_tradeable}주로 "
+                    f"제한(계획 {plan['sell_qty']}주)"]
+                record["reason"] = " / ".join(record["reasons"])
+                plan["sell_qty"] = _tradeable
+                record["sell_qty"] = _tradeable
+                _tradeable_zero = _tradeable == 0
             if plan["stock_code"] in reconciliation_sell_hold \
-                    and plan["sell_qty"] > 0:
+                    and _sell_qty_before_cap > 0:
                 record["sell_qty"] = 0
                 record["sell_status"] = "reconciliation_required"
                 record["reconciliation_required"] = True
@@ -1933,12 +2120,28 @@ def run_daily(candidates: list[str] | None = None,
                 record["reason"] = " / ".join(record["reasons"])
                 sold_today.add(plan["stock_code"])
             elif plan["stock_code"] in already_sold_today \
-                    and plan["sell_qty"] > 0:
+                    and _sell_qty_before_cap > 0:
                 record["sell_qty"] = 0
                 record["sell_status"] = "already_sold_today"
                 record["reasons"] = record["reasons"] + [
                     "오늘 이미 매도한 기록이 있어 중복 매도하지 않음"]
                 record["reason"] = " / ".join(record["reasons"])
+                sold_today.add(plan["stock_code"])
+            elif _tradeable_zero or (plan["sell_qty"] > 0
+                    and "tradeable_qty" in _holding
+                    and _holding["tradeable_qty"] is None):
+                # tradeable_qty가 있는데 깨졌으면(_validate_holdings
+                # 엄격 검증에서 None) 전량 매도로 폴백하지 않는다
+                # (챗지피티 검수 H2). 유효값 0도 0주다(H6).
+                # 필드 자체가 없으면(클라이언트가 부재/빈 값을
+                # 모름으로 구분) 기존 계약대로 보유 전량을 판다.
+                record["sell_qty"] = 0
+                record["sell_status"] = "no_tradeable_qty"
+                if not _tradeable_zero:
+                    record["reasons"] = record["reasons"] + [
+                        "매도 가능 수량(tradeable_qty)이 깨져 있어 "
+                        "전량 매도로 폴백하지 않고 매도하지 않음"]
+                    record["reason"] = " / ".join(record["reasons"])
                 sold_today.add(plan["stock_code"])
             elif plan["sell_qty"] > 0:
                 sold_today.add(plan["stock_code"])
@@ -1948,7 +2151,9 @@ def run_daily(candidates: list[str] | None = None,
                     # 중복 매도를 막는다(intent pre-persist).
                     try:
                         with order_submit_lock(log_dir):
-                            if unreadable_log_files(log_dir):
+                            if unreadable_log_files(
+                                    log_dir,
+                                    before_date=ACCOUNT_EPOCH[:10]):
                                 record["sell_status"] = \
                                     "log_unreadable"
                                 record["sell_error"] = (
@@ -1991,6 +2196,9 @@ def run_daily(candidates: list[str] | None = None,
                                     "stock_code": plan["stock_code"],
                                     "corp_name": record["corp_name"],
                                     "reason_code": plan["reason_code"],
+                                    # 부분/전량 구분(H1): 의도에도
+                                    # 보유·매도 수량을 함께 남긴다.
+                                    "held_qty": plan.get("held_qty"),
                                     "sell_qty": plan["sell_qty"],
                                     "reentry_ban_until": plan.get(
                                         "reentry_ban_until"),
@@ -2725,11 +2933,8 @@ def run_daily(candidates: list[str] | None = None,
     if log_dir:
         os.makedirs(log_dir, exist_ok=True)
         path = os.path.join(log_dir, f"decisions-{run_date.replace('-', '')}.jsonl")
-        with open(path, "a", encoding="utf-8") as f:
-            for r in records:
-                if r.get("outcome_persisted"):
-                    continue  # 주문 직후 이미 기록됨(중복 줄 방지)
-                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        # 잠금 밖 일괄 기록이라 한 번의 os.write로 append한다(N2).
+        _append_jsonl_records(path, records)
     return records
 
 
