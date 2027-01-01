@@ -199,6 +199,20 @@ def _append_jsonl_records(path: str, records: list[dict]) -> None:
     ).encode("utf-8")
     log_dir = os.path.dirname(os.path.abspath(path))
     with log_append_lock(log_dir):
+        # 마지막 줄이 잘린 조각이면 개행을 먼저 넣어 정상
+        # 기록이 그 조각과 한 줄로 합쳐지지 않게 한다(클로드
+        # v8 재검수 낮음 2). 합쳐지면 복구 때 정상 기록까지
+        # 함께 지워야 한다. 잠금 안이라 마지막 바이트 확인과
+        # append 사이에 다른 쓰기가 끼지 않는다. 확인 방식은
+        # append_order_intent와 같은 open("rb")+seek다:
+        # os.pread는 Unix 전용이라 운영 Windows에서
+        # AttributeError가 난다(클로드 v9 재검수 높음).
+        if payload and os.path.exists(path) \
+                and os.path.getsize(path) > 0:
+            with open(path, "rb") as fh:
+                fh.seek(-1, os.SEEK_END)
+                if fh.read(1) != b"\n":
+                    payload = b"\n" + payload
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND,
                      0o644)
         try:
@@ -405,11 +419,21 @@ def _is_partial_urgent_sell(record: dict, intent: dict | None,
     # (reduce_* 등) trigger_key가 sev3:/critical:여도 긴급
     # 부분 접수로 보지 않는다. 명시된 사유가 트리거 키보다
     # 우선한다. 빈 문자열은 사유 없음으로 본다.
-    reason = record.get("reason_code")
-    if not isinstance(reason, str) or not reason.strip():
-        reason = (intent or {}).get("reason_code")
-    if not isinstance(reason, str) or not reason.strip():
-        reason = None
+    # 단 대조 기록은 예외다(클로드 v8 재검수 중간 2): 대조
+    # 기록은 생성기 없이 수동으로 쓰므로 거기에 적힌 사유가
+    # 의도의 긴급 사유를 덮으면 부분 접수 보류가 풀려 다른
+    # 트리거로 초과 매도가 가능하다. _record_trigger_key와
+    # 같은 우선순위로 의도 사유를 먼저 본다.
+    if is_reconciliation_resolution(record) and intent:
+        sources = (intent, record)
+    else:
+        sources = (record, intent or {})
+    reason = None
+    for source in sources:
+        candidate = source.get("reason_code")
+        if isinstance(candidate, str) and candidate.strip():
+            reason = candidate
+            break
     if reason is None:
         # 사유가 없는 대조 기록은 trigger_key 접두사로 특정한다.
         keys = [record.get("trigger_key"),

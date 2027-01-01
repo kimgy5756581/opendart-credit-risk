@@ -947,6 +947,18 @@ def run_intraday(holdings: list[dict] | None = None,
         llm_warnings_path = os.path.join(log_dir, "llm_warnings.json")
 
     if execute:
+        # 운영 폴더에 실주문 기록을 남길 때는 날짜가 오늘이어야
+        # 한다(클로드 v8 재검수 중간 1). 과거 날짜로 실행하면
+        # 기록이 초기화 이전 파일명에 들어가 모든 보류 로더가
+        # 건너뛰므로, 부분 접수·불명 매도 보류가 보이지 않아
+        # 다음 회차 중복 매도가 가능하다. 테스트 주입 경계
+        # (임시 폴더)는 날짜 고정 픽스처를 쓰므로 운영 폴더일
+        # 때만 막고, CLI는 cli_guard_error가 따로 막는다.
+        if log_dir and os.path.normcase(os.path.realpath(log_dir)) \
+                == os.path.normcase(os.path.realpath(LOG_DIR)) \
+                and run_date != date.today().isoformat():
+            raise RuntimeError(
+                "실주문은 --date 변경 불가(오늘 날짜만 기록)")
         if log_dir == "":
             raise RuntimeError(
                 "실주문에는 log_dir가 필요합니다(의도 기록·잠금 없이 "
@@ -1656,6 +1668,23 @@ def _append_log(log_dir: str | None, run_date: str,
     _append_jsonl_records(path, records)
 
 
+def cli_guard_error(args) -> str | None:
+    """CLI 인자 조합이 운영 규칙을 어기면 오류 문구, 아니면 None.
+
+    daily_run과 같은 규칙이다(클로드 v8 재검수 중간 1):
+    --execute는 --date/--log-dir 변경 불가. 과거 날짜나 다른
+    폴더에 실주문 기록이 남으면 보류 로더가 그 기록을 보지
+    못해 중복 매도가 가능하다.
+    """
+    if args.execute and (
+            os.path.normcase(os.path.realpath(args.log_dir))
+            != os.path.normcase(os.path.realpath(LOG_DIR))
+            or (args.date
+                and args.date != date.today().isoformat())):
+        return "--execute는 --log-dir/--date 변경 불가입니다."
+    return None
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="장중 보유 종목 긴급 감시")
     ap.add_argument("--execute", action="store_true",
@@ -1663,6 +1692,9 @@ def main() -> None:
     ap.add_argument("--log-dir", default=LOG_DIR)
     ap.add_argument("--date", default=None, help="기록 날짜 YYYY-MM-DD(기본 오늘)")
     args = ap.parse_args()
+    guard_error = cli_guard_error(args)
+    if guard_error:
+        ap.error(guard_error)
 
     load_env()
     from kiwoom_client import KiwoomClient

@@ -1395,5 +1395,101 @@ class PartialUrgentReasonNarrowTest(unittest.TestCase):
         self.assertFalse(self._partial({}))
 
 
+class ClaudeV8ReviewTest(unittest.TestCase):
+    """클로드 v8 재검수(높음 없음, 중간 2·낮음 2 반영) 회귀.
+
+    중간 1: intraday --execute --date 과거/--log-dir 변경 차단.
+    중간 2: 대조 기록 사유가 의도 긴급 사유를 덮지 않음.
+    낮음 2: 잘린 마지막 줄 뒤 일괄 append 개행 prefix.
+    """
+
+    def test_execute_cli_guard(self):
+        from types import SimpleNamespace
+        from datetime import date as _date
+        today = _date.today().isoformat()
+        base = {"execute": True, "log_dir": dr.LOG_DIR,
+                "date": None}
+        self.assertIsNone(intraday_check.cli_guard_error(
+            SimpleNamespace(**base)))
+        self.assertIsNone(intraday_check.cli_guard_error(
+            SimpleNamespace(**{**base, "date": today})))
+        self.assertIsNotNone(intraday_check.cli_guard_error(
+            SimpleNamespace(**{**base, "date": "2026-12-29"})))
+        self.assertIsNotNone(intraday_check.cli_guard_error(
+            SimpleNamespace(**{**base, "log_dir": "/tmp/elsewhere"})))
+        # dry-run은 진단용 날짜·폴더 변경 허용.
+        self.assertIsNone(intraday_check.cli_guard_error(
+            SimpleNamespace(execute=False, log_dir="/tmp/x",
+                            date="2026-12-29")))
+
+    def test_execute_prod_dir_past_date_rejected(self):
+        class FakeClient:
+            mock = True
+        with self.assertRaises(RuntimeError):
+            run_intraday(holdings=[], scores={}, disclosures={},
+                         prices={}, execute=True,
+                         client=FakeClient(), log_dir=dr.LOG_DIR,
+                         run_date="2026-12-29")
+
+    def test_reconciliation_reason_does_not_override_intent(self):
+        record = {
+            "record_type": "reconciliation",
+            "reconciliation_resolved": True,
+            "reconciliation_outcome": "accepted",
+            "stock_code": CODE, "order_side": "sell",
+            "reason_code": "reduce_warning",
+            "held_qty": 10, "sell_qty": 4, "date": RUN_DATE,
+            "trigger_key": f"critical:{CODE}:{RUN_DATE}"}
+        intent = {"reason_code": "sell_critical",
+                  "date": RUN_DATE}
+        self.assertTrue(dr._is_partial_urgent_sell(
+            record, intent, RUN_DATE))
+        # 대조가 아닌 일반 기록은 기존대로 기록 사유가 우선.
+        plain = {**record, "record_type": "intraday"}
+        del plain["reconciliation_resolved"]
+        del plain["reconciliation_outcome"]
+        self.assertFalse(dr._is_partial_urgent_sell(
+            plain, intent, RUN_DATE))
+
+    def test_append_after_truncated_line_keeps_records_separate(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "intraday-20261231.jsonl")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write('{"stock_code":"000660","sold":tr')
+            dr._append_jsonl_records(path, [{"n": 1}])
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertEqual(json.loads(lines[1]), {"n": 1})
+            # 정상 개행 뒤에는 빈 줄을 만들지 않는다.
+            dr._append_jsonl_records(path, [{"n": 2}])
+            with open(path, encoding="utf-8") as f:
+                lines = f.read().splitlines()
+            self.assertEqual(len(lines), 3)
+            self.assertEqual(json.loads(lines[2]), {"n": 2})
+
+    def test_append_nonempty_file_without_os_pread(self):
+        # os.pread는 Unix 전용이라 운영 Windows에 없다(클로드
+        # v9 재검수 높음). pread를 지운 상태에서도 비어 있지
+        # 않은 파일 append가 동작해야 한다.
+        # Windows에는 원래 pread가 없다: 있을 때만 잠시 지우고
+        # 반드시 되돌린다(클로드 v10 재검수 낮음).
+        saved = getattr(os, "pread", None)
+        if saved is not None:
+            del os.pread
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                path = os.path.join(td, "intraday-20261231.jsonl")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write('{"n": 0}\n')
+                dr._append_jsonl_records(path, [{"n": 1}])
+                with open(path, encoding="utf-8") as f:
+                    rows = [json.loads(line) for line in f]
+                self.assertEqual(rows, [{"n": 0}, {"n": 1}])
+        finally:
+            if saved is not None:
+                os.pread = saved
+
+
 if __name__ == "__main__":
     unittest.main()
