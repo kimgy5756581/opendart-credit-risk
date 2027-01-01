@@ -15,7 +15,6 @@
   "sell_check_count": 0,
   "sell_planned_count": 0,
   "sell_count": 0,
-  "sold_stocks": [],
   "shadow_profiles": {
     "bold": {
       "profile_label": "대담형",
@@ -28,10 +27,6 @@
       "invested_krw": 2000000,
       "cash_krw": 8000000,
       "cash_pct": 80.0,
-      "selected_codes": null,
-      "plan_file": null,
-      "plan_target_total_krw": null,
-      "plan_planned_total_krw": null,
       "total_budget": 200.0,
       "position_count": 2,
       "max_drawdown_pct": 0.0,
@@ -40,8 +35,7 @@
       "buy_krw": null,
       "sell_krw": null,
       "cumulative_buy_krw": null,
-      "cumulative_sell_krw": null,
-      "cost": null
+      "cumulative_sell_krw": null
     },
     "cautious": {
       "profile_label": "소극형",
@@ -54,10 +48,6 @@
       "invested_krw": 500000,
       "cash_krw": 9500000,
       "cash_pct": 95.0,
-      "selected_codes": null,
-      "plan_file": null,
-      "plan_target_total_krw": null,
-      "plan_planned_total_krw": null,
       "total_budget": 50.0,
       "position_count": 2,
       "max_drawdown_pct": 0.0,
@@ -66,8 +56,7 @@
       "buy_krw": null,
       "sell_krw": null,
       "cumulative_buy_krw": null,
-      "cumulative_sell_krw": null,
-      "cost": null
+      "cumulative_sell_krw": null
     },
     "ml_brake": {
       "profile_label": "ML 브레이크형",
@@ -80,10 +69,6 @@
       "invested_krw": 1000000,
       "cash_krw": 9000000,
       "cash_pct": 90.0,
-      "selected_codes": null,
-      "plan_file": null,
-      "plan_target_total_krw": null,
-      "plan_planned_total_krw": null,
       "total_budget": 100.0,
       "position_count": 2,
       "max_drawdown_pct": 0.0,
@@ -92,8 +77,7 @@
       "buy_krw": null,
       "sell_krw": null,
       "cumulative_buy_krw": null,
-      "cumulative_sell_krw": null,
-      "cost": null
+      "cumulative_sell_krw": null
     },
     "ml_no_brake": {
       "profile_label": "ML 무브레이크형",
@@ -106,10 +90,6 @@
       "invested_krw": 1000000,
       "cash_krw": 9000000,
       "cash_pct": 90.0,
-      "selected_codes": null,
-      "plan_file": null,
-      "plan_target_total_krw": null,
-      "plan_planned_total_krw": null,
       "total_budget": 100.0,
       "position_count": 2,
       "max_drawdown_pct": 0.0,
@@ -118,8 +98,7 @@
       "buy_krw": null,
       "sell_krw": null,
       "cumulative_buy_krw": null,
-      "cumulative_sell_krw": null,
-      "cost": null
+      "cumulative_sell_krw": null
     }
   },
   "gate_shadow": {
@@ -142,6 +121,5 @@
     "max_drawdown_diff_pct": 0.0,
     "invested_diff_pct": 0.0
   },
-  "blocked_stocks": [],
-  "generated_at": "2026-12-31T15:41:19+09:00"
+  "generated_at": "2027-01-01T15:40:48+09:00"
 }
