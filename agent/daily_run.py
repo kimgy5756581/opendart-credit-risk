@@ -245,7 +245,7 @@ def load_env() -> None:
     if not os.environ.get("KIWOOM_SECRET_KEY") and os.environ.get("KIWOOM_MOCK_SECRET_KEY"):
         os.environ["KIWOOM_SECRET_KEY"] = os.environ["KIWOOM_MOCK_SECRET_KEY"]
     os.environ.setdefault("KIWOOM_MOCK", "1")
-    if not os.environ.get("SUPABASE_ANON_KEY"):
+    if not os.environ.get("SUPABASE_SERVICE_ROLE_KEY") and not os.environ.get("SUPABASE_ANON_KEY"):
         # 공개 anon 키는 대시보드(docs/index.html)에 이미 공개돼 있다.
         html = os.path.join(here, "..", "docs", "index.html")
         if os.path.exists(html):

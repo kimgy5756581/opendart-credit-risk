@@ -83,7 +83,7 @@ def fetch_ml_scores(page_size: int = 1000) -> dict[str, dict]:
     규칙 엔진 판단이 죽지 않게 하기 위해서다.
     """
     base_url = os.environ.get("SUPABASE_URL", DEFAULT_SUPABASE_URL)
-    anon_key = os.environ.get("SUPABASE_ANON_KEY")
+    anon_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_ANON_KEY"))
     if not anon_key:
         raise RuntimeError("SUPABASE_ANON_KEY 환경변수가 없습니다.")
     # 마이그레이션 016 전이면 ml_model_hash 컬럼이 없어 조회가

@@ -34,7 +34,7 @@ def _get(path: str, base_url: str, anon_key: str) -> list[dict]:
 def fetch_scores(stock_codes: list[str]) -> dict[str, dict]:
     """종목코드 -> 최신 스냅샷 행. 환경변수 SUPABASE_URL/SUPABASE_ANON_KEY 사용."""
     base_url = os.environ.get("SUPABASE_URL", DEFAULT_SUPABASE_URL)
-    anon_key = os.environ.get("SUPABASE_ANON_KEY")
+    anon_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_ANON_KEY"))
     if not anon_key:
         raise RuntimeError("SUPABASE_ANON_KEY 환경변수가 없습니다.")
     latest = _get("risk_scores?select=snapshot_date&order=snapshot_date.desc&limit=1",

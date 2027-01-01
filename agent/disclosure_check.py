@@ -186,7 +186,7 @@ def fetch_corp_code_map(stock_codes: list[str]) -> dict[str, str]:
     if not stock_codes:
         return {}
     base_url = os.environ.get("SUPABASE_URL", DEFAULT_SUPABASE_URL)
-    anon_key = os.environ.get("SUPABASE_ANON_KEY")
+    anon_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_ANON_KEY"))
     if not anon_key:
         raise RuntimeError("SUPABASE_ANON_KEY 환경변수가 없습니다.")
     codes = ",".join(stock_codes)
@@ -379,7 +379,7 @@ def fetch_events(stock_codes: list[str], days: int = WINDOW_DAYS,
     if not stock_codes:
         return []
     base_url = os.environ.get("SUPABASE_URL", DEFAULT_SUPABASE_URL)
-    anon_key = os.environ.get("SUPABASE_ANON_KEY")
+    anon_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_ANON_KEY"))
     if not anon_key:
         raise RuntimeError("SUPABASE_ANON_KEY 환경변수가 없습니다.")
     since = ((today or date.today()) - timedelta(days=days)).isoformat()
