@@ -36,6 +36,11 @@ class FakeClient:
         self.price = price
         self.orders = []
 
+    def cash_detail(self):
+        return {"d2_deposit_krw": 10_000_000,
+                "no_receivable_orderable_krw": 10_000_000,
+                "cash_receivable_krw": 0}
+
     def stock_info(self, code):
         return {"cur_prc": str(-self.price), "flu_rt": "-1.00"}
 

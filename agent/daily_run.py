@@ -60,6 +60,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 from datetime import date, datetime, timedelta
 
@@ -78,11 +79,11 @@ from execution_window import (  # noqa: E402
     ACCOUNT_EPOCH, PlanLockUnavailable, _checksum,
     after_account_epoch, build_plan, load_plan, load_staged_state,
     log_file_before_account_epoch, plan_file_lock, save_plan,
-    verify_plan)
+    verify_plan, plan_path)
 from kiwoom_client import allocatable_cash_from_detail  # noqa: E402
 from qty_parse import parse_holding_qty as _parse_holding_qty  # noqa: E402
 from qty_parse import parse_tradeable_qty as _parse_tradeable_qty  # noqa: E402,F401
-from guardrail import decide, fetch_scores  # noqa: E402
+from guardrail import decide, fetch_scores, kst_today  # noqa: E402
 from ml_brake import apply_ml_brake, fetch_ml_scores, ml_fields  # noqa: E402
 from order_ledger import (OrderLockUnavailable, acceptance_fields,  # noqa: E402
                           append_order_intent, intent_fields,
@@ -92,7 +93,7 @@ from order_ledger import (OrderLockUnavailable, acceptance_fields,  # noqa: E402
                           intent_by_id, is_valid_outcome,
                           not_submitted_fields,
                           order_submit_lock, outcome_intent_ids,
-                          unknown_fields, unreadable_log_files)
+                          unknown_fields, unreadable_log_files, sanitize_nonfinite)
 from risk_budget import allocate  # noqa: E402
 from sell_rules import SEVERITY3_REENTRY_BAN_DAYS, plan_sells  # noqa: E402
 from shadow import init_state_file as init_shadow_state_file  # noqa: E402
@@ -194,7 +195,8 @@ def _append_jsonl_records(path: str, records: list[dict]) -> None:
     넘어가지 않는다.
     """
     payload = "".join(
-        json.dumps(r, ensure_ascii=False) + "\n"
+        json.dumps(sanitize_nonfinite(r), ensure_ascii=False,
+                   allow_nan=False) + "\n"
         for r in records if not r.get("outcome_persisted")
     ).encode("utf-8")
     log_dir = os.path.dirname(os.path.abspath(path))
@@ -213,15 +215,38 @@ def _append_jsonl_records(path: str, records: list[dict]) -> None:
                 fh.seek(-1, os.SEEK_END)
                 if fh.read(1) != b"\n":
                     payload = b"\n" + payload
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND,
-                     0o644)
+        # 심볼릭 링크·비정규 파일(/dev/null 등)에 쓰면 성공처럼
+        # 보이며 기록이 사라진다(write-ahead 감사). 거부한다.
+        if os.path.islink(path):
+            raise OSError(f"로그가 심볼릭 링크임: {path}")
+        existed = os.path.lexists(path)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                     | getattr(os, "O_NOFOLLOW", 0), 0o644)
         try:
-            written = os.write(fd, payload) if payload else 0
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError(f"로그가 정규 파일이 아님: {path}")
+            view = payload
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError(
+                        f"로그 부분 쓰기: {path} "
+                        f"{len(payload) - len(view)}/{len(payload)}바이트")
+                view = view[written:]
+            # 일괄 기록에도 매수 접수·매도 결과가 실린다. 의도
+            # 기록만 fsync하고 결과 묶음을 OS 버퍼에만 두면
+            # 전원 상실 때 결과만 사라져 짝 없는 의도 보류가
+            # 남는다. 안전 쪽이지만 대조 부담이라 같이 내구화한다.
+            if payload:
+                os.fsync(fd)
         finally:
             os.close(fd)
-    if written != len(payload):
-        raise OSError(
-            f"로그 부분 쓰기: {path} {written}/{len(payload)}바이트")
+        if payload and not existed and os.name != "nt":
+            dir_fd = os.open(log_dir, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
 
 
 def load_env() -> None:
@@ -245,6 +270,12 @@ def load_env() -> None:
     if not os.environ.get("KIWOOM_SECRET_KEY") and os.environ.get("KIWOOM_MOCK_SECRET_KEY"):
         os.environ["KIWOOM_SECRET_KEY"] = os.environ["KIWOOM_MOCK_SECRET_KEY"]
     os.environ.setdefault("KIWOOM_MOCK", "1")
+    if not os.environ.get("SUPABASE_SERVICE_ROLE_KEY"):
+        # 회수(018/020) 뒤 anon 폴백은 후보 조회가 실패해
+        # 신규 매수는 막히지만 ML 브레이크는 조용히 빠진다.
+        # 멈추지 않고 크게 남긴다.
+        print("경고: SUPABASE_SERVICE_ROLE_KEY 없음, anon으로 폴백",
+              file=sys.stderr)
     if not os.environ.get("SUPABASE_SERVICE_ROLE_KEY") and not os.environ.get("SUPABASE_ANON_KEY"):
         # 공개 anon 키는 대시보드(docs/index.html)에 이미 공개돼 있다.
         html = os.path.join(here, "..", "docs", "index.html")
@@ -1181,6 +1212,39 @@ def load_position_history(log_dir: str | None, run_date: str):
 
 
 
+def load_manual_exclusions(log_dir: str | None) -> set[str]:
+    """수동 제외 종목코드 (logs/manual_exclusions.txt, 한 줄 한 종목).
+
+    개장일 아침 정합성 검사에서 차단 우회 종목이 새로 나와도
+    코드 패치 없이 종목코드만 추가해 신규 매수에서 빼기 위한
+    입력이다(2027-01-01 개장 전 체크리스트 클로드 검수 M2).
+    파일이 없으면 빈 집합이 기본값이다. '#' 뒤는 주석이다.
+    유효하지 않은 줄은 조용히 무시하지 않고 예외를 낸다:
+    제외하려던 종목이 오타로 빠지는 쪽이 더 위험하다.
+    이 집합은 banned_codes에만 합쳐지며 매도 경로에는 쓰이지
+    않으므로, 보유 종목을 넣어도 의무 매도는 막히지 않는다.
+    """
+    if not log_dir:
+        return set()
+    path = os.path.join(log_dir, "manual_exclusions.txt")
+    if not os.path.isfile(path):
+        return set()
+    out: set[str] = set()
+    with open(path, encoding="utf-8") as f:
+        for lineno, line in enumerate(f, 1):
+            token = line.split("#", 1)[0].strip()
+            if not token:
+                continue
+            code = _valid_code(token)
+            if not code or len(code) != 6 or not code.isascii() \
+                    or not code.isalnum():
+                raise ValueError(
+                    f"manual_exclusions.txt {lineno}행 종목코드 무효: "
+                    f"{token!r}")
+            out.add(code)
+    return out
+
+
 def load_reconciliation_holds(log_dir: str | None, run_date: str,
                               strict: bool = False):
     """대조 전까지 보류할 종목 집합 (매수 보류, 매도 보류).
@@ -1739,7 +1803,7 @@ def run_daily(candidates: list[str] | None = None,
         explicit_candidates = explicit_candidates or None
     else:
         explicit_candidates = None
-    run_date = run_date or date.today().isoformat()
+    run_date = run_date or kst_today().isoformat()  # decide 신선도 기준일
     if not isinstance(run_date, str):
         raise TypeError(f"run_date는 YYYY-MM-DD 문자열이어야 합니다: "
                         f"{run_date!r}")
@@ -1828,6 +1892,8 @@ def run_daily(candidates: list[str] | None = None,
     reconciliation_buy_hold, reconciliation_sell_hold = \
         load_reconciliation_holds(log_dir, run_date)
     banned_codes |= reconciliation_buy_hold
+    # 수동 제외: 신규 매수만 막고 매도 경로는 건드리지 않는다.
+    banned_codes |= load_manual_exclusions(log_dir)
     for h in holdings:
         if not h.get("purchase_date") and purchase_dates.get(h["stock_code"]):
             h["purchase_date"] = purchase_dates[h["stock_code"]]
@@ -1851,6 +1917,7 @@ def run_daily(candidates: list[str] | None = None,
     staged_block_new = False
     candidate_fetch_counts: dict = {}
     candidate_error = None
+    score_dropped_codes: list[str] = []
     selected_by_code: dict[str, dict] = {}
     if use_funnel:
         if staged_state is None:
@@ -1977,13 +2044,26 @@ def run_daily(candidates: list[str] | None = None,
             + sorted(held_codes | staged_codes)))
         scores = dict(candidate_result["rows_by_code"])
         if scores is not None and real_run:
-            missing_scores = [c for c in candidates if c not in scores]
-            if missing_scores:
-                try:
-                    scores.update(fetch_scores(missing_scores))
-                except Exception as e:
-                    print(f"경고: 보유 종목 점수 조회 실패: {e}",
-                          file=sys.stderr)
+            # candidate_inputs 행에는 equity·audit_opinion_class가
+            # 없어(021은 risk_scores에만 열 추가) 깔때기 행만으로는
+            # 자본 음수·감사의견 재확인이 죽는다. 후보 전체(신규
+            # 최대 6+보유·분할)를 risk_scores 행으로 덮어쓴다.
+            # 조회가 실패하거나 행이 없으면 신규 후보는 점수를
+            # 지워 no_score로 막고(재확인 없는 통과 금지), 보유·
+            # 분할은 깔때기 행으로 매도 판정을 계속한다.
+            try:
+                fetched = fetch_scores(list(candidates))
+            except Exception as e:
+                fetched = {}
+                candidate_error = candidate_error or \
+                    f"후보 점수 조회 실패: {e}"
+                print(f"경고: {candidate_error}", file=sys.stderr)
+            for c in candidates:
+                if c in fetched:
+                    scores[c] = fetched[c]
+                elif c not in held_codes and c not in staged_codes:
+                    if scores.pop(c, None) is not None:
+                        score_dropped_codes.append(c)
         if disclosure_warnings is None:
             disclosure_warnings = dict(candidate_disclosures or {})
         if short_term_results is None:
@@ -2026,10 +2106,11 @@ def run_daily(candidates: list[str] | None = None,
         if sell_short_terms is None:
             sell_short_terms = dict(short_term_results or {})
             missing_short = [c for c in held_list
-                             if c not in sell_short_terms]
+                             if not sell_short_terms.get(c)]
             if missing_short and real_run and client is not None:
                 sell_short_terms.update(
-                    check_short_term(client, missing_short))
+                    check_short_term(client, missing_short,
+                                 today=date.fromisoformat(run_date)))
         score_by_code = {}
         for code in held_list:
             row = scores.get(code)
@@ -2038,6 +2119,8 @@ def run_daily(candidates: list[str] | None = None,
                     "band": row.get("band"), "z2": row.get("z2"),
                     "impairment_pct": row.get("impairment_pct"),
                     "audit_opinion_class": row.get("audit_opinion_class"),
+                    "equity": row.get("equity"),
+                    "equity_source": row.get("equity_source"),
                     "corp_name": (row.get("companies") or {}).get("corp_name"),
                 }
         # 정상 목표 비중: 경고 0 기준으로 통과 종목 전체(보유 포함)를
@@ -2313,10 +2396,11 @@ def run_daily(candidates: list[str] | None = None,
         short_term_results.setdefault(code, verdict)
     if real_run and result["pass"]:
         codes = [p["stock_code"] for p in result["pass"]
-                 if p["stock_code"] not in short_term_results]
+                 if not short_term_results.get(p["stock_code"])]
         if codes:
             if client is not None:
-                short_term_results.update(check_short_term(client, codes))
+                short_term_results.update(check_short_term(client, codes,
+                                                 today=date.fromisoformat(run_date)))
             else:
                 short_term_results.update({
                     c: evaluate(None, error="키움 클라이언트 없음")
@@ -2547,6 +2631,7 @@ def run_daily(candidates: list[str] | None = None,
             "stage_counts": candidate_result["stage_counts"],
             "fetch_counts": candidate_fetch_counts,
             "error": candidate_error,
+            "score_dropped_codes": score_dropped_codes,
             "ml_score_error": ml_score_error,
             "selected": [
                 {k: r.get(k) for k in (
@@ -2710,11 +2795,25 @@ def run_daily(candidates: list[str] | None = None,
             try:
                 with plan_file_lock(log_dir, run_date, timeout=120):
                     existing_plan = load_plan(log_dir, run_date)
+                    # 초기화 전 계획으로 교체하려면 체크섬까지
+                    # 유효해야 한다. created_at만 깨뜨리거나 과거로
+                    # 변조해 체크섬 검증을 우회하고 ordering 증거를
+                    # 덮는 경로 차단(챗지피티 최종 재검수 H1).
                     existing_before_epoch = bool(
-                        existing_plan and existing_plan.get("created_at")
+                        existing_plan
+                        and isinstance(existing_plan, dict)
+                        and verify_plan(existing_plan)
+                        and existing_plan.get("created_at")
                         and not after_account_epoch(
                             existing_plan.get("created_at"), None))
-                    if existing_plan and not existing_before_epoch \
+                    if os.path.lexists(plan_path(log_dir, run_date)) \
+                            and existing_plan is None:
+                        # 파일은 있는데 못 읽으면 ordering 증거가
+                        # 있을 수 있다. 없는 계획으로 취급해 덮으면
+                        # 증거가 사라진다(챗지피티 재검수 H1).
+                        plan_saved = False
+                        plan_block_reason = "existing_plan_unreadable"
+                    elif existing_plan and not existing_before_epoch \
                             and not verify_plan(existing_plan):
                         plan_saved = False
                         plan_block_reason = "existing_plan_checksum_invalid"
@@ -2837,8 +2936,9 @@ def run_daily(candidates: list[str] | None = None,
                         and warning.get("error"):
                     shadow_disclosure_failed.add(code)
             if shadow_started and real_run and shadow_held_codes:
-                missing_scores = [c for c in sorted(shadow_held_codes)
-                                  if c not in shadow_scores]
+                # 그림자 보유도 깔때기 행이면 equity·감사의견이
+                # 없어 본체와 판정 근거가 갈라진다. 전부 덮어쓴다.
+                missing_scores = sorted(shadow_held_codes)
                 if missing_scores:
                     try:
                         shadow_scores.update(fetch_scores(missing_scores))
@@ -2865,10 +2965,11 @@ def run_daily(candidates: list[str] | None = None,
                         shadow_disclosure_failed.add(code)
                 if client is not None:
                     missing_short = [c for c in sorted(shadow_held_codes)
-                                     if c not in shadow_short_terms]
+                                     if not shadow_short_terms.get(c)]
                     if missing_short:
                         shadow_short_terms.update(
-                            check_short_term(client, missing_short))
+                            check_short_term(client, missing_short,
+                                 today=date.fromisoformat(run_date)))
             if llm_warnings_path and shadow_disclosures:
                 shadow_disclosures = apply_llm_warnings_file(
                     shadow_disclosures, llm_warnings_path,
@@ -2926,6 +3027,8 @@ def run_daily(candidates: list[str] | None = None,
                         "impairment_pct": row.get("impairment_pct"),
                         "audit_opinion_class": row.get(
                             "audit_opinion_class"),
+                        "equity": row.get("equity"),
+                        "equity_source": row.get("equity_source"),
                     }
                 entry = attach_warnings([dict(item)],
                                         shadow_disclosures)[0]
@@ -3148,7 +3251,7 @@ def cli_guard_error(args) -> str | None:
         return ("--capital/--max-per-stock 변경은 진단용 dry-run "
                 "전용입니다.")
     if live and (not prod_dir or (args.date and args.date
-                                  != date.today().isoformat())):
+                                  != kst_today().isoformat())):
         return "--execute/--plan-only/--init-shadow-v2는 --log-dir/--date 변경 불가입니다."
     if live and args.no_ml_brake:
         return "--no-ml-brake는 진단용 dry-run 전용입니다."

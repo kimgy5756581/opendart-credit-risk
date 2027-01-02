@@ -17,7 +17,15 @@ def score(code, percentile=95.0, top=True, snapshot="2026-12-30"):
         "stock_code": code, "snapshot_date": snapshot,
         "bsns_year": 2025, "band": "safe",
         "ml_score": percentile / 100, "ml_percentile": percentile,
-        "ml_rank": 1, "ml_pass_count": 100, "ml_top_decile": top,
+        # writer 불변식(top = rank <= ceil(0.1*pass_count))과
+        # 백분위-순위 관계(백분위 95면 순위 약 6/100, 50이면
+        # 50/100, 40이면 60/100)에 맞는 순위여야 한다.
+        # 비상이위인데 rank 1이거나 백분위와 순위가 어긋난
+        # fixture는 실제 채점 행에 없는 모양이다(2027-01-02
+        # 경계 감사+클로드 검수).
+        "ml_rank": max(1, min(100, round(100.5 - percentile))),
+        "ml_pass_count": 100,
+        "ml_top_decile": top,
         "ml_model_version": "ml-brake-v1-20261230",
     }
 

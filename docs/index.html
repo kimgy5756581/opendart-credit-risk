@@ -184,6 +184,12 @@ function render(list) {
     const r = await fetch("ops_summary.json");
     if (r.ok) {
       const o = await r.json();
+      if (o.summary_status === "held" && !(o.total_decisions > 0)) {
+        document.getElementById("ops").style.display = "";
+        document.getElementById("ops-meta").textContent =
+          "입력 로그가 불완전해 운영 요약을 보류 중입니다" +
+          (o.held_since ? ` (보류 시작 ${new Date(o.held_since).toLocaleString("ko-KR")})` : "");
+      }
       if (o.total_decisions > 0) {
         document.getElementById("ops").style.display = "";
         document.getElementById("ops-cards").innerHTML = `
@@ -194,7 +200,10 @@ function render(list) {
           <div class="card"><div class="n">${o.order_count}</div><div class="l">모의 주문</div></div>`;
         document.getElementById("ops-meta").textContent =
           `${o.first_date} ~ ${o.last_date} · 차단 비율 ${o.blocked_ratio_pct}% · ` +
-          `기록 생성 ${new Date(o.generated_at).toLocaleString("ko-KR")}`;
+          `기록 생성 ${new Date(o.generated_at).toLocaleString("ko-KR")}` +
+          (o.summary_status === "held"
+            ? " · 입력 로그가 불완전해 마지막 정상 요약을 유지 중입니다"
+            : "");
       }
       // 그림자(가상) 기록만 읽는다. 중도(실제 운영)의 보유·수익률은
       // ops_summary.json에 있어도 이 화면에 표시하지 않는다.
@@ -223,14 +232,52 @@ function render(list) {
 
   try {
     const bt = await get("backtest_results?select=*&model_version=eq.z2clip-v2&order=decile.asc");
-    if (!bt.length) throw new Error("empty backtest_results");
+    // 분위 1~10 전부·건수·비율이 말이 될 때만 숫자를 보여준다.
+    // 부분 분위나 이벤트 0건이면 1분위를 "하위 10%"로, lift를
+    // NaN배로 표시하게 되므로 불러오기 실패로 떨어뜨린다.
+    // [backtest-validation]
+    // PostgREST 응답에서 numeric 열은 숫자·문자열 둘 다 올 수 있어
+    // 문자열 숫자도 허용하되,
+    // Number(null)=0·Number("")=0·Number(false)=0·Number(true)=1·
+    // Number([])=0 같은 JS 변환 우회는 거부한다. 건수·분위·비율 모두
+    // 같은 변환을 거쳐 정규화한 뒤 검사하고, 이후 계산도 정규화 값을 쓴다.
+    const num = v => {
+      if (typeof v === "number") return v;
+      if (typeof v === "string"
+          && /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(v.trim())) {
+        return Number(v.trim());
+      }
+      return NaN;
+    };
+    const rows = bt.map(b => ({
+      decile: num(b.decile), n: num(b.n), events: num(b.events),
+      event_rate: num(b.event_rate), ci_lo: num(b.ci_lo), ci_hi: num(b.ci_hi),
+    }));
+    // 저장된 비율이 건수에서 계산한 비율과 어긋나거나 CI가 그 비율을
+    // 포함하지 않으면 깨진 행이다. 소수 3자리 반올림까지는 허용한다.
+    const RATE_TOL = 0.0005;
+    const deciles = rows.map(b => b.decile).sort((a, b) => a - b);
+    const rowsOk = rows.length === 10
+      && deciles.every((d, i) => d === i + 1)
+      && rows.every(b => Number.isInteger(b.n) && b.n > 0
+        && Number.isInteger(b.events) && b.events >= 0 && b.events <= b.n
+        && [b.event_rate, b.ci_lo, b.ci_hi].every(v => Number.isFinite(v)
+          && v >= 0 && v <= 1)
+        && b.ci_lo <= b.ci_hi
+        && Math.abs(b.event_rate - b.events / b.n) <= RATE_TOL
+        && b.ci_lo - RATE_TOL <= b.events / b.n
+        && b.events / b.n <= b.ci_hi + RATE_TOL);
+    // [/backtest-validation]
+    if (!rowsOk) throw new Error("invalid backtest_results");
     // 핵심 숫자는 화면에 박아 두지 않고 backtest_results 원본 건수에서 계산한다.
-    const totalN = bt.reduce((s, b) => s + b.n, 0);
-    const totalEvents = bt.reduce((s, b) => s + b.events, 0);
+    const totalN = rows.reduce((s, b) => s + b.n, 0);
+    const totalEvents = rows.reduce((s, b) => s + b.events, 0);
+    if (!(totalEvents > 0)) throw new Error("zero backtest events");
     const baseRate = totalEvents / totalN;              // 전체 평균 이벤트율
-    const d1 = bt.find(b => b.decile === 1);            // Z″ 하위 10%, 가장 위험한 쪽
+    const d1 = rows.find(b => b.decile === 1);          // Z″ 하위 10%, 가장 위험한 쪽
     const d1Rate = d1.events / d1.n;
     const lift = d1Rate / baseRate;
+    if (!Number.isFinite(lift)) throw new Error("invalid lift");
     const pct2 = v => (v * 100).toFixed(2) + "%";
     document.getElementById("bt-summary").textContent =
       `하위 10%(1분위, Z″ 최저 구간) 이벤트율 ${pct2(d1Rate)}(${d1.events}/${d1.n}건)는 ` +
@@ -239,9 +286,10 @@ function render(list) {
     document.getElementById("bt-axis").textContent =
       `← 1분위: Z″ 최저 구간 · 10분위: Z″ 최고 구간 → · ` +
       `점선: 전체 평균(base rate) ${pct2(baseRate)}`;
-    const max = Math.max(...bt.map(b => Number(b.ci_hi)));
+    const max = Math.max(...rows.map(b => b.ci_hi));
+    if (!(max > 0)) throw new Error("invalid ci_hi");
     const baseLeft = (baseRate / max * 100).toFixed(1);
-    document.getElementById("chart").innerHTML = bt.map(b => `
+    document.getElementById("chart").innerHTML = rows.map(b => `
       <div style="display:flex;align-items:center;gap:10px;margin:4px 0;font-size:13px">
         <div style="width:86px;color:${b.decile === 1 ? "#ff8585" : "#9aa0a6"}">${b.decile}분위${b.decile === 1 ? " (Z″ 최저)" : b.decile === 10 ? " (Z″ 최고)" : ""}</div>
         <div style="flex:1;background:#1a1d24;border-radius:6px;height:18px;position:relative">

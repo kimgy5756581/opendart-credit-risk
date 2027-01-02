@@ -90,7 +90,9 @@ from config import (BASE_RISK_BUDGET, CAPITAL_KRW, MAIN_BASE_PCT, MAIN_CAP_PCT,
                     SHADOW_BOLD_RISK_CAP, SHADOW_CAUTIOUS_BASE_PCT,
                     SHADOW_CAUTIOUS_BUDGET, SHADOW_CAUTIOUS_CAP_PCT,
                     SHADOW_CAUTIOUS_MULTIPLIER, SHADOW_CAUTIOUS_RISK_CAP)
-from ml_brake import apply_ml_brake, ml_fields
+from ml_brake import (_date_present, _is_bool_like, _num,
+                      _proven_uplift, _valid_date, apply_ml_brake,
+                      ml_fields)
 from risk_budget import allocate, normalize_warning
 from sell_rules import plan_sells
 from short_term import apply_short_term
@@ -330,30 +332,48 @@ _ML_REJECTED_STATUSES = ("snapshot_mismatch", "missing",
 def _base_warning(item: dict) -> int:
     """ML 가산 전 공시/LLM 경고. 본체 가산이 섞인 llm_warning을
     그대로 쓰면 ml_no_brake 대조군이 오염되므로 가산 전 값에서
-    프로필별로 다시 계산한다."""
-    if item.get("warning_before_ml") is not None:
-        return normalize_warning(item["warning_before_ml"])
-    uplift = item.get("ml_warning_uplift")
-    if uplift:
-        try:
-            return normalize_warning(
-                normalize_warning(item.get("llm_warning", 0))
-                - int(uplift))
-        except (TypeError, ValueError):
-            pass
-    if item.get("ml_brake") \
-            and item.get("disclosure_warning") is not None:
-        return normalize_warning(item["disclosure_warning"])
-    return normalize_warning(item.get("llm_warning", 0))
+    프로필별로 다시 계산한다.
+
+    차감은 ml_brake._proven_uplift로 입증될 때만 한다. 이전
+    구현은 warning_before_ml이 없으면 가산분을 입증 없이 빼서
+    손상된 가산분(uplift 2 등)이 실제 경고를 지웠고,
+    warning_before_ml만 믿으면 그 뒤 외부에서 오른 경고도
+    사라졌다(챗지피티 재검수 M5, 2027-01-02). 본체
+    apply_ml_brake와 같은 기준값 복원을 쓴다."""
+    disc_raw = item.get("disclosure_warning")
+    disc_valid = disc_raw is not None \
+        and not _is_bool_like(disc_raw) \
+        and _num(disc_raw) is not None
+    uplift_prev = _proven_uplift(
+        item, disc_valid, normalize_warning(disc_raw))
+    llm_base = max(0, normalize_warning(
+        item.get("llm_warning", 0)) - uplift_prev)
+    if disc_valid:
+        return max(normalize_warning(disc_raw), llm_base)
+    return llm_base
 
 
 def _ml_score_rejected(item: dict) -> str | None:
-    """거부된 점수면 거부 사유 상태, 아니면 None."""
+    """거부된 점수면 거부 사유 상태, 아니면 None.
+
+    날짜 비교는 본체 ml_brake와 같은 정규화를 쓴다. 앞
+    10자리만 비교하면 "20270102"와 "2027-01-02" 같은 같은
+    날짜 표기 차이가 mismatch가 되고, 반대로
+    "2027-01-02X" 같은 손상 날짜가 정상 날짜와 같아 보여
+    거부해야 할 점수가 되살아난다(챗지피티 재검수 M1·H5,
+    2027-01-02). 날짜가 있는데 손상됐으면 본체와 같이
+    snapshot_mismatch로 거부하고, 한쪽이 아예 없으면 기존
+    동작대로 거부하지 않는다."""
     status = item.get("ml_score_status")
     if status in _ML_REJECTED_STATUSES:
         return status
-    ml_date = str(item.get("ml_snapshot_date") or "")[:10]
-    item_date = str(item.get("snapshot_date") or "")[:10]
+    ml_raw = item.get("ml_snapshot_date")
+    item_raw = item.get("snapshot_date")
+    ml_date = _valid_date(ml_raw)
+    item_date = _valid_date(item_raw)
+    if (_date_present(ml_raw) and not ml_date) \
+            or (_date_present(item_raw) and not item_date):
+        return "snapshot_mismatch"
     if ml_date and item_date and ml_date != item_date:
         return "snapshot_mismatch"
     return None
@@ -631,6 +651,8 @@ def _targets(profile_cfg: dict, pass_items: list[dict],
             "desired_weight_pct": alloc.get("desired_weight_pct"),
             "weight_cap_pct": alloc.get("weight_cap_pct"),
             "weight_pct": weight,
+            "allocate_blocked_reason": alloc.get(
+                "allocate_blocked_reason"),
             "target_amount_krw": int(round(amount)),
             "price_krw": prices[code],
             "price_source": (price_sources or {}).get(code, "injected"),
@@ -838,8 +860,17 @@ def _run_profile(name: str, cfg: dict, profile: dict,
     _nt, normal_details, _nm = _targets(
         cfg, normal_items, {}, prices, equity_before, positions,
         banned_codes, price_sources=price_sources)
-    normal_targets = {d["stock_code"]: d["weight_pct"]
-                      for d in normal_details if d.get("weight_pct")}
+    # 비중 0(allocate 격리·품질 0)도 목표 없음(0)으로 명시한다.
+    # 빼 버리면 아래 보유 기록의 옛 normal_target으로 폴백해
+    # 차단된 종목이 옛 목표로 경고 축소 매도되는 측정 오염이
+    # 생긴다(클로드 M2). 같은 코드가 중복이면 carrier의 큰
+    # 비중을 남기고, 전부 0이면 0이 남는다.
+    normal_targets: dict[str, float] = {}
+    for d in normal_details:
+        weight = d.get("weight_pct") or 0.0
+        code = d["stock_code"]
+        if code not in normal_targets or weight > normal_targets[code]:
+            normal_targets[code] = weight
 
     active_bans = {code for code, until in reentry_bans.items()
                    if str(until or "") >= run_date}

@@ -1166,6 +1166,8 @@ def run_intraday(holdings: list[dict] | None = None,
             score = {"band": row.get("band"), "z2": row.get("z2"),
                      "impairment_pct": row.get("impairment_pct"),
                      "audit_opinion_class": row.get("audit_opinion_class"),
+                     "equity": row.get("equity"),
+                     "equity_source": row.get("equity_source"),
                      "corp_name": (row.get("companies") or {}).get("corp_name")
                                   or row.get("corp_name")}
         disclosure = disclosures.get(code)

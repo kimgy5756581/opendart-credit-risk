@@ -10,10 +10,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import glob
 import json
+import math
 import os
+import re
 from collections import Counter
+from datetime import date as _date
 
 LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
 import sys as _sys
@@ -44,16 +48,266 @@ def gate_shadow_eligible(record: dict) -> bool:
     return record.get("dry_run") is False
 
 
-def load_logs(log_dir: str = LOG_DIR) -> list[dict]:
-    records = []
+_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+_CODE_RE = re.compile(r"^[0-9]{6}\Z")
+_BOOL_FIELDS = ("blocked", "ordered", "sold", "ml_brake",
+                "ml_queue_demoted", "dry_run")
+
+
+def _valid_date(value) -> bool:
+    if not isinstance(value, str) or not _DATE_RE.match(value):
+        return False
+    try:
+        _date.fromisoformat(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _finite_number(value):
+    """유한한 실수만 통과시킨다(bool·NaN·Inf는 None)."""
+    if type(value) is bool or not isinstance(value, (int, float)):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _reject_constant(value):
+    raise ValueError(f"비표준 JSON 상수: {value}")
+
+
+def load_logs_with_diagnostics(
+        log_dir: str = LOG_DIR) -> tuple[list[dict], dict]:
+    """로그를 읽되 깨진 입력이 정상 집계로 둔갑하지 않게 진단한다.
+
+    반환 기록은 dict이고 날짜가 유효한 것만 남긴다. 진단의
+    hold_reasons가 비어 있지 않으면 호출자(export)는 부분 집계를
+    정상 수치로 공개하지 말고 마지막 정상본을 유지해야 한다.
+    최신 파일 마지막 줄의 미완성 기록(append 도중 종료)은
+    incomplete_tail로 따로 세고 보류 사유에서 제외한다.
+    """
     paths = sorted(glob.glob(os.path.join(log_dir, "decisions-*.jsonl"))
                    + glob.glob(os.path.join(log_dir, "intraday-*.jsonl")))
+    diag = {
+        "log_file_count": len(paths),
+        "record_count": 0,
+        "corrupt_line_count": 0,
+        "incomplete_tail_count": 0,
+        "non_dict_count": 0,
+        "invalid_date_count": 0,
+        "invalid_field_count": 0,
+        "dry_run_record_count": 0,
+        "quarantined_count": 0,
+    }
+    # 승인 격리 목록: 사람이 사유를 적어 승인한 특정 파일의
+    # 특정 줄만 집계에서 빼고 보류 사유에서도 제외한다. 형식은
+    # logs/summary_quarantine.json의 [{"file":...,
+    # "line_sha256":..., "reason":..., "approved_by":...,
+    # "date":...}] 목록이다. 같은 문자열이 다른 파일·날짜에
+    # 다시 나오면 자동 격리되지 않는다.
+    quarantine = set()
+    qpath = os.path.join(log_dir, "summary_quarantine.json")
+    if os.path.exists(qpath):
+        try:
+            with open(qpath, encoding="utf-8") as f:
+                qdata = json.load(f)
+            def _q_ok(q):
+                return isinstance(q, dict) \
+                    and isinstance(q.get("file"), str) \
+                    and q["file"].strip() \
+                    and isinstance(q.get("line_sha256"), str) \
+                    and re.fullmatch(r"[0-9a-f]{64}",
+                                     q["line_sha256"]) \
+                    and isinstance(q.get("reason"), str) \
+                    and q["reason"].strip() \
+                    and isinstance(q.get("approved_by"), str) \
+                    and q["approved_by"].strip() \
+                    and _valid_date(q.get("date"))
+            if not isinstance(qdata, list) \
+                    or any(not _q_ok(q) for q in qdata):
+                raise ValueError("격리 목록 형식 오류")
+            quarantine = {(q["file"], q["line_sha256"])
+                          for q in qdata}
+        except (OSError, ValueError, UnicodeError):
+            diag["corrupt_line_count"] += 1
+    records: list[dict] = []
+    def _file_day(path):
+        match = re.search(r"-(\d{8})\.jsonl\Z", os.path.basename(path))
+        return match.group(1) if match else ""
+    # 꼬리 면제는 스트림(decisions/intraday)별 최신 파일에 적용
+    newest = set()
+    for prefix in ("decisions-", "intraday-"):
+        group = [p for p in paths
+                 if os.path.basename(p).startswith(prefix)]
+        if group:
+            newest.add(max(group, key=lambda p: (_file_day(p), p)))
     for path in paths:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    records.append(json.loads(line))
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = f.read()
+        except (OSError, UnicodeError):
+            diag["corrupt_line_count"] += 1
+            continue
+        lines = raw.splitlines()
+        last_nonempty = max(
+            (i for i, line in enumerate(lines) if line.strip()),
+            default=-1)
+        for i, line in enumerate(lines):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line,
+                                    parse_constant=_reject_constant)
+            except ValueError as e:
+                if (os.path.basename(path),
+                        hashlib.sha256(line.encode()).hexdigest()) \
+                        in quarantine:
+                    diag["quarantined_count"] += 1
+                    continue
+                # append 도중 종료된 꼬리만 미완성으로 본다. 오류
+                # 위치가 줄 끝 근처인 절단형 오류만 해당하고,
+                # 중간이 깨진 영구 손상은 corrupt로 남긴다.
+                def _unclosed(text):
+                    depth = 0
+                    in_str = False
+                    esc = False
+                    for ch in text:
+                        if in_str:
+                            if esc:
+                                esc = False
+                            elif ch == "\\":
+                                esc = True
+                            elif ch == '"':
+                                in_str = False
+                        elif ch == '"':
+                            in_str = True
+                        elif ch in "{[":
+                            depth += 1
+                        elif ch in "}]":
+                            depth -= 1
+                    return depth > 0 or in_str
+                truncated = isinstance(e, json.JSONDecodeError) \
+                    and _unclosed(line) and (
+                        e.msg.startswith("Unterminated string")
+                        or (e.pos >= len(line)
+                            and e.msg.startswith(
+                                ("Expecting value",
+                                 "Expecting ',' delimiter",
+                                 "Expecting ':' delimiter",
+                                 "Expecting property name"))))
+                if path in newest and i == last_nonempty \
+                        and truncated \
+                        and not raw.endswith(("\n", "\r")):
+                    diag["incomplete_tail_count"] += 1
+                else:
+                    diag["corrupt_line_count"] += 1
+                continue
+            if not isinstance(record, dict):
+                if (os.path.basename(path),
+                        hashlib.sha256(line.encode()).hexdigest()) \
+                        in quarantine:
+                    diag["quarantined_count"] += 1
+                else:
+                    diag["non_dict_count"] += 1
+                continue
+            if not _valid_date(record.get("date")):
+                if (os.path.basename(path),
+                        hashlib.sha256(line.encode()).hexdigest()) \
+                        in quarantine:
+                    diag["quarantined_count"] += 1
+                else:
+                    diag["invalid_date_count"] += 1
+                continue
+            invalid = False
+            record_type = record.get("record_type")
+            _KNOWN_TYPES = {
+                None, "decision", "sell", "execution", "shadow",
+                "candidate_queue", "candidate_funnel",
+                "candidate_watch", "watch_panel", "intraday",
+                "intraday_error", "order_intent", "reconciliation",
+                "execution_plan", "shadow_execution_plan",
+            }
+            if record_type is not None and (
+                    not isinstance(record_type, str)
+                    or record_type not in _KNOWN_TYPES):
+                invalid = True
+            for field in _BOOL_FIELDS:
+                if field in record and record[field] is not None \
+                        and type(record[field]) is not bool:
+                    invalid = True
+            # 유형별 필수 판단값: 누락·null이면 미확인 판단을
+            # 비차단/미주문으로 집계하지 않고 보류한다.
+            required_bool = {
+                None: ("blocked", "ordered"),
+                "decision": ("blocked", "ordered"),
+                "sell": ("sold",),
+                "execution": ("ordered",),
+            }.get(record_type if isinstance(record_type, str)
+                       or record_type is None else "unknown", ())
+            if any(type(record.get(f)) is not bool
+                   for f in required_bool):
+                invalid = True
+            if record.get("record_type") in (None, "decision",
+                                             "sell", "execution"):
+                code = record.get("stock_code")
+                if not isinstance(code, str) or not _CODE_RE.match(code):
+                    invalid = True
+            if record.get("record_type") == "sell" \
+                    and "sell_qty" in record \
+                    and type(record["sell_qty"]) is not int:
+                invalid = True
+            # dry-run execution은 정상 생산물이다(주문 표시 없음,
+            # 게이트 표본 제외). 주문 표시까지 있으면 오염이다.
+            dry = record.get("dry_run") is True and (
+                record.get("record_type") in (
+                    None, "decision", "sell", "shadow",
+                    "candidate_queue")
+                or (record.get("record_type") == "execution"
+                    and record.get("ordered") is True))
+            if (invalid or dry) and (
+                    os.path.basename(path),
+                    hashlib.sha256(line.encode()).hexdigest()) \
+                    in quarantine:
+                diag["quarantined_count"] += 1
+                continue
+            if invalid:
+                diag["invalid_field_count"] += 1
+            if dry:
+                diag["dry_run_record_count"] += 1
+            records.append(record)
+    diag["record_count"] = len(records)
+    reasons = []
+    if not paths:
+        reasons.append("no_log_files")
+    elif not records:
+        reasons.append("no_records")
+    if diag["corrupt_line_count"]:
+        reasons.append("corrupt_lines")
+    if diag["non_dict_count"]:
+        reasons.append("non_dict_records")
+    if diag["invalid_date_count"]:
+        reasons.append("invalid_dates")
+    if diag["invalid_field_count"]:
+        reasons.append("invalid_fields")
+    if diag["dry_run_record_count"]:
+        reasons.append("dry_run_records")
+    diag["hold_reasons"] = reasons
+    return records, diag
+
+
+def load_logs(log_dir: str = LOG_DIR) -> list[dict]:
+    """기존 호출자용. 깨진 입력은 진단 없이 조용히 버리지 않는다.
+
+    부분 집계가 정상으로 보이는 것을 막기 위해 보류 사유가
+    있으면 ValueError를 던진다. export는 진단판을 직접 쓴다.
+    """
+    records, diag = load_logs_with_diagnostics(log_dir)
+    serious = [r for r in diag["hold_reasons"]
+               if r not in ("no_log_files", "no_records")]
+    if serious:
+        raise ValueError(
+            "운영 로그 입력이 완전하지 않습니다: "
+            + ",".join(serious))
     return records
 
 
@@ -92,6 +346,9 @@ def dedupe_records(records: list[dict]) -> list[dict]:
 
 def summarize(records: list[dict]) -> dict:
     raw_count = len(records)
+    records = [r for r in records
+               if isinstance(r, dict) and _valid_date(r.get("date"))]
+    invalid_record_count = raw_count - len(records)
     records = dedupe_records(records)
     dates = sorted({r["date"] for r in records})
     decisions = [r for r in records
@@ -100,51 +357,96 @@ def summarize(records: list[dict]) -> dict:
     executions = [r for r in records
                   if r.get("record_type") == "execution"]
     shadow_latest: dict[str, dict] = {}
+    shadow_ambiguous: set[str] = set()
     for r in records:
-        if r.get("record_type") != "shadow" or not r.get("profile"):
+        if r.get("record_type") != "shadow" \
+                or not isinstance(r.get("profile"), str) \
+                or not r["profile"]:
             continue
         prev = shadow_latest.get(r["profile"])
-        if prev is None or str(r.get("date") or "") >= str(prev.get("date") or ""):
+        if prev is None or r["date"] > prev["date"]:
             shadow_latest[r["profile"]] = r
+            shadow_ambiguous.discard(r["profile"])
+        elif r["date"] == prev["date"]:
+            # 같은 날짜에 서로 다른 최신값이 있으면 어느 쪽이
+            # 최종인지 파일 순서로 정하지 않는다.
+            keys = ("status", "equity_krw", "return_pct",
+                    "max_drawdown_pct", "invested_pct",
+                    "shadow_version", "shadow_start_date")
+            if _finite_number((r.get("config") or {}).get(
+                    "total_budget") if isinstance(
+                        r.get("config"), dict) else None) != \
+                    _finite_number((prev.get("config") or {}).get(
+                        "total_budget") if isinstance(
+                            prev.get("config"), dict) else None):
+                shadow_ambiguous.add(r["profile"])
+            if any(r.get(k) != prev.get(k) for k in keys):
+                shadow_ambiguous.add(r["profile"])
+            if str(r.get("run_at") or "") > str(prev.get("run_at") or ""):
+                shadow_latest[r["profile"]] = r
     shadow_profiles = {
         name: {
-            "profile_label": r.get("profile_label"),
+            "profile_label": r.get("profile_label")
+            if isinstance(r.get("profile_label"), str) else None,
             "last_date": r.get("date"),
-            "status": r.get("status"),
-            "equity_krw": r.get("equity_krw"),
-            "return_pct": r.get("return_pct"),
-            "daily_return_pct": r.get("daily_return_pct"),
-            "invested_pct": r.get("invested_pct"),
-            "invested_krw": r.get("invested_krw"),
-            "cash_krw": r.get("cash_krw"),
-            "cash_pct": r.get("cash_pct"),
-            "total_budget": (r.get("config") or {}).get("total_budget"),
-            "position_count": r.get("position_count"),
-            "max_drawdown_pct": r.get("max_drawdown_pct"),
-            "shadow_version": r.get("shadow_version"),
-            "shadow_start_date": r.get("shadow_start_date"),
-            "buy_krw": r.get("buy_krw"),
-            "sell_krw": r.get("sell_krw"),
-            "cumulative_buy_krw": r.get("cumulative_buy_krw"),
-            "cumulative_sell_krw": r.get("cumulative_sell_krw"),
+            "status": r.get("status")
+            if isinstance(r.get("status"), str) else None,
+            "equity_krw": _finite_number(r.get("equity_krw")),
+            "return_pct": _finite_number(r.get("return_pct")),
+            "daily_return_pct": _finite_number(
+                r.get("daily_return_pct")),
+            "invested_pct": _finite_number(r.get("invested_pct")),
+            "invested_krw": _finite_number(r.get("invested_krw")),
+            "cash_krw": _finite_number(r.get("cash_krw")),
+            "cash_pct": _finite_number(r.get("cash_pct")),
+            "total_budget": _finite_number(
+                (r.get("config") if isinstance(r.get("config"), dict)
+                 else {}).get("total_budget")),
+            "position_count": r.get("position_count")
+            if type(r.get("position_count")) is int
+            and r["position_count"] >= 0 else None,
+            "max_drawdown_pct": _finite_number(
+                r.get("max_drawdown_pct")),
+            "shadow_version": r.get("shadow_version")
+            if type(r.get("shadow_version")) is int else None,
+            "shadow_start_date": r.get("shadow_start_date")
+            if _valid_date(r.get("shadow_start_date")) else None,
+            "buy_krw": _finite_number(r.get("buy_krw")),
+            "sell_krw": _finite_number(r.get("sell_krw")),
+            "cumulative_buy_krw": _finite_number(
+                r.get("cumulative_buy_krw")),
+            "cumulative_sell_krw": _finite_number(
+                r.get("cumulative_sell_krw")),
         }
         for name, r in shadow_latest.items()
     }
-    blocked = [r for r in decisions if r.get("blocked")]
-    ordered = [r for r in decisions + executions if r.get("ordered")]
+    def _short_term_decision(r):
+        st = r.get("short_term")
+        return st.get("decision") if isinstance(st, dict) else None
+
+    blocked = [r for r in decisions if r.get("blocked") is True]
+    ordered = [r for r in decisions + executions
+               if r.get("ordered") is True]
     deferred = [r for r in decisions if r.get("order_status") == "deferred"
-                or (r.get("short_term") or {}).get("decision") == "DEFER"]
+                or _short_term_decision(r) == "DEFER"]
     excluded_st = [r for r in decisions
                    if r.get("order_status") == "excluded_short_term"
-                   or (r.get("short_term") or {}).get("decision") == "EXCLUDE"]
+                   or _short_term_decision(r) == "EXCLUDE"]
     blocked_counter = Counter(
-        (r["stock_code"], r.get("corp_name") or "") for r in blocked)
+        (r["stock_code"],
+         r["corp_name"] if isinstance(r.get("corp_name"), str) else "")
+        for r in blocked
+        if isinstance(r.get("stock_code"), str)
+        and _CODE_RE.match(r["stock_code"]))
     sold_counter = Counter(
-        (r["stock_code"], r.get("corp_name") or "")
-        for r in sells if r.get("sold"))
+        (r["stock_code"],
+         r["corp_name"] if isinstance(r.get("corp_name"), str) else "")
+        for r in sells if r.get("sold") is True
+        and isinstance(r.get("stock_code"), str)
+        and _CODE_RE.match(r["stock_code"]))
     queue_records = [r for r in records
                      if r.get("record_type") == "candidate_queue"]
-    ml_decisions = [r for r in decisions if r.get("ml_brake")]
+    ml_decisions = [r for r in decisions if r.get("ml_brake") is True]
     ml_brake_summary = {
         "decision_count": len(ml_decisions),
         "selected_count": len([r for r in ml_decisions
@@ -152,34 +454,67 @@ def summarize(records: list[dict]) -> dict:
                                    "liquidity_core", "hidden_gem")]),
         "warning_uplift_count": len([
             r for r in ml_decisions
-            if (r.get("ml_warning_uplift") or 0) > 0]),
+            if type(r.get("ml_warning_uplift")) is int
+            and r["ml_warning_uplift"] > 0]),
         "queue_count": len([r for r in queue_records
-                            if r.get("ml_brake")]),
+                            if r.get("ml_brake") is True]),
         "queue_demoted_count": len([
-            r for r in queue_records if r.get("ml_queue_demoted")]),
+            r for r in queue_records
+            if r.get("ml_queue_demoted") is True]),
         "score_missing_count": len([
             r for r in decisions
             if r.get("ml_score_status") == "missing"]),
         "score_error_count": len([
             r for r in records if r.get("ml_score_error")]),
     }
-    # ML 그림자 쌍 차이: 같은 조건에서 브레이크만 다르므로
-    # 평가액/수익률/낙폭 차이가 브레이크 효과 측정값이다.
+    # ML 그림자 쌍 차이: 평가일·시작일·버전·상태·예산이 모두
+    # 같을 때만 같은 조건 비교다. 하나라도 다르면 차이를 만들지
+    # 않고 보류 사유만 남긴다(날짜 다른 쌍이 정상 차이로 보이는
+    # 것을 막는다). 인과 효과 표현은 이 게이트만으로 보장되지
+    # 않으므로 공개 문구는 "쌍 차이"까지만 쓴다.
     ml_pair = None
+    ml_pair_status = "missing_profile"
     brake_p = shadow_profiles.get("ml_brake")
     no_brake_p = shadow_profiles.get("ml_no_brake")
     if brake_p and no_brake_p:
-        def _diff(key):
-            a, b = brake_p.get(key), no_brake_p.get(key)
-            return round(a - b, 2) if isinstance(a, (int, float)) \
-                and isinstance(b, (int, float)) else None
-        ml_pair = {
-            "last_date": brake_p.get("last_date"),
-            "equity_diff_krw": _diff("equity_krw"),
-            "return_diff_pct": _diff("return_pct"),
-            "max_drawdown_diff_pct": _diff("max_drawdown_pct"),
-            "invested_diff_pct": _diff("invested_pct"),
-        }
+        if shadow_ambiguous & {"ml_brake", "ml_no_brake"}:
+            ml_pair_status = "ambiguous_latest"
+        elif brake_p.get("last_date") != no_brake_p.get("last_date"):
+            ml_pair_status = "date_mismatch"
+        elif brake_p.get("status") != "virtual_v2" \
+                or no_brake_p.get("status") != "virtual_v2":
+            ml_pair_status = "status_mismatch"
+        elif brake_p.get("shadow_version") is None \
+                or brake_p.get("shadow_version") \
+                != no_brake_p.get("shadow_version"):
+            ml_pair_status = "version_mismatch"
+        elif not brake_p.get("shadow_start_date") \
+                or brake_p.get("shadow_start_date") \
+                != no_brake_p.get("shadow_start_date"):
+            ml_pair_status = "start_date_mismatch"
+        elif brake_p.get("total_budget") is None \
+                or brake_p.get("total_budget") \
+                != no_brake_p.get("total_budget"):
+            ml_pair_status = "budget_mismatch"
+        elif any(brake_p.get(k) is None or no_brake_p.get(k) is None
+                 for k in ("equity_krw", "return_pct",
+                           "max_drawdown_pct", "invested_pct")):
+            ml_pair_status = "missing_metrics"
+        else:
+            ml_pair_status = "ok"
+            ml_pair = {
+                "last_date": brake_p.get("last_date"),
+                "equity_diff_krw": round(
+                    brake_p["equity_krw"] - no_brake_p["equity_krw"], 2),
+                "return_diff_pct": round(
+                    brake_p["return_pct"] - no_brake_p["return_pct"], 2),
+                "max_drawdown_diff_pct": round(
+                    brake_p["max_drawdown_pct"]
+                    - no_brake_p["max_drawdown_pct"], 2),
+                "invested_diff_pct": round(
+                    brake_p["invested_pct"]
+                    - no_brake_p["invested_pct"], 2),
+            }
     # 게이트 그림자 실험 집계: 조합별 가상 판정 수와 실주문
     # 조합(-5%/+7%)과 달라진 횟수. 수익률 비교는 재생 분석
     # (gate_shadow_analysis.py)이 맡고, 여기서는 기록이 쌓이는지
@@ -187,31 +522,43 @@ def summarize(records: list[dict]) -> dict:
     gate_combos: dict[str, dict] = {}
     gate_observations = 0
     for r in executions:
-        shadow = r.get("gate_shadow") or {}
-        combos = shadow.get("combos") or []
-        if not combos or not gate_shadow_eligible(r):
+        shadow = r.get("gate_shadow")
+        combos = shadow.get("combos") if isinstance(shadow, dict) \
+            else None
+        if not isinstance(combos, list) or not combos \
+                or not gate_shadow_eligible(r):
+            continue
+        combos = [c for c in combos if isinstance(c, dict)
+                  and _finite_number(c.get("down_pct")) is not None
+                  and _finite_number(c.get("up_pct")) is not None
+                  and c.get("action") in ("EXECUTE", "WAIT", "SKIP")]
+        if not combos:
             continue
         # 한 주를 살 수 없는 관측(planned<현재가)은 요약 관측
         # 수에서 뺀다. 재생 분석은 조합별 종결을 위해 기록을
         # 보지만, 모니터링 숫자는 살 수 있는 관측 기준이다.
-        try:
-            price = int(r.get("current_price"))
-        except (TypeError, ValueError, OverflowError):
+        raw_price = r.get("current_price")
+        if type(raw_price) is int:
+            price = raw_price
+        elif isinstance(raw_price, str) \
+                and re.fullmatch(r"[0-9]+", raw_price.strip()):
+            price = int(raw_price)
+        else:
             continue
         if price <= 0 or price > r["planned_amount_krw"]:
             continue
         gate_observations += 1
         live_action = next((c["action"] for c in combos
-                            if c.get("is_live")), None)
+                            if c.get("is_live") is True), None)
         for c in combos:
             key = f"{c['down_pct']:+g}/{c['up_pct']:+g}"
             agg = gate_combos.setdefault(key, {
                 "down_pct": c["down_pct"], "up_pct": c["up_pct"],
-                "is_live": bool(c.get("is_live")),
+                "is_live": c.get("is_live") is True,
                 "execute": 0, "wait": 0, "skip": 0, "gated": 0,
                 "differs_from_live": 0})
             agg[c["action"].lower()] = agg.get(c["action"].lower(), 0) + 1
-            if c.get("gated"):
+            if c.get("gated") is True:
                 agg["gated"] += 1
             if live_action is not None and c["action"] != live_action:
                 agg["differs_from_live"] += 1
@@ -224,7 +571,9 @@ def summarize(records: list[dict]) -> dict:
     }
     return {
         "operating_days": len(dates),
-        "duplicate_records_removed": raw_count - len(records),
+        "duplicate_records_removed":
+            raw_count - invalid_record_count - len(records),
+        "invalid_record_count": invalid_record_count,
         "first_date": dates[0] if dates else None,
         "last_date": dates[-1] if dates else None,
         "total_decisions": len(decisions),
@@ -236,13 +585,14 @@ def summarize(records: list[dict]) -> dict:
         "planned_count": len([r for r in decisions
                               if r.get("order_status") == "planned"]),
         "execution_count": len([r for r in executions
-                                if r.get("ordered")]),
+                                if r.get("ordered") is True]),
         "deferred_count": len(deferred),
         "excluded_short_term_count": len(excluded_st),
         "sell_check_count": len(sells),
-        "sell_planned_count": len([r for r in sells
-                                   if (r.get("sell_qty") or 0) > 0]),
-        "sell_count": len([r for r in sells if r.get("sold")]),
+        "sell_planned_count": len([
+            r for r in sells
+            if type(r.get("sell_qty")) is int and r["sell_qty"] > 0]),
+        "sell_count": len([r for r in sells if r.get("sold") is True]),
         "sold_stocks": [
             {"stock_code": code, "corp_name": name, "times_sold": n}
             for (code, name), n in sold_counter.most_common()
@@ -251,6 +601,7 @@ def summarize(records: list[dict]) -> dict:
         "gate_shadow": gate_shadow_summary,
         "ml_brake": ml_brake_summary,
         "ml_shadow_pair": ml_pair,
+        "ml_shadow_pair_status": ml_pair_status,
         "blocked_stocks": [
             {"stock_code": code, "corp_name": name, "times_blocked": n}
             for (code, name), n in blocked_counter.most_common()
@@ -293,9 +644,36 @@ _PUBLIC_ML_PAIR_KEYS = (
 )
 
 
+def _clean_public(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _clean_public(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clean_public(v) for v in value]
+    return value
+
+
+_STRING_KEYS = {"first_date", "last_date", "profile_label",
+                "status", "shadow_start_date"}
+_BOOL_KEYS = {"is_live"}
+
+
 def _pick(source, keys) -> dict:
+    # 허용 키의 값은 전부 타입이 맞는 스칼라여야 한다. 기존
+    # 공개본에 중첩 객체·문자열 숫자·bool이 들어 있어도
+    # 재공개되지 않게 여기서 떨어뜨린다.
     source = source if isinstance(source, dict) else {}
-    return {k: source.get(k) for k in keys}
+    out = {}
+    for k in keys:
+        value = source.get(k)
+        if k in _STRING_KEYS:
+            out[k] = value if isinstance(value, str) else None
+        elif k in _BOOL_KEYS:
+            out[k] = value if type(value) is bool else None
+        else:
+            out[k] = _finite_number(value)
+    return out
 
 
 def public_summary(summary: dict) -> dict:
@@ -310,17 +688,23 @@ def public_summary(summary: dict) -> dict:
     }
     gate = summary.get("gate_shadow")
     gate = gate if isinstance(gate, dict) else {}
+    combos = gate.get("combos")
+    observations = gate.get("observations")
     out["gate_shadow"] = {
-        "observations": gate.get("observations"),
+        "observations": observations
+        if type(observations) is int and observations >= 0 else None,
         "combos": [_pick(c, _PUBLIC_GATE_COMBO_KEYS)
-                   for c in gate.get("combos") or []
-                   if isinstance(c, dict)],
+                   for c in combos if isinstance(c, dict)]
+        if isinstance(combos, list) else [],
     }
     out["ml_brake"] = _pick(summary.get("ml_brake"),
                             _PUBLIC_ML_BRAKE_KEYS)
     pair = summary.get("ml_shadow_pair")
     out["ml_shadow_pair"] = _pick(pair, _PUBLIC_ML_PAIR_KEYS) \
         if isinstance(pair, dict) else None
+    status = summary.get("ml_shadow_pair_status")
+    out["ml_shadow_pair_status"] = status \
+        if isinstance(status, str) else None
     return out
 
 
@@ -341,9 +725,13 @@ def format_summary(s: dict) -> str:
         f"매도 계획: {s.get('sell_planned_count', 0)}건, "
         f"모의 매도: {s.get('sell_count', 0)}건",
     ]
+    profiles = s.get("shadow_profiles")
     for name in ("bold", "cautious", "ml_brake", "ml_no_brake"):
-        p = (s.get("shadow_profiles") or {}).get(name)
-        if p:
+        p = profiles.get(name) if isinstance(profiles, dict) else None
+        if isinstance(p, dict) and all(
+                _finite_number(p.get(k)) is not None
+                for k in ("equity_krw", "return_pct",
+                          "daily_return_pct")):
             lines.append(
                 f"그림자 {p['profile_label']}: 평가액 {p['equity_krw']:,}원, "
                 f"누적 {p['return_pct']:+.2f}%, 당일 {p['daily_return_pct']:+.2f}%, "
@@ -355,25 +743,33 @@ def format_summary(s: dict) -> str:
             f"ML 브레이크: 판단 {ml.get('decision_count', 0)}건, "
             f"경고 상향 {ml.get('warning_uplift_count', 0)}건, "
             f"대기열 후순위 {ml.get('queue_demoted_count', 0)}건")
-    gate = s.get("gate_shadow") or {}
-    if gate.get("observations"):
-        live = next((c for c in gate["combos"] if c["is_live"]), None)
-        differs = max((c["differs_from_live"] for c in gate["combos"]),
-                      default=0)
+    gate = s.get("gate_shadow")
+    gate = gate if isinstance(gate, dict) else {}
+    combos = [c for c in gate.get("combos") or []
+              if isinstance(c, dict)]
+    live = next((c for c in combos if c.get("is_live") is True), None)
+    if gate.get("observations") and live is not None:
+        differs = max((c.get("differs_from_live") or 0
+                       for c in combos), default=0)
         lines.append(
             f"게이트 그림자: 관측 {gate['observations']}건, "
             f"실주문 조합({live['down_pct']:+g}%/{live['up_pct']:+g}%) "
             f"게이트 {live['gated']}건, 조합 간 최대 판정 차이 {differs}건 "
             "(기록 전용, 주문 무관)")
     pair = s.get("ml_shadow_pair")
-    if pair:
+    if isinstance(pair, dict) and all(
+            _finite_number(pair.get(k)) is not None
+            for k in ("equity_diff_krw", "return_diff_pct")):
         lines.append(
             f"ML 그림자 쌍 차이(브레이크-무브레이크): "
             f"평가액 {pair['equity_diff_krw']:,}원, "
             f"누적 {pair['return_diff_pct']:+.2f}%p")
     lines.append("차단 종목:")
-    if s["blocked_stocks"]:
-        for b in s["blocked_stocks"]:
+    blocked_stocks = s.get("blocked_stocks")
+    if isinstance(blocked_stocks, list) and blocked_stocks:
+        for b in blocked_stocks:
+            if not isinstance(b, dict):
+                continue
             lines.append(f"  {b['stock_code']} {b['corp_name']} "
                          f"({b['times_blocked']}회 차단)")
     else:

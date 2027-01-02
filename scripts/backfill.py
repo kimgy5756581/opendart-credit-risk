@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -33,11 +35,41 @@ from dart_common import (
 )
 
 
+KST = timezone(timedelta(hours=9))
+REPRT_CODES = ("11011", "11012", "11013", "11014")
+
+
 def parse_years(text: str) -> list[int]:
+    text = text.strip()
+    if not text:
+        raise ValueError("--years가 비었습니다")
     if "-" in text:
-        start, end = text.split("-", 1)
-        return list(range(int(start), int(end) + 1))
-    return [int(part) for part in text.split(",") if part.strip()]
+        parts = text.split("-")
+        if len(parts) != 2 or not all(p.strip().isdecimal() for p in parts):
+            raise ValueError(f"--years 형식 오류: {text!r} (예: 2021-2025)")
+        start, end = (int(p) for p in parts)
+        if not (1990 <= start <= end <= datetime.now(KST).year):
+            raise ValueError(f"--years 범위 오류: {text!r}")
+        if start > end:
+            raise ValueError(f"--years 역순 구간: {text!r}")
+        years = list(range(start, end + 1))
+    else:
+        parts = [p.strip() for p in text.split(",")]
+        if not all(p.isdecimal() for p in parts):
+            raise ValueError(f"--years 형식 오류: {text!r} (예: 2024,2025)")
+        years = [int(p) for p in parts]
+    current = datetime.now(KST).year
+    if any(y < 1990 or y > current for y in years):
+        raise ValueError(f"--years는 1990~{current} 범위여야 합니다: {years}")
+    return list(dict.fromkeys(years))
+
+
+def parse_reprt_codes(text: str) -> list[str]:
+    codes = [c.strip() for c in text.split(",") if c.strip()]
+    bad = [c for c in codes if c not in REPRT_CODES]
+    if not codes or bad:
+        raise ValueError(f"--reprt-codes 오류: {text!r} (허용 {REPRT_CODES})")
+    return list(dict.fromkeys(codes))
 
 
 def main() -> int:
@@ -55,20 +87,45 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true",
                         help="DB에 넣지 않고 호출과 변환만 확인")
     args = parser.parse_args()
-    years = parse_years(args.years)
+    try:
+        years = parse_years(args.years)
+        reprt_codes = parse_reprt_codes(args.reprt_codes)
+        if not 1 <= args.batch_size <= 100:
+            raise ValueError("--batch-size는 1~100이어야 합니다")
+        if args.limit_companies < 0:
+            raise ValueError("--limit-companies는 0 이상이어야 합니다")
+        if not math.isfinite(args.delay) or not 0 <= args.delay <= 60:
+            raise ValueError("--delay는 0~60초의 유한한 값이어야 합니다")
+        wanted = {c.strip() for c in args.corp_codes.split(",") if c.strip()}
+        if args.corp_codes.strip() and not wanted:
+            raise ValueError("--corp-codes에 유효한 코드가 없습니다")
+        if any(len(c) != 8 or not c.isascii() or not c.isdecimal() for c in wanted):
+            raise ValueError("--corp-codes는 8자리 숫자여야 합니다")
+        if wanted and args.limit_companies:
+            raise ValueError("--corp-codes와 --limit-companies는 함께 쓸 수 없습니다")
+    except ValueError as error:
+        parser.error(str(error))
 
     key = dart_key()
     conn = None if args.dry_run else connect_db()
     if not args.dry_run and conn is None:
-        print("DATABASE_URL이 없어 dry-run으로 진행합니다. .env를 확인하세요.")
-    run_id = start_run(conn, "backfill", f"{years} 사업보고서")
+        raise SystemExit("DATABASE_URL이 없습니다. 적재하려면 .env를 확인하고, "
+                         "확인만 하려면 --dry-run을 명시하세요.")
+    run_id = start_run(conn, "backfill", f"{years} reprt={reprt_codes}")
     fetched = upserted = 0
     failed: list = []
     try:
-        companies = [row for row in fetch_corp_codes(key) if row.get("stock_code")]
-        if args.corp_codes:
-            wanted = {code.strip() for code in args.corp_codes.split(",") if code.strip()}
+        companies = [row for row in fetch_corp_codes(key)
+                     if row.get("stock_code") and row.get("corp_code")]
+        if wanted:
             companies = [row for row in companies if row["corp_code"] in wanted]
+            missing = sorted(wanted - {row["corp_code"] for row in companies})
+            if missing:
+                # 지정한 기업이 상장 목록에 없으면 조용히 0건 success로
+                # 끝내지 않는다. 오타·상장폐지를 partial로 남긴다.
+                failed.append(["corp_codes_not_listed", missing])
+        if not companies:
+            raise RuntimeError("대상 상장사가 0개입니다")
         if args.limit_companies:
             companies = companies[: args.limit_companies]
         print(f"상장사 {len(companies)}개")
@@ -78,7 +135,7 @@ def main() -> int:
             conn.commit()
 
         codes = [row["corp_code"] for row in companies]
-        for reprt_code in [c.strip() for c in args.reprt_codes.split(',') if c.strip()]:
+        for reprt_code in reprt_codes:
          for year in years:
                 year_rows = 0
                 for start in range(0, len(codes), args.batch_size):
@@ -95,29 +152,46 @@ def main() -> int:
                         )
                     except Exception as error:
                         print(f"  {year} 배치 {start} 실패, 건너뜀: {error}")
-                        failed.append([year, start, str(error)[:200]])
+                        failed.append([reprt_code, year, start, str(error)[:200]])
+                        continue
+                    if not isinstance(data, dict):
+                        failed.append([reprt_code, year, start, "response_not_dict"])
                         continue
                     if data.get("status") == "013":
                         continue  # 해당 배치에 데이터 없음: 정상
                     if data.get("status") != "000":
                         print(f"  {year} 배치 {start} status={data.get('status')} "
                               f"{data.get('message')}")
-                        failed.append([year, start, data.get("status")])
+                        failed.append([reprt_code, year, start, data.get("status")])
                         continue
-                    rows = financial_rows(data.get("list", []))
+                    raw_list = data.get("list")
+                    if not isinstance(raw_list, list):
+                        failed.append([reprt_code, year, start, "list_not_a_list"])
+                        continue
+                    fin_stats: dict = {}
+                    rows = financial_rows(raw_list, fin_stats)
+                    if fin_stats:
+                        # 깨진 행 격리는 조용한 손실이 아니다.
+                        failed.append([reprt_code, year, start, "financial_rows", fin_stats])
                     year_rows += len(rows)
                     fetched += len(rows)
                     if conn is not None and rows:
                         upserted += upsert_financials(conn, rows)
                         conn.commit()
                     time.sleep(args.delay)
+                if year_rows == 0 and not wanted and not args.limit_companies:
+                    # 전체 상장사에서 한 연도·보고서가 통째로 비면
+                    # 제출 전 연도이거나 수집 실패다. success로 닫지 않는다.
+                    failed.append([reprt_code, year, "year_empty"])
                 print(f"{year} reprt={reprt_code} 재무 행 {year_rows}개")
         finish_run(conn, run_id, "partial" if failed else "success",
                    fetched, upserted,
                    json.dumps(failed)[:4000] if failed else None)
         print(f"완료. fetched={fetched} upserted={upserted}")
-        return 0
+        return 2 if failed else 0
     except Exception as error:
+        if conn is not None:
+            conn.rollback()
         finish_run(conn, run_id, "failed", fetched, upserted, str(error))
         raise
 

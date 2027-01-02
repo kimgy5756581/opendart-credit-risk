@@ -34,37 +34,139 @@ RCEPT_RE = re.compile(r"^[0-9]{14}\Z")
 CODE_RE = re.compile(r"^[0-9]{6}\Z")
 
 
-def collect_codes(log_dir: str = LOG_DIR) -> dict[str, str]:
-    """보유 종목 + 최근 계획 대상 종목코드 -> 출처(scope)."""
+def collect_codes_with_status(
+        log_dir: str = LOG_DIR,
+        now: datetime | None = None) -> tuple[dict[str, str], dict]:
+    """보유+계획 종목과 수집 완전성.
+
+    보유 파일을 못 읽는 것은 "보유 없음"이 아니라 모름이다.
+    계획 대상은 계속 수집하되 completeness를 partial/unknown으로
+    남겨 경고 누락이 정상 무경고로 기록되지 않게 한다. 오래된
+    보유는 제외하지 않고 holdings_stale로 표시만 한다(연휴 뒤
+    직전 거래일 보유가 빠지는 것을 막기 위해서다). stale 사용은
+    공시 조사 대상 선정까지만이고 매도 수량 근거가 아니다.
+    """
     codes: dict[str, str] = {}
+    status = {
+        "holdings_status": "unknown",
+        "holdings_as_of": None,
+        "holdings_stale": True,
+        "plan_status": "unknown",
+        "plan_file_date": None,
+        "completeness": "unknown",
+        "errors": [],
+    }
     private_path = os.path.join(log_dir, "portfolio_private.json")
     try:
         with open(private_path, encoding="utf-8") as f:
             private = json.load(f)
-        holdings = private.get("holdings") if isinstance(private, dict) else None
-        for h in holdings if isinstance(holdings, list) else []:
+        if not isinstance(private, dict) \
+                or not isinstance(private.get("holdings"), list):
+            raise ValueError("portfolio_private 구조 오류")
+        if private.get("holdings_unknown") is True:
+            raise ValueError("보유값 모름으로 표시됨")
+        for h in private["holdings"]:
             if not isinstance(h, dict):
-                continue
-            code = str(h.get("stock_code") or "")
-            if CODE_RE.match(code):
-                codes[code] = "holding"
-    except (OSError, ValueError):
-        pass
-    for path in sorted(glob.glob(os.path.join(log_dir, "plan-*.json")),
-                       reverse=True)[:1]:
+                raise ValueError("보유 행 구조 오류")
+            code = h.get("stock_code")
+            if not isinstance(code, str) or not CODE_RE.match(code):
+                raise ValueError("보유 종목코드 오류")
+            codes[code] = "holding"
+        as_of = private.get("holdings_updated_at")
+        status["holdings_as_of"] = as_of \
+            if isinstance(as_of, str) else None
+        now = now or datetime.now().astimezone()
+        try:
+            parsed = datetime.fromisoformat(as_of) \
+                if isinstance(as_of, str) else None
+            if parsed is not None and parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=now.tzinfo)
+        except ValueError:
+            parsed = None
+        if parsed is None or parsed > now:
+            status["holdings_status"] = "unknown_as_of"
+            status["errors"].append("holdings_as_of 없음/미래")
+        elif private.get("holdings_stale") is True \
+                or (now - parsed).total_seconds() > 36 * 3600:
+            status["holdings_status"] = "stale"
+        else:
+            status["holdings_status"] = "fresh"
+            status["holdings_stale"] = False
+    except (OSError, ValueError) as e:
+        status["errors"].append(
+            f"holdings: {type(e).__name__}: {e}")
+    plan_paths = []
+    for path in glob.glob(os.path.join(log_dir, "plan-*.json")):
+        match = re.fullmatch(r"plan-([0-9]{8})\.json",
+                             os.path.basename(path))
+        if not match:
+            continue
+        try:
+            day = datetime.strptime(match.group(1), "%Y%m%d").date()
+        except ValueError:
+            continue
+        plan_paths.append((day, path))
+    if not plan_paths:
+        status["plan_status"] = "missing"
+    status["plan_codes"] = []
+    # export 표시와 같은 선택 규칙: 최신 유효 계획으로 후퇴하되,
+    # 최신 파일이 깨졌거나 종목코드가 잘못됐으면 완전성을
+    # partial로 남긴다(유효 종목은 계속 수집).
+    for day, path in sorted(plan_paths, reverse=True):
         try:
             with open(path, encoding="utf-8") as f:
                 plan = json.load(f)
-            items = plan.get("items") if isinstance(plan, dict) else None
-            for item in items if isinstance(items, list) else []:
+            items = plan.get("items") if isinstance(plan, dict) \
+                else None
+            if not isinstance(items, list):
+                raise ValueError("계획 items 구조 오류")
+            plan_codes = []
+            bad_codes = 0
+            for item in items:
                 if not isinstance(item, dict):
+                    bad_codes += 1
                     continue
-                code = str(item.get("stock_code") or "")
-                if CODE_RE.match(code) and code not in codes:
+                code = item.get("stock_code")
+                if isinstance(code, str) and CODE_RE.match(code):
+                    plan_codes.append(code)
+                else:
+                    bad_codes += 1
+            status["plan_file_date"] = day.isoformat()
+            status["plan_codes"] = sorted(set(plan_codes))
+            for code in plan_codes:
+                if code not in codes:
                     codes[code] = "target"
-        except (OSError, ValueError):
+            if bad_codes:
+                status["plan_status"] = "error"
+                status["errors"].append(
+                    f"plan: 종목코드 오류 {bad_codes}건")
+            elif status["errors"] and any(
+                    e.startswith("plan:") for e in status["errors"]):
+                status["plan_status"] = "ok_fallback"
+            else:
+                status["plan_status"] = "ok"
+            break
+        except (OSError, ValueError) as e:
+            status["errors"].append(
+                f"plan: {type(e).__name__}: {e}")
             continue
-    return codes
+    else:
+        if plan_paths:
+            status["plan_status"] = "error"
+    holdings_ok = status["holdings_status"] in ("fresh", "stale")
+    plan_ok = status["plan_status"] in ("ok", "missing")
+    if holdings_ok and plan_ok:
+        status["completeness"] = "complete"
+    elif codes:
+        status["completeness"] = "partial"
+    else:
+        status["completeness"] = "unknown"
+    return codes, status
+
+
+def collect_codes(log_dir: str = LOG_DIR) -> dict[str, str]:
+    """보유 종목 + 최근 계획 대상 종목코드 -> 출처(scope)."""
+    return collect_codes_with_status(log_dir)[0]
 
 
 def collect(log_dir: str = LOG_DIR, today: date | None = None,
@@ -72,9 +174,18 @@ def collect(log_dir: str = LOG_DIR, today: date | None = None,
             fetch=None) -> dict:
     """후보 공시 수집. 조회 실패 시 빈 후보로 안전하게 반환한다."""
     today = today or date.today()
-    codes = codes if codes is not None else collect_codes(log_dir)
+    if codes is None:
+        codes, collect_status = collect_codes_with_status(log_dir)
+    else:
+        collect_status = {"completeness": "provided_codes",
+                          "errors": []}
     result = {"date": today.isoformat(), "candidates": [],
-              "collect_error": None}
+              "collect_error": None,
+              "collect_status": collect_status}
+    if collect_status["completeness"] in ("partial", "unknown"):
+        result["collect_error"] = (
+            "수집 완전성 " + collect_status["completeness"]
+            + ": " + "; ".join(collect_status["errors"]))
     if not codes:
         return result
     try:
@@ -276,8 +387,11 @@ def main() -> int:
         print(json.dumps({"date": result["date"],
                           "candidates": len(result["candidates"]),
                           "collect_error": result["collect_error"],
+                          "completeness": result.get(
+                              "collect_status", {}).get(
+                                  "completeness"),
                           "out": args.out}, ensure_ascii=False))
-        return 0
+        return 2 if result["collect_error"] else 0
     result = synthesize(args.fragments, today=today)
     if result["accepted"] == 0 and result["usable_fragments"] == 0:
         try:

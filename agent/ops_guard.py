@@ -75,17 +75,24 @@ def is_trading_day(day) -> tuple[bool, bool]:
     return day.isoformat() not in holidays, False
 
 
-def guard(mode: str, now: datetime | None = None) -> dict:
-    """실행해도 되는지 판정한다. 주문/기록은 하지 않는다."""
-    now = now or datetime.now(KST)
+def _to_kst(now: datetime) -> datetime:
     if now.tzinfo is None:
         now = now.replace(tzinfo=KST)
-    now = now.astimezone(KST)
+    return now.astimezone(KST)
+
+
+def guard(mode: str, now: datetime | None = None) -> dict:
+    """실행해도 되는지 판정한다. 주문/기록은 하지 않는다."""
+    if mode not in MODE_WINDOWS:
+        raise ValueError(f"알 수 없는 모드: {mode!r}")
+    now = _to_kst(now or datetime.now(KST))
     trading, list_missing = is_trading_day(now.date())
     start, end = MODE_WINDOWS[mode]
-    # 2027-01-04 개장식으로 정규장 10:00 개장: intraday는 10시 전 차단
-    if mode == "intraday" and now.date().isoformat() == "2027-01-04":
-        start = max(start, time(10, 0))
+    # 개장식 날은 정규장이 늦게 열린다. 주문을 낼 수 있는 모든
+    # 모드(daily 매도 포함)에 적용한다.
+    late_open = {"2027-01-04": time(10, 0)}
+    if mode != "any" and now.date().isoformat() in late_open:
+        start = max(start, late_open[now.date().isoformat()])
     in_window = start <= now.time() <= end
     if mode == "any":
         allowed, reason = True, "any 모드"
@@ -106,7 +113,12 @@ def guard(mode: str, now: datetime | None = None) -> dict:
 
 
 def slot_for(mode: str, now: datetime) -> str:
-    """중복 방지 슬롯. intraday는 시간 단위, 나머지는 날짜 단위."""
+    """중복 방지 슬롯. intraday는 시간 단위, 나머지는 날짜 단위.
+
+    슬롯은 KST 기준이다. UTC 등 다른 시간대의 aware datetime이
+    들어와도 같은 순간이면 같은 슬롯이어야 중복 방지가 성립한다.
+    """
+    now = _to_kst(now)
     if mode == "intraday":
         return now.strftime("%Y%m%d-%H")
     return now.strftime("%Y%m%d")
@@ -114,6 +126,7 @@ def slot_for(mode: str, now: datetime) -> str:
 
 def claim_marker(log_dir: str, mode: str, now: datetime) -> str | None:
     """마커를 원자적으로 만든다. 이미 있으면 None(중복 실행)."""
+    now = _to_kst(now)
     marker_dir = os.path.join(log_dir, "run_markers")
     os.makedirs(marker_dir, exist_ok=True)
     path = os.path.join(marker_dir, f"{mode}-{slot_for(mode, now)}.json")
@@ -121,10 +134,21 @@ def claim_marker(log_dir: str, mode: str, now: datetime) -> str | None:
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
         return None
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump({"mode": mode, "slot": slot_for(mode, now),
-                   "claimed_at": now.isoformat(timespec="seconds"),
-                   "status": "running"}, f, ensure_ascii=False)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"mode": mode, "slot": slot_for(mode, now),
+                       "claimed_at": now.isoformat(timespec="seconds"),
+                       "status": "running"}, f, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        # 아직 아무것도 실행하지 않았으므로, 깨진 마커가 슬롯을
+        # 영구히 막지 않게 우리가 만든 파일만 지우고 다시 던진다.
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -136,11 +160,15 @@ def finish_marker(path: str | None, status: str) -> None:
             data = json.load(f)
     except (OSError, ValueError):
         data = {}
+    if not isinstance(data, dict):
+        data = {}
     data["status"] = status
     data["finished_at"] = datetime.now(KST).isoformat(timespec="seconds")
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
 
 

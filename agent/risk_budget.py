@@ -70,6 +70,10 @@ def normalize_warning(value) -> int:
     """
     if value is None or isinstance(value, bool):
         return 0
+    if isinstance(value, int):
+        # 거대한 int는 float 변환에서 OverflowError가 나 0으로
+        # 떨어졌다. 양수면 범위 밖 큰 값이라 2로 자른다.
+        return max(0, min(2, value))
     try:
         f = float(value)
         if not math.isfinite(f):
@@ -83,13 +87,17 @@ def normalize_warning(value) -> int:
 def base_risk_units(item: dict) -> float:
     """경고를 뺀 기본 위험량. 구간 기본값 + Z″가 낮을수록 가산."""
     band = item.get("band")
-    if band not in BASE_RISK:
+    # list/dict 구간은 해시 불가라 dict 멤버십 검사에서 TypeError로
+    # 죽는다. 문자열이 아니면 주문 대상이 아닌 구간으로 거부한다.
+    if not isinstance(band, str) or band not in BASE_RISK:
         raise ValueError(f"주문 대상이 아닌 구간: {band}")
     risk = BASE_RISK[band]
     z2 = item.get("z2")
+    if isinstance(z2, bool):
+        z2 = None  # bool은 점수가 아니다(True=1.0으로 읽으면 위험량 축소)
     try:
         z2 = float(z2) if z2 is not None else None
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         z2 = None
     if z2 is not None and not math.isfinite(z2):
         z2 = None
@@ -120,12 +128,16 @@ def conviction_multiplier(item: dict) -> float:
     민감도 확인: 배수 곡선을 선형/볼록/상한 2배로 바꿔 판단
     로그의 목표 비중과 현금 비중 변화를 비교한다.
     """
+    if not isinstance(item, dict):
+        return 1.0
     raw = item.get("quality_score")
     if raw is None:
         raw = item.get("candidate_quality_score")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        raw = max(0, min(100, raw))  # 거대한 int의 float 변환 실패 방지
     try:
         quality = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 1.0
     if not math.isfinite(quality):
         return 1.0
@@ -136,6 +148,97 @@ def conviction_multiplier(item: dict) -> float:
     if item.get("band") != "safe" or item.get("ml_brake"):
         return min(1.0, mult)
     return mult
+
+
+
+def _constant(name: str, value) -> float:
+    """배분 상수 검증. 음수·bool·비숫자는 음수 비중을 만들 수 있어 거부한다."""
+    if isinstance(value, bool) or isinstance(value, (str, bytes)):
+        raise ValueError(f"배분 상수 {name} 모양이 깨짐: {value!r}")
+    try:
+        out = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"배분 상수 {name} 모양이 깨짐: {value!r}")
+    if not math.isfinite(out) or out < 0:
+        raise ValueError(f"배분 상수 {name}가 음수이거나 유한하지 않음: {value!r}")
+    return out
+
+
+# allocate가 이번 호출에서 만드는 파생 필드. 입력에 이미 있으면
+# 이전 호출의 옛 병합·배분 결과이므로 입력 시점에 제거한다.
+# 남겨 두면 재사용된 effective_quality_score(옛 병합값)가 현재
+# quality_score의 감액을 지우거나, 옛 allocate_blocked_reason이
+# 이번에 배분된 종목에 붙어 하류를 속인다(챗지피티 M5).
+_DERIVED_FIELDS = (
+    "effective_quality_score", "effective_z2", "duplicate_merged",
+    "allocate_blocked_reason", "base_risk_units", "risk_units",
+    "warning_multiplier", "conviction_multiplier", "cap_pct",
+    "base_pct", "weight_cap_pct", "desired_weight_pct",
+    "base_weight_pct", "weight_pct", "cash_reserved_pct",
+    "budget_used",
+)
+
+
+def _strip_derived(item: dict) -> dict:
+    """입력 항목 복사본에서 옛 파생 필드를 제거한다."""
+    e = dict(item)
+    for field in _DERIVED_FIELDS:
+        e.pop(field, None)
+    return e
+
+
+def _blocked_entry(item, reason: str, cap_pct: float,
+                   base_pct: float) -> dict:
+    """배분에서 격리된 종목의 비중 0 기록. 목록 길이는 유지한다."""
+    e = _strip_derived(item) if isinstance(item, dict) \
+        else {"stock_code": None}
+    warning = normalize_warning(e.get("llm_warning", 0))
+    e["llm_warning"] = warning
+    try:
+        e["base_risk_units"] = round(base_risk_units(e), 3)
+        e["risk_units"] = round(risk_units(e), 3)
+    except (ValueError, TypeError, AttributeError):
+        e["base_risk_units"] = None
+        e["risk_units"] = None
+    e["warning_multiplier"] = LLM_MULTIPLIER[warning]
+    e["conviction_multiplier"] = 1.0
+    e["cap_pct"] = cap_pct
+    e["base_pct"] = base_pct
+    e["weight_cap_pct"] = 0.0
+    e["desired_weight_pct"] = 0.0
+    e["base_weight_pct"] = 0.0
+    e["weight_pct"] = 0.0
+    e["cash_reserved_pct"] = 0.0
+    e["budget_used"] = 0.0
+    e["allocate_blocked_reason"] = reason
+    return e
+
+
+def _norm_band(item) -> str | None:
+    """구간 표기 정규화(비교용). 통과 승격이 아니라 신호 인식용이다."""
+    band = item.get("band") if isinstance(item, dict) else None
+    return band.strip().lower() if isinstance(band, str) else None
+
+
+def _is_block_decision(item) -> bool:
+    """guardrail 차단 결정 표지인지. 표기 변형도 차단으로 읽는다."""
+    decision = item.get("decision") if isinstance(item, dict) else None
+    return isinstance(decision, str) \
+        and decision.strip().upper() == "BLOCK"
+
+
+def _quality_value(item: dict) -> float | None:
+    """병합 비교용 품질값. 결측·깨짐은 None(배수 1 상당으로 환산)."""
+    raw = item.get("quality_score")
+    if raw is None:
+        raw = item.get("candidate_quality_score")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return float(max(0, min(100, raw)))
+    try:
+        quality = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return quality if math.isfinite(quality) else None
 
 
 
@@ -155,21 +258,188 @@ def allocate(items: list[dict], total_budget: float = DEFAULT_BUDGET,
        재배분하지 않고 현금으로 유보한다(cash_reserved_pct).
     3) budget_used = 비중 x 위험량 합이 위험 예산 총량을 넘으면
        전체를 비례 축소한다(축소분도 현금).
+
+    경계 방어(2027-01-02 감사): 주문 대상이 아닌 구간·깨진 항목·
+    중복 종목은 전체 배분을 죽이지 않고 비중 0으로 격리한다.
+    중복은 첫 항목만 배분하고, 같은 종목 항목들의 더 강한 경고·
+    grey 구간(변형 표기 포함)·낮은 품질·ML 브레이크·보수적 Z″는
+    첫 항목에 합친다(같은 종목에 상한을 두 번 주지 않는다).
+    같은 종목에 차단 결정이나 주문 불가 구간 항목이 하나라도
+    있으면 그 종목 전체를 격리한다. 음수 상수는 거부한다.
+    입력에 이미 있는 파생 필드(effective_* 등 이전 호출 결과)는
+    제거하고 다시 계산한다. stock_code 키가 있는데 표기가 깨진
+    항목(비문자열·빈 문자열·공백 포함)은 격리하되, 같은 종목
+    변형으로 보이는 차단·병합 신호는 정확한 코드 항목에 전파한다.
+    키 자체가 없는 계산용 입력은 기존대로 코드 없이 배분한다.
     """
     if not items:
         return []
-    if not (math.isfinite(total_budget) and math.isfinite(cap_pct)
-            and math.isfinite(risk_cap) and math.isfinite(base_pct)):
-        raise ValueError("배분 상수가 유한하지 않음")
+    total_budget = _constant("total_budget", total_budget)
+    cap_pct = _constant("cap_pct", cap_pct)
+    risk_cap = _constant("risk_cap", risk_cap)
+    base_pct = _constant("base_pct", base_pct)
+    results: list[dict | None] = [None] * len(items)
     enriched = []
+    positions = []
+
+    def _code_state(item):
+        """(상태, 그룹 키). 상태는 missing/valid/invalid.
+
+        stock_code 키 자체가 없는 항목은 기존 계산용 입력이라
+        코드 없이 배분한다. 키가 있는데 비문자열(정수 등)·빈
+        문자열·공백 포함이면 형식 손상으로 격리한다(챗지피티
+        M6/클로드 L1). 다만 공백만 걷어낸 문자열·정수 코드는
+        같은 종목의 표기 변형일 수 있어 그룹 키를 돌려준다:
+        변형 항목 자체는 비중을 받지 못하지만, 그 차단 신호는
+        정확한 코드 carrier를 오염시키고 safe/grey 신호는
+        carrier에 병합돼 표기 변형으로 우회되지 않는다.
+        빈 문자열·None·bool 등은 정체를 알 수 없어 그룹이 없다.
+        """
+        if not isinstance(item, dict) or "stock_code" not in item:
+            return "missing", None
+        code = item["stock_code"]
+        if isinstance(code, str) and code \
+                and not any(ch.isspace() for ch in code):
+            return "valid", code
+        if isinstance(code, str) and code.strip():
+            return "invalid", code.strip()
+        if isinstance(code, bool):
+            return "invalid", None
+        if isinstance(code, int):
+            return "invalid", str(code)
+        if isinstance(code, float) and math.isfinite(code) \
+                and code.is_integer():
+            return "invalid", str(int(code))
+        return "invalid", None
+
+    # 같은 종목에 차단 신호(decision=BLOCK, critical/distress/
+    # stale/unknown 및 그 변형, 구간 결측·형식 손상)가 하나라도
+    # 있으면 그 종목 safe/grey 항목도 함께 격리한다. 하류가
+    # allocate 결과를 stock_code dict로 만들면 나중 항목이 이기므로,
+    # safe 항목 하나라도 비중을 받으면 차단이 덮일 수 있다.
+    # safe/grey 변형("Grey" 등)은 차단 신호가 아니라 병합 신호다:
+    # 단독으로는 승격하지 않지만, 같은 종목의 정확한 safe/grey
+    # 항목에는 grey·경고·품질·Z″ 신호를 보수적으로 합친다.
+    # 종목코드 표기 변형("A "·정수 코드)도 같은 그룹으로 본다.
+    poison: dict[str, str] = {}
     for item in items:
-        e = dict(item)
-        e["llm_warning"] = normalize_warning(item.get("llm_warning", 0))
-        e["base_risk_units"] = round(base_risk_units(item), 3)
-        e["risk_units"] = round(risk_units(item), 3)
-        e["warning_multiplier"] = LLM_MULTIPLIER[e["llm_warning"]]
-        e["conviction_multiplier"] = conviction_multiplier(item)
+        _, code = _code_state(item)
+        if code is None or code in poison:
+            continue
+        if _is_block_decision(item):
+            poison[code] = "차단 결정(BLOCK) 항목이 같은 종목에 있음"
+        elif _norm_band(item) not in BASE_RISK:
+            poison[code] = (f"주문 대상이 아닌 구간 항목이 같은 "
+                            f"종목에 있음: {item.get('band')}")
+    # 배분 carrier: 종목마다 코드 표기가 정확한 safe/grey 첫
+    # 항목 하나만. 코드 변형 항목은 carrier가 될 수 없다.
+    carrier: dict[str, int] = {}
+    for idx, item in enumerate(items):
+        state, code = _code_state(item)
+        if state == "valid" and code not in poison \
+                and code not in carrier \
+                and item.get("band") in BASE_RISK \
+                and not _is_block_decision(item):
+            carrier[code] = idx
+    # 병합 신호: 같은 그룹의 safe/grey(구간·코드 변형 포함) 전부.
+    merge_sources: dict[str, list[dict]] = {}
+    for item in items:
+        _, code = _code_state(item)
+        if code is not None and code in carrier \
+                and _norm_band(item) in BASE_RISK:
+            merge_sources.setdefault(code, []).append(item)
+
+    for idx, item in enumerate(items):
+        state, code = _code_state(item)
+        if code is not None and code in poison:
+            if _is_block_decision(item):
+                reason = "차단 결정(BLOCK) 항목"
+            elif _norm_band(item) not in BASE_RISK:
+                reason = f"주문 대상이 아닌 구간: {item.get('band')}"
+            elif state == "invalid":
+                reason = f"종목코드 형식 깨짐: {item.get('stock_code')!r}"
+            else:
+                reason = poison[code]
+            results[idx] = _blocked_entry(item, reason, cap_pct, base_pct)
+            continue
+        if state == "invalid":
+            # 코드 변형 항목 자체는 승격하지 않는다. safe/grey
+            # 신호는 위에서 carrier에 병합됐고, carrier가 없으면
+            # 이 종목은 비중을 받지 못한다.
+            results[idx] = _blocked_entry(
+                item, f"종목코드 형식 깨짐: {item.get('stock_code')!r}",
+                cap_pct, base_pct)
+            continue
+        if code is not None and code in carrier \
+                and carrier[code] != idx \
+                and _norm_band(item) in BASE_RISK:
+            # 정확한 중복과 safe/grey 변형 중복 모두 carrier에만
+            # 배분하고 신호는 carrier에 병합됐다.
+            results[idx] = _blocked_entry(
+                item, "중복 종목: 첫 항목에만 배분", cap_pct, base_pct)
+            continue
+        if not isinstance(item, dict) \
+                or not isinstance(item.get("band"), str) \
+                or item.get("band") not in BASE_RISK \
+                or _is_block_decision(item):
+            band = item.get("band") if isinstance(item, dict) else None
+            reason = ("차단 결정(BLOCK) 항목" if _is_block_decision(item)
+                      else f"주문 대상이 아닌 구간: {band}")
+            results[idx] = _blocked_entry(item, reason, cap_pct, base_pct)
+            continue
+        if code is not None and carrier.get(code) != idx:
+            results[idx] = _blocked_entry(
+                item, "중복 종목: 첫 항목에만 배분", cap_pct, base_pct)
+            continue
+        e = _strip_derived(item)
+        sources = merge_sources.get(code, []) if code else []
+        if len(sources) > 1:
+            # 중복 항목의 보수 신호를 carrier에 합친다.
+            e["llm_warning"] = max(
+                normalize_warning(src.get("llm_warning", 0))
+                for src in sources)
+            merged_band = ("grey" if any(
+                _norm_band(src) == "grey" for src in sources)
+                else "safe")
+            e["band"] = merged_band
+            if any(src.get("ml_brake") for src in sources):
+                e["ml_brake"] = True
+            # 품질 결측은 배수 1(품질 50 상당)이라 그 기준으로
+            # 낮은 쪽을 취한다. 원본 quality_score 기록은 덮지
+            # 않고 병합 유효값을 따로 남긴다(하류 기록이 원본
+            # 품질과 병합 품질을 구분할 수 있게).
+            effective = [q if q is not None else 50.0
+                         for q in (_quality_value(src)
+                                   for src in sources)]
+            e["effective_quality_score"] = min(effective)
+            # Z″도 보수적으로: 병합 구간 기준으로 기본 위험량이
+            # 더 큰 쪽 값을 유지한다. 결측 가산(+1.0)이 있어
+            # 단순 min(Z″)이 아니다(결측이 낮은 Z″보다 클 수도,
+            # 작을 수도 있다). 동점이면 carrier 값을 유지한다.
+            chosen_z2 = e.get("z2")
+            chosen_risk = base_risk_units(
+                {"band": merged_band, "z2": chosen_z2})
+            for src in sources:
+                risk = base_risk_units(
+                    {"band": merged_band, "z2": src.get("z2")})
+                if risk > chosen_risk:
+                    chosen_risk = risk
+                    chosen_z2 = src.get("z2")
+            e["z2"] = chosen_z2
+            e["effective_z2"] = chosen_z2
+            e["duplicate_merged"] = True
         enriched.append(e)
+        positions.append(idx)
+    for e in enriched:
+        e["llm_warning"] = normalize_warning(e.get("llm_warning", 0))
+        e["base_risk_units"] = round(base_risk_units(e), 3)
+        e["risk_units"] = round(risk_units(e), 3)
+        e["warning_multiplier"] = LLM_MULTIPLIER[e["llm_warning"]]
+        if "effective_quality_score" in e:
+            e["conviction_multiplier"] = conviction_multiplier(
+                {**e, "quality_score": e["effective_quality_score"]})
+        else:
+            e["conviction_multiplier"] = conviction_multiplier(e)
 
     caps = [min(cap_pct, risk_cap / e["base_risk_units"]) for e in enriched]
     desired = [min(cap, base_pct * e["conviction_multiplier"]
@@ -190,13 +460,19 @@ def allocate(items: list[dict], total_budget: float = DEFAULT_BUDGET,
         weights = [w * scale for w in weights]
         used = [u * scale for u in used]
 
-    for e, bw, w, u, cap in zip(enriched, base_weights, weights, used, caps):
+    for pos, e, bw, w, u, cap in zip(positions, enriched, base_weights,
+                                     weights, used, caps):
         e["cap_pct"] = cap_pct
         e["base_pct"] = base_pct
-        e["weight_cap_pct"] = round(cap / e["warning_multiplier"], 2)
-        e["desired_weight_pct"] = round(bw, 2)
-        e["base_weight_pct"] = round(bw, 2)
-        e["weight_pct"] = round(w, 2)
+        # 반올림이 종목당 상한(cap_pct)을 넘지 않게 자른다.
+        # 유효 상한(risk_cap/위험량·경고 반영)보다 최대 0.005%p
+        # 넘는 기존 반올림은 테스트에 고정된 동작이라 유지한다.
+        e["weight_cap_pct"] = min(
+            round(cap / e["warning_multiplier"], 2), cap_pct)
+        e["desired_weight_pct"] = min(round(bw, 2), cap_pct)
+        e["base_weight_pct"] = min(round(bw, 2), cap_pct)
+        e["weight_pct"] = min(round(w, 2), cap_pct)
         e["cash_reserved_pct"] = round(bw - w, 2)
         e["budget_used"] = round(u, 2)
-    return enriched
+        results[pos] = e
+    return results

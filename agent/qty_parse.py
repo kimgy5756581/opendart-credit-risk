@@ -20,8 +20,11 @@ from decimal import Decimal, InvalidOperation
 # "1,0"이 쉼표 제거로 10이 되고, "1.000...01"은 1.0으로 반올림
 # 되며, "0.0001e-400"은 0.0으로 언더플로해 0주 건너뜀이 된다.
 # 0주 건너뜀은 정확히 0인 값에만 허용한다.
+# 숫자는 ASCII [0-9]만 받는다: 정규식 \d는 아랍·전각 숫자도
+# 통과시켜 Decimal/int가 그대로 수량으로 만들었다(2027-01-02
+# 경계 감사). 앞뒤 공백도 ASCII 공백만 벗긴다(NBSP 등은 깨짐).
 _QTY_TEXT_RE = re.compile(
-    r"^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?$")
+    r"^[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?$")
 QTY_MAX = 10 ** 15
 
 
@@ -48,7 +51,7 @@ def parse_holding_qty(raw) -> int:
             raise ValueError(f"수량이 너무 큼: {raw!r}")
         value = int(raw)
     elif isinstance(raw, str):
-        text = raw.strip()
+        text = raw.strip(" \t\r\n")
         if len(text) > 64 or not _QTY_TEXT_RE.match(text):
             raise ValueError(f"수량 문자열 형식 오류: {raw!r}")
         try:
@@ -72,7 +75,7 @@ def parse_holding_qty(raw) -> int:
 # "1,0"이 10주가 되고 2.9가 2주로 절단돼, 깨진 값이 정상
 # 수량으로 둔갑한다.
 _TRADEABLE_TEXT_RE = re.compile(
-    r"^\+?(?:\d{1,3}(?:,\d{3})+|\d+)$")
+    r"^\+?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)$")
 
 
 def parse_tradeable_qty(raw) -> int | None:
@@ -104,7 +107,7 @@ def parse_tradeable_qty(raw) -> int | None:
             return None
         value = int(raw)
     elif isinstance(raw, str):
-        text = raw.strip()
+        text = raw.strip(" \t\r\n")
         if len(text) > 64 or not _TRADEABLE_TEXT_RE.match(text):
             return None
         value = int(text.replace(",", ""))

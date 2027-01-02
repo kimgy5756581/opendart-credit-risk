@@ -55,7 +55,7 @@ from __future__ import annotations
 import math
 import os
 import sys
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from config import (MAX_HOLDINGS, NO_TRADE_MIN_AMOUNT_KRW,  # noqa: E402
@@ -90,6 +90,8 @@ MANDATORY_REASONS = {"sell_critical", "sell_distress", "sell_severity3"}
 
 
 def _parse_date(value) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
     if isinstance(value, date):
         return value
     raw = str(value or "")[:10]
@@ -116,27 +118,68 @@ def _severity3_after_purchase(disclosure: dict | None, today: date,
     최근 30일 이벤트를 보수적으로 잡는다.
     """
     found = None
-    for ev in (disclosure or {}).get("events") or []:
-        if int(ev.get("severity") or 0) < 3:
+    events = (disclosure or {}).get("events") if isinstance(
+        disclosure, dict) else None
+    for ev in events if isinstance(events, list) else []:
+        if not isinstance(ev, dict):
+            continue
+        sev = _num(ev.get("severity"))
+        if sev is None or sev < 3:
             continue
         dt = _event_date(ev)
-        if dt is None or dt > today:
+        if dt is not None and dt > today:
+            continue
+        if dt is None:
+            # 날짜 없는 severity 3: 매수 전 사건임을 증명할 수 없어
+            # 보수적으로 의무 매도 사유로 본다(날짜 유실이 회생·부도
+            # 공시를 숨기는 구멍 방지).
+            if found is None:
+                found = ev
             continue
         if purchase_dt is not None:
             if dt < purchase_dt:
                 continue
         elif (today - dt).days > SEVERITY3_UNKNOWN_PURCHASE_WINDOW_DAYS:
             continue
-        if found is None or dt > _event_date(found):
+        found_dt = _event_date(found) if found is not None else None
+        if found is None or found_dt is None or dt > found_dt:
             found = ev
     return found
 
 
 def _num(value) -> float | None:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
+    if isinstance(value, bool):
         return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+KNOWN_BANDS = {"safe", "grey", "distress", "critical", "stale", "unknown"}
+
+
+def _norm_band(value) -> str | None:
+    band = str(value).strip().lower() if value is not None else None
+    return band if band in KNOWN_BANDS else "unknown"
+
+
+def _qty(value) -> int | None:
+    """보유 수량. 정수/정수 문자열/정수 float만 인정, 그 외 None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            pass
+    f = _num(value)
+    if f is None or f != int(f):
+        return None
+    return int(f)
 
 
 def evaluate_holding(holding: dict, score: dict | None,
@@ -161,20 +204,63 @@ def evaluate_holding(holding: dict, score: dict | None,
     비중, sell_qty, 예상 매도 금액, 무거래 구간 여부, 검토 기록,
     재진입 금지 종료일, reason_code, reasons.
     """
-    today = today or date.today()
+    today = _parse_date(today) or date.today()
+    input_alerts: list[str] = []
+    if not isinstance(holding, dict):
+        holding = {}
+        input_alerts.append("보유 자료가 dict가 아님")
+    if score is not None and not isinstance(score, dict):
+        score = None
+        input_alerts.append("점수 자료가 dict가 아님")
+    disclosure_broken = False
+    if disclosure is not None and not isinstance(disclosure, dict):
+        disclosure = None
+        disclosure_broken = True
+        input_alerts.append("공시 자료가 dict가 아님")
+    if short_term is not None and not isinstance(short_term, dict):
+        short_term = None
+        input_alerts.append("단기 자료가 dict가 아님")
     code = holding.get("stock_code")
-    qty = int(holding.get("qty") or 0)
-    band = (score or {}).get("band")
+    if code is not None and not isinstance(code, str):
+        input_alerts.append(f"종목코드 해석 불가({code!r})")
+        code = repr(code)
+    qty_parsed = _qty(holding.get("qty"))
+    qty_valid = qty_parsed is not None and qty_parsed >= 0
+    qty = qty_parsed if qty_valid else 0
+    if not qty_valid:
+        input_alerts.append(f"보유 수량 해석 불가({holding.get('qty')!r})")
+    band = _norm_band((score or {}).get("band"))
     _impairment = _num((score or {}).get("impairment_pct"))
     _equity = _num((score or {}).get("equity"))
-    _audit_class = (score or {}).get("audit_opinion_class")
+    _audit_raw = (score or {}).get("audit_opinion_class")
+    _audit_class = (str(_audit_raw).strip().lower()
+                    if _audit_raw is not None else None)
     if band != "critical" and (_audit_class in ("disclaimer", "adverse")
                                or (_impairment is not None
                                    and _impairment >= 50)
                                or (_equity is not None and _equity < 0)):
         band = "critical"  # stale/unknown 표지가 critical을 가리지 않게
+    for _key, _val in (("impairment_pct", _impairment),
+                       ("equity", _equity)):
+        if (score or {}).get(_key) is not None and _val is None:
+            input_alerts.append(f"{_key} 해석 불가")
+    _events = (disclosure or {}).get("events")
+    if _events is not None and not isinstance(_events, list):
+        disclosure_broken = True
+        input_alerts.append("공시 events가 list가 아님")
+    elif isinstance(_events, list) and any(
+            not isinstance(e, dict) or _num(e.get("severity")) is None
+            for e in _events):
+        if any(not isinstance(e, dict) for e in _events):
+            disclosure_broken = True
+        input_alerts.append("공시 events에 깨진 행 있음")
     warning = normalize_warning((disclosure or {}).get("warning", 0))
     purchase_dt = _purchase_date(holding)
+    if purchase_dt is not None and purchase_dt > today:
+        # 미래 매수일은 깨진 자료다. 그대로 두면 매수일 이후 조건이
+        # 최근 severity 3을 전부 가려 의무 매도가 사라진다.
+        input_alerts.append(f"매수일이 미래({purchase_dt})라 미상으로 처리")
+        purchase_dt = None
     profit_rate = _num(holding.get("profit_rate_pct"))
     review_required = profit_rate is not None and profit_rate <= REVIEW_LOSS_PCT
     review_reasons = ([f"평가손익 {profit_rate}% (≤{REVIEW_LOSS_PCT}%): "
@@ -182,19 +268,48 @@ def evaluate_holding(holding: dict, score: dict | None,
                       if review_required else [])
 
     eval_amount = _num(holding.get("eval_amount"))
+    eval_broken = (qty > 0 and holding.get("eval_amount") is not None
+                   and (eval_amount is None or eval_amount <= 0))
+    if eval_broken:
+        input_alerts.append("평가액이 0 이하/해석 불가(현재가 조회 실패 가능)")
+        eval_amount = None
     price = None
     if eval_amount and qty > 0:
         price = eval_amount / qty
-    elif _num(holding.get("current_price")):
+    elif (_num(holding.get("current_price")) or 0) > 0:
         price = _num(holding.get("current_price"))
-    elif _num(holding.get("purchase_price")):
+    elif (_num(holding.get("purchase_price")) or 0) > 0:
         price = _num(holding.get("purchase_price"))
         if eval_amount is None:
             eval_amount = price * qty
-    capital = _num(capital_krw) or _num(holding.get("capital_krw"))
+    if price is not None and not math.isfinite(price):
+        price = None
+    if eval_amount is None and price and qty > 0:
+        eval_amount = price * qty
+        if not math.isfinite(eval_amount):
+            eval_amount = None
+    capital = _num(capital_krw)
+    if capital is None or capital <= 0:
+        capital = _num(holding.get("capital_krw"))
+    if capital is not None and capital <= 0:
+        capital = None
     current_weight = _num(holding.get("current_weight_pct"))
-    if current_weight is None and eval_amount is not None and capital:
-        current_weight = eval_amount / capital * 100
+    if current_weight is not None and current_weight < 0:
+        current_weight = None
+    recomputed = (eval_amount / capital * 100
+                  if eval_amount is not None and capital else None)
+    if recomputed is not None and not math.isfinite(recomputed):
+        recomputed = None
+    if recomputed is not None:
+        if (current_weight is not None
+                and abs(current_weight - recomputed) > 1.0):
+            input_alerts.append(
+                f"현재 비중 입력값 {current_weight}%와 재계산값 "
+                f"{recomputed:.2f}% 불일치, 재계산값 사용")
+        current_weight = recomputed
+    elif current_weight is not None and current_weight > 100:
+        input_alerts.append(f"현재 비중 {current_weight}%가 100 초과")
+        current_weight = None
     normal_target = (_num(normal_target_weight_pct)
                      if normal_target_weight_pct is not None else
                      _num(holding.get("normal_target_weight_pct",
@@ -205,7 +320,7 @@ def evaluate_holding(holding: dict, score: dict | None,
                          or (score or {}).get("corp_name"),
             "held_qty": qty, "band": band, "warning": warning,
             "decision": "HOLD", "mandatory": False,
-            "alert": False, "alert_reasons": [],
+            "alert": bool(input_alerts), "alert_reasons": list(input_alerts),
             "target_factor": 1.0, "sell_qty": 0,
             "current_weight_pct": (round(current_weight, 4)
                                    if current_weight is not None else None),
@@ -220,16 +335,32 @@ def evaluate_holding(holding: dict, score: dict | None,
             "profit_rate_pct": profit_rate,
             "reason_code": "hold", "reasons": []}
 
-    if qty <= 0:
-        base["reasons"] = ["보유 수량 없음"]
-        return base
     sev3 = _severity3_after_purchase(disclosure, today, purchase_dt)
+    if qty <= 0:
+        mandatory_signal = band in ("critical", "distress") or sev3
+        if mandatory_signal and not qty_valid:
+            base["alert"] = True
+            base["reason_code"] = "blocked_mandatory_bad_qty"
+            base["reasons"] = [
+                "의무 매도 신호가 있으나 보유 수량을 알 수 없어 "
+                "매도 계획 차단, 잔고 재조회 필요"] + input_alerts
+        else:
+            base["reasons"] = ["보유 수량 없음"] + (
+                [f"입력 경보: {'; '.join(input_alerts)}"] if input_alerts
+                else [])
+        return base
     # 점수 없음/unknown/stale이어도 severity 3 공시는 의무 매도한다.
     # 점수 유무·신선도와 공시 사건은 별개 신호다. 공시/현재가 조회
     # 실패(data_error)도 의무 매도를 막지 않는다. 시장가 전량 매도
     # 수량은 현재가 없이도 정해진다. data_error_blocks_mandatory는
     # 옛 호출 호환용으로 받기만 하고 의무 매도를 막지 않는다.
     _ = data_error_blocks_mandatory
+    if sev3 is not None and _event_date(sev3) is None:
+        base["alert"] = True
+        if "severity 3 공시 날짜 미상: 매수 전 사건인지 확인 불가" \
+                not in base["alert_reasons"]:
+            base["alert_reasons"] = base["alert_reasons"] + [
+                "severity 3 공시 날짜 미상: 매수 전 사건인지 확인 불가"]
     if band in NO_DATA_BANDS and sev3 is None:
         base["reason_code"] = "no_sell_no_data"
         base["reasons"] = [f"구간 판단 불가({band}): 정보 없음으로 강제 매도하지 않음"]
@@ -244,16 +375,22 @@ def evaluate_holding(holding: dict, score: dict | None,
                        f"Z″={(score or {}).get('z2')}) 의무 전량 매도"]
         else:
             reasons = [f"critical 구간 전환 (Z″={(score or {}).get('z2')}, "
-                       f"자본잠식률={(score or {}).get('impairment_pct')}%) "
+                       f"자본잠식률={(score or {}).get('impairment_pct')}%, "
+                       f"자본총계={(score or {}).get('equity')}) "
                        "의무 전량 매도"]
     elif sev3 is not None:
-        name = EVENT_TYPE_KO.get(sev3.get("event_type"),
-                                 sev3.get("event_type"))
+        _et = sev3.get("event_type")
+        name = EVENT_TYPE_KO.get(_et) if isinstance(_et, str) else None
+        name = name or (_et if isinstance(_et, str) else "미상 사건")
         code_r = "sell_severity3"
         basis = (f"매수일 {purchase_dt.isoformat()} 이후"
                  if purchase_dt else "매수일 미상, 최근 30일 안")
+        _sev3_dt = _event_date(sev3)
+        if _sev3_dt is None:
+            basis = "매수 전후 확인 불가(날짜 미상)"
         reasons = [f"{basis} severity 3 공시: "
-                   f"{str(sev3.get('event_dt'))[:10]} {name} 의무 전량 매도"
+                   f"{_sev3_dt.isoformat() if _sev3_dt else '날짜 미상'} "
+                   f"{name} 의무 전량 매도"
                    + (f" (점수 {band}이어도 공시 사건으로 매도)"
                       if band in NO_DATA_BANDS else "")]
     elif band == "distress":
@@ -267,7 +404,7 @@ def evaluate_holding(holding: dict, score: dict | None,
     if code_r in MANDATORY_REASONS:
         # 의무 매도: 무거래 구간/하루 상한 예외, 전량.
         ban_until = None
-        if code_r == "sell_severity3":
+        if sev3 is not None:
             ban_until = today + timedelta(days=SEVERITY3_REENTRY_BAN_DAYS)
             reasons = reasons + [
                 f"매도 후 재진입 금지 {SEVERITY3_REENTRY_BAN_DAYS}일 "
@@ -276,7 +413,9 @@ def evaluate_holding(holding: dict, score: dict | None,
             "decision": "SELL_ALL", "mandatory": True,
             "target_factor": 0.0, "target_weight_pct": 0.0,
             "sell_qty": qty,
-            "estimated_sell_amount_krw": int(price * qty) if price else None,
+            "estimated_sell_amount_krw": (
+                int(price * qty)
+                if price and math.isfinite(price * qty) else None),
             "reentry_ban_until": ban_until.isoformat() if ban_until else None,
             "reason_code": code_r,
             "reasons": reasons + ([f"데이터 조회 실패({data_error})에도 "
@@ -293,13 +432,21 @@ def evaluate_holding(holding: dict, score: dict | None,
                            f"{data_error} (의무 매도 사유는 없음)"]
         return base
 
+    if disclosure_broken or eval_broken:
+        base["alert"] = True
+        base["reason_code"] = "no_sell_broken_input"
+        base["reasons"] = ["공시/평가액 자료 손상으로 축소 매도 금지"
+                           "(fail-safe, 의무 매도 사유는 없음)"]
+        return base
+
     # --- 축소(목표 비중 방식) ---
     if warning >= 2:
         code_r = "reduce_warning2"
         trigger = (f"공시 경고 2단계 ({(disclosure or {}).get('reason', '')})")
     else:
-        ind = (short_term or {}).get("indicators") or {}
-        drawdown = ind.get("drawdown_60d_pct")
+        ind = (short_term or {}).get("indicators")
+        ind = ind if isinstance(ind, dict) else {}
+        drawdown = _num(ind.get("drawdown_60d_pct"))
         if (drawdown is not None and drawdown <= DRAWDOWN_REDUCE_PCT
                 and band == "grey"):
             code_r = "reduce_drawdown_grey"
@@ -318,11 +465,12 @@ def evaluate_holding(holding: dict, score: dict | None,
     # 임의 축소 대신 HOLD+경보로 남겨, 정상 목표를 계산할 수 있는
     # 판단(daily_run 위험 예산 배분)에서 처리하게 한다.
     effective_normal = normal_target
-    if effective_normal is None or effective_normal <= 0:
+    if (effective_normal is None or effective_normal <= 0
+            or effective_normal > 100):
         alert = (f"{trigger}: 정상 목표 비중이 없어 축소하지 않고 "
                  "HOLD+경보(폴백 절반 축소 금지)")
         base["alert"] = True
-        base["alert_reasons"] = [alert]
+        base["alert_reasons"] = base["alert_reasons"] + [alert]
         base["reason_code"] = "hold_no_normal_target_alert"
         base["reasons"] = [alert] + review_reasons
         return base
@@ -330,7 +478,7 @@ def evaluate_holding(holding: dict, score: dict | None,
         alert = (f"{trigger}: 현재 비중/원금/가격 자료가 없어 목표 "
                  "축소량을 계산할 수 없음, HOLD+경보")
         base["alert"] = True
-        base["alert_reasons"] = [alert]
+        base["alert_reasons"] = base["alert_reasons"] + [alert]
         base["reason_code"] = "hold_reduce_data_missing_alert"
         base["reasons"] = [alert] + review_reasons
         return base
@@ -345,6 +493,11 @@ def evaluate_holding(holding: dict, score: dict | None,
                            "(목표 비중 방식)"] + review_reasons
         return base
     sell_amount = capital * gap / 100
+    if not math.isfinite(sell_amount):
+        base["alert"] = True
+        base["reason_code"] = "hold_reduce_data_missing_alert"
+        base["reasons"] = [f"{trigger}: 축소 금액 계산 불가, HOLD+경보"]
+        return base
     # 무거래 구간: 차이/금액이 자리 기준 하한 미만이면 거래 없음.
     if gap < NO_TRADE_WEIGHT_GAP_PCT or sell_amount < NO_TRADE_MIN_AMOUNT_KRW:
         base["no_trade"] = True
@@ -391,19 +544,77 @@ def plan_sells(holdings: list[dict], scores: dict[str, dict],
     상한을 넘는 축소는 sell_qty를 0으로 하고 deferred_cap=True로
     표시해 다음 날 다시 판단한다. 반환 순서는 보유 목록 순서다.
     """
-    disclosures = disclosures or {}
-    short_terms = short_terms or {}
-    data_errors = data_errors or {}
-    normal_targets = normal_targets or {}
-    plans = [evaluate_holding(
-                 h, scores.get(h.get("stock_code")),
-                 disclosures.get(h.get("stock_code")),
-                 short_terms.get(h.get("stock_code")),
-                 data_error=data_errors.get(h.get("stock_code")),
-                 today=today, capital_krw=capital_krw,
-                 normal_target_weight_pct=normal_targets.get(
-                     h.get("stock_code")))
-             for h in holdings]
+    disclosures = disclosures if isinstance(disclosures, dict) else {}
+    short_terms = short_terms if isinstance(short_terms, dict) else {}
+    data_errors = data_errors if isinstance(data_errors, dict) else {}
+    normal_targets = (normal_targets if isinstance(normal_targets, dict)
+                      else {})
+    scores = scores if isinstance(scores, dict) else {}
+    holdings = holdings if isinstance(holdings, list) else []
+    # 깨진 상한(음수/None/float/bool)은 축소를 전부 연기한다.
+    # 음수 슬라이스는 상한을 우회해 거의 전부 실행시키므로 금지.
+    cap = _qty(max_sells)
+    max_sells = cap if cap is not None and cap >= 0 else 0
+    plans = []
+    seen_codes = {}  # code -> (plan index, held_qty, purchase_date)
+    for h in holdings:
+        code = h.get("stock_code") if isinstance(h, dict) else None
+        if code is not None and not isinstance(code, str):
+            code = None  # 조회·중복 등록 제외(repr 충돌 방지)
+        try:
+            plan = evaluate_holding(
+                h, scores.get(code), disclosures.get(code),
+                short_terms.get(code),
+                data_error=data_errors.get(code),
+                today=today, capital_krw=capital_krw,
+                normal_target_weight_pct=normal_targets.get(code))
+        except Exception as exc:  # 한 종목 예외가 전체 계획을 죽이지 않게
+            plan = evaluate_holding({}, None, today=today)
+            plan.update({
+                "stock_code": code if isinstance(code, str) else repr(code),
+                "alert": True,
+                "alert_reasons": [f"판정 예외 격리: {type(exc).__name__}"],
+                "reason_code": "evaluate_error",
+                "reasons": ["판정 중 예외로 이 종목만 HOLD+경보"]})
+        if code is not None and code in seen_codes:
+            first_idx, first_qty, first_purchase = seen_codes[code]
+            if (plan["held_qty"] > 0
+                    and (plan["held_qty"] != first_qty
+                         or plan["purchase_date"] != first_purchase)):
+                # 유효 행끼리 상충: 순서에 따라 의무 매도가 갈리므로
+                # 둘 다 HOLD+강한 경보, 잔고 대조 대상.
+                first = plans[first_idx]
+                first.update({
+                    "decision": "HOLD", "mandatory": False, "sell_qty": 0,
+                    "estimated_sell_amount_krw": 0,
+                    "reentry_ban_until": None, "alert": True,
+                    "alert_reasons": first["alert_reasons"]
+                    + ["같은 종목 유효 행 상충, 잔고 대조 필요"],
+                    "reason_code": "duplicate_conflict",
+                    "reasons": ["같은 종목 유효 행 상충: 매도 계획 보류"]})
+                plan = dict(plan, decision="HOLD", mandatory=False,
+                            sell_qty=0, alert=True,
+                            estimated_sell_amount_krw=0,
+                            reentry_ban_until=None,
+                            alert_reasons=plan["alert_reasons"]
+                            + ["같은 종목 유효 행 상충, 잔고 대조 필요"],
+                            reason_code="duplicate_conflict",
+                            reasons=["같은 종목 유효 행 상충: 매도 계획 보류"])
+            else:
+                # 같은 종목 중복 보유 행: 이중 매도 계획 금지.
+                plan = dict(plan, decision="HOLD", mandatory=False,
+                            sell_qty=0, alert=True,
+                            estimated_sell_amount_krw=0,
+                            reentry_ban_until=None,
+                            alert_reasons=plan["alert_reasons"]
+                            + ["같은 종목 중복 보유 행이라 매도 계획 제외"],
+                            reason_code="duplicate_holding",
+                            reasons=["같은 종목 중복 보유 행: 첫 행만 계획"])
+        elif code is not None and plan["held_qty"] > 0:
+            # 깨진 첫 행이 정상 두 번째 행의 자리까지 차지하지 않게
+            seen_codes[code] = (len(plans), plan["held_qty"],
+                                plan["purchase_date"])
+        plans.append(plan)
     reduces = [p for p in plans if p["sell_qty"] > 0 and not p["mandatory"]]
     for p in reduces[max_sells:]:
         p["planned_sell_qty"] = p["sell_qty"]
