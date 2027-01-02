@@ -41,6 +41,11 @@ class FakeClient:
     def __init__(self):
         self.orders = []
 
+    def cash_detail(self):
+        return {"d2_deposit_krw": 10_000_000,
+                "no_receivable_orderable_krw": 10_000_000,
+                "cash_receivable_krw": 0}
+
     def order(self, code, qty, price=0, side="buy", dry_run=True):
         self.orders.append((code, qty, side))
         return {"return_code": 0, "return_msg": "모의투자 매수주문완료",
@@ -175,6 +180,11 @@ CHILD_SCRIPT = textwrap.dedent("""
 
     class SlowClient:
         mock = True
+
+        def cash_detail(self):
+            return {"d2_deposit_krw": 10000000,
+                    "no_receivable_orderable_krw": 10000000,
+                    "cash_receivable_krw": 0}
 
         def order(self, code, qty, price=0, side="buy", dry_run=True):
             with open(orders_path, "a", encoding="utf-8") as f:

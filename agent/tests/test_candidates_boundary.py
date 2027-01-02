@@ -176,5 +176,162 @@ class TestReviewFixes(unittest.TestCase):
                              [x["stock_code"] for x in res["selected"]])
 
 
+
+class TestCandidatesBoundary20270102(unittest.TestCase):
+    def test_missing_snapshot_row_not_selected(self):
+        r, m, d, s = base()
+        del r["000001"]["snapshot_date"]
+        res = build_candidates(r, market=m, disclosures=d, short_terms=s,
+                               run_date="2027-01-01")
+        self.assertNotIn("000001",
+                         [x["stock_code"] for x in res["selected"]])
+
+    def test_contaminated_snapshot_string_blocked(self):
+        codes, _ = selected_codes(
+            mutate={"r:000001": dict(base()[0]["000001"],
+                                     snapshot_date="2027-01-01xyz")})
+        self.assertNotIn("000001", codes)
+
+    def test_z2_missing_not_core_candidate(self):
+        r, m, d, s = base()
+        r["000001"]["z2"] = None
+        res = build_candidates(r, market=m, disclosures=d, short_terms=s,
+                               run_date="2027-01-01",
+                               liquidity_seed_codes=["000001"])
+        self.assertEqual(res["queues"]["liquidity_core"], [])
+        self.assertNotIn("000001",
+                         [x["stock_code"] for x in res["selected"]])
+
+    def test_critical_impairment_not_queued(self):
+        r, m, d, s = base()
+        r["000001"]["impairment_pct"] = 90
+        res = build_candidates(r, market=m, disclosures=d, short_terms=s,
+                               run_date="2027-01-01")
+        for queue in res["queues"].values():
+            self.assertNotIn("000001", [x["stock_code"] for x in queue])
+
+    def test_duplicate_seeds_do_not_fill_queue(self):
+        r, m, d, s = base()
+        res = build_candidates(r, market=m, disclosures=d, short_terms=s,
+                               run_date="2027-01-01",
+                               liquidity_seed_codes=["000001"] * 15)
+        self.assertEqual(
+            [x["stock_code"] for x in res["queues"]["liquidity_core"]],
+            ["000001"])
+
+    def test_fractional_price_not_truncated(self):
+        r, m, d, s = base()
+        m["000001"]["price"] = 250000.9
+        res = build_candidates(r, market=m, disclosures=d, short_terms=s,
+                               run_date="2027-01-01")
+        self.assertNotIn("000001",
+                         [x["stock_code"] for x in res["selected"]])
+
+    def test_broken_shapes_close_new_not_crash(self):
+        r, m, d, s = base()
+        self.assertEqual(build_candidates(
+            None, run_date="2027-01-01")["selected"], [])
+        res = build_candidates([None] + list(r.values()), market=m,
+                               disclosures=d, short_terms=s,
+                               run_date="2027-01-01")
+        self.assertEqual(res["selected"], [])
+        for kw in ({"held_codes": 123}, {"prior_new_selections": 123}):
+            codes, _ = selected_codes(**kw)
+            self.assertEqual(codes, [])
+
+    def test_duplicate_worse_snapshot_and_impairment_win_any_order(self):
+        r, m, d, s = base()
+        for extra in (dict(r["000001"], snapshot_date="2026-12-01"),
+                      dict(r["000001"], impairment_pct=90)):
+            for rows in ([extra] + list(r.values()),
+                         list(r.values()) + [extra]):
+                res = build_candidates(rows, market=m, disclosures=d,
+                                       short_terms=s,
+                                       run_date="2027-01-01")
+                self.assertNotIn(
+                    "000001", [x["stock_code"] for x in res["selected"]])
+
+    def test_future_bsns_year_blocked(self):
+        r, m, d, s = base()
+        r["000001"]["bsns_year"] = 2099
+        res = build_candidates(r, market=m, disclosures=d, short_terms=s,
+                               run_date="2027-01-01")
+        self.assertNotIn("000001",
+                         [x["stock_code"] for x in res["selected"]])
+
+
+class TestReviewFixes20270102(unittest.TestCase):
+    def test_stale_safe_duplicate_beats_fresh_grey(self):
+        r, m, d, s = base()
+        grey = dict(r["000001"], band="grey", z2=1.0)
+        stale_safe = dict(r["000001"], snapshot_date="2026-12-01")
+        for rows in ([stale_safe, grey] + list(r.values())[1:],
+                     [grey, stale_safe] + list(r.values())[1:]):
+            res = build_candidates(rows, market=m, disclosures=d,
+                                   short_terms=s, run_date="2027-01-01")
+            self.assertNotIn("000001",
+                             [x["stock_code"] for x in res["selected"]])
+            self.assertEqual(
+                res["rows_by_code"]["000001"]["snapshot_date"],
+                "2026-12-01")
+
+    def test_broken_impairment_blocked(self):
+        for bad in ("oops", True, float("nan"), float("inf")):
+            r, m, d, s = base()
+            r["000001"]["impairment_pct"] = bad
+            res = build_candidates(r, market=m, disclosures=d,
+                                   short_terms=s, run_date="2027-01-01")
+            self.assertNotIn("000001",
+                             [x["stock_code"] for x in res["selected"]],
+                             bad)
+
+    def test_negative_equity_blocked(self):
+        r, m, d, s = base()
+        r["000001"]["equity"] = -1
+        res = build_candidates(r, market=m, disclosures=d, short_terms=s,
+                               run_date="2027-01-01")
+        self.assertNotIn("000001",
+                         [x["stock_code"] for x in res["selected"]])
+
+    def test_falsy_scalar_exclusion_closes_new(self):
+        for kw in ({"held_codes": 0}, {"held_codes": False}):
+            codes, _ = selected_codes(**kw)
+            self.assertEqual(codes, [])
+
+    def test_numeric_seed_not_a_code(self):
+        r, m, d, s = base()
+        res = build_candidates(r, market=m, disclosures=d, short_terms=s,
+                               run_date="2027-01-01",
+                               liquidity_seed_codes=1)
+        self.assertEqual(res["queues"]["liquidity_core"], [])
+
+    def test_negative_debt_ratio_blocked(self):
+        r, m, d, s = base()
+        r["000001"]["debt_ratio_pct"] = -300
+        r["000001"]["impairment_pct"] = None
+        res = build_candidates(r, market=m, disclosures=d, short_terms=s,
+                               run_date="2027-01-01")
+        self.assertNotIn("000001",
+                         [x["stock_code"] for x in res["selected"]])
+
+    def test_broken_impairment_empty_and_comma(self):
+        for bad in ("", "4,9"):
+            r, m, d, s = base()
+            r["000001"]["impairment_pct"] = bad
+            res = build_candidates(r, market=m, disclosures=d,
+                                   short_terms=s, run_date="2027-01-01")
+            self.assertNotIn("000001",
+                             [x["stock_code"] for x in res["selected"]],
+                             bad)
+
+    def test_one_future_row_does_not_block_all(self):
+        r, m, d, s = base()
+        r["000020"]["snapshot_date"] = "2027-02-01"
+        res = build_candidates(r, market=m, disclosures=d, short_terms=s,
+                               run_date="2027-01-01")
+        self.assertTrue(res["selected"])
+        self.assertFalse(res["stage_counts"]["snapshot_blocked"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -56,6 +56,8 @@ daily_run은 판단만 내려 계획 파일(logs/plan-YYYYMMDD.json)로 남기�
 from __future__ import annotations
 
 import copy
+import re
+import uuid
 import hashlib
 import json
 import math
@@ -63,12 +65,12 @@ import os
 import tempfile
 import time as _time
 from contextlib import contextmanager
-from datetime import timezone, datetime, time
+from datetime import date, timezone, datetime, time, timedelta
 
 from kiwoom_client import allocatable_cash_from_detail  # noqa: E402
 from order_ledger import (acceptance_fields, is_reconciliation_resolution,  # noqa: E402
                           log_file_before_date, needs_reconciliation,
-                          not_submitted_fields, unknown_fields)
+                          not_submitted_fields, unknown_fields, sanitize_nonfinite)
 from risk_budget import normalize_warning  # noqa: E402
 
 # 계정 초기화 시점(2026-12-30 참가취소 후 재신청 완료). 이 시각
@@ -77,21 +79,49 @@ from risk_budget import normalize_warning  # noqa: E402
 # 초기화 날짜 당일이면 옛 기록으로 보고 버린다.
 ACCOUNT_EPOCH = "2026-12-30T11:50:00+09:00"
 
+# 실행 창 시각은 전부 KST 벽시계다. 시간대가 붙은 입력은 KST로
+# 바꿔서 판정한다(UTC 10:00을 10:00으로 읽으면 19시 KST에 실행).
+KST = timezone(timedelta(hours=9))
+
+
+def _valid_date_str(value) -> str | None:
+    """엄격한 YYYY-MM-DD 날짜 문자열만 통과시킨다.
+
+    정수 날짜(20261229)나 "2027-1-4" 같은 오염 표기는 사전식
+    비교에서 초기화 날짜보다 크게 읽혀 옛 기록이 되살아난다.
+    date/datetime 객체는 날짜 부분만 쓴다.
+    """
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError:
+        return None
+    return value if parsed.isoformat() == value else None
+
 
 def after_account_epoch(timestamp=None, date_str=None) -> bool:
     """기록 시각이 계정 초기화 이후인가. 시각 우선, 없으면 날짜로 판정."""
     epoch = datetime.fromisoformat(ACCOUNT_EPOCH)
     if timestamp:
-        try:
-            ts = datetime.fromisoformat(str(timestamp))
-        except ValueError:
-            ts = None
+        if isinstance(timestamp, datetime):
+            ts = timestamp
+        else:
+            try:
+                ts = datetime.fromisoformat(str(timestamp))
+            except ValueError:
+                ts = None
         if ts is not None:
             if ts.tzinfo is None:
                 ts = ts.replace(tzinfo=epoch.tzinfo)
             return ts >= epoch
-    if date_str:
-        return str(date_str)[:10] > ACCOUNT_EPOCH[:10]
+    valid = _valid_date_str(date_str)
+    if valid:
+        return valid > ACCOUNT_EPOCH[:10]
     return False
 
 
@@ -134,7 +164,7 @@ GATE_SHADOW_UP_PCTS = (5.0, 7.0, 10.0)
 # 같은 경계로 거른다(summary.py의 gate_shadow_eligible와 동일
 # 규칙 유지). planned가 없거나 비정수인 항목은 한 번도 살 수
 # 없으므로 표본이 아니다.
-from config import MAIN_CAP_AMOUNT_KRW  # noqa: E402
+from config import CAPITAL_KRW, MAIN_CAP_AMOUNT_KRW  # noqa: E402
 ORDER_BOUNDARY_KRW = MAIN_CAP_AMOUNT_KRW  # 종목당 상한 50만원
 
 
@@ -144,6 +174,13 @@ def orderable_item(planned, tranche) -> bool:
             and type(tranche) is int and tranche in (1, 2))
 
 
+# 숫자 문자열은 천 단위 쉼표가 제자리일 때만 받는다. 쉼표를
+# 무조건 지우면 "1,2,3"이 123으로 둔갑한다(검수 L1).
+_NUMERIC_STR = re.compile(
+    r"^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d*)?"
+    r"(?:[eE][+-]?\d+)?$|^[+-]?\.\d+(?:[eE][+-]?\d+)?$")
+
+
 def _finite_float(value) -> float | None:
     """유한한 실수만 통과시킨다. 그 외는 None(조회 실패로 취급).
 
@@ -151,13 +188,18 @@ def _finite_float(value) -> float | None:
     EXECUTE로 새고, inf/-inf와 파싱 불가 값은 판정을 크래시시키거나
     게이트를 왜곡한다. bool은 숫자가 아니므로 거부한다(True=1.0으로
     등락률이 둔갑하면 안 된다). 숫자 문자열은 기존 동작대로 받되
-    "nan"/"inf" 문자열도 비유한이라 거부된다.
+    "nan"/"inf" 문자열도 비유한이라 거부되고, 쉼표는 천 단위
+    자리일 때만 허용한다("1,000,000" 가능, "1,2,3" 거부).
     """
     if value is None or isinstance(value, bool):
         return None
+    if isinstance(value, str):
+        text = value.strip()
+        if not _NUMERIC_STR.match(text):
+            return None
+        value = text.replace(",", "")
     try:
-        number = float(str(value).replace(",", "").strip()
-                       if isinstance(value, str) else value)
+        number = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
@@ -169,6 +211,17 @@ def _valid_price(value) -> int | None:
     if number is None or int(number) <= 0:
         return None
     return int(number)
+
+
+def _money_int(value) -> int | None:
+    """금액을 int로. 비유한/bool/파싱 불가는 None(깨진 값).
+
+    int(float('nan'))은 ValueError, int(inf)는 OverflowError라
+    깨진 금액 하나가 계획 생성 전체를 크래시시킨다. 숫자 문자열은
+    기존 동작대로 받는다(_finite_float의 쉼표 제거 포함).
+    """
+    number = _finite_float(value)
+    return None if number is None else int(number)
 
 
 def _quote_fields(quote) -> tuple[int | None, float | None]:
@@ -190,6 +243,12 @@ _INELIGIBLE_STATUSES = {
     "blocked", "deferred", "excluded_short_term",
     "skip_sold_today", "skip_reentry_ban", "price_error",
     "skip_already_ordered_today", "skip_disclosure_error",
+}
+
+# 계획 항목 상태 전수. 이 밖의 값은 손상으로 본다(load_unresolved).
+_KNOWN_PLAN_ITEM_STATUSES = {
+    "pending", "ordering", "accepted", "executed", "skipped",
+    "cash_deferred",
 }
 
 
@@ -237,6 +296,36 @@ def _checksum_v1(plan_date: str, items: list[dict]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _checksum_kind(plan) -> str | None:
+    """체크섬이 v2/v1 중 무엇으로 맞는가. 둘 다 아니면 None."""
+    if not isinstance(plan, dict) \
+            or not isinstance(plan.get("checksum"), str) \
+            or not plan["checksum"]:
+        return None
+    items = plan.get("items") or []
+    cancelled = plan.get("cancelled_staged")
+    # 깨진 구조(items가 문자열/비-dict 행 등)는 체크섬 불일치와
+    # 같은 거부다. 크래시하면 아침 계획·장중 실행 전체가 죽는다.
+    if not isinstance(items, list) \
+            or any(not isinstance(i, dict) for i in items) \
+            or (cancelled is not None
+                and (not isinstance(cancelled, list)
+                     or any(not isinstance(c, dict) for c in cancelled))):
+        return None
+    try:
+        if plan["checksum"] == _checksum(
+                plan.get("plan_date"), items,
+                cancelled_staged=cancelled,
+                window=plan.get("window"),
+                created_at=plan.get("created_at")):
+            return "v2"
+        if plan["checksum"] == _checksum_v1(plan.get("plan_date"), items):
+            return "v1"
+    except (TypeError, ValueError, AttributeError):
+        return None
+    return None
+
+
 def verify_plan(plan: dict) -> bool:
     """계획 파일 무결성. 금액 수정/종목 추가/공시 목록 수정 시 False.
 
@@ -244,23 +333,81 @@ def verify_plan(plan: dict) -> bool:
     (전이 기간: 오늘 만든 계획의 분할 나머지가 내일 살아남아야
     한다). v2로 만든 계획을 고치면 v1 값과도 어긋나 거부된다.
     """
-    if not isinstance(plan, dict) or not plan.get("checksum"):
+    return _checksum_kind(plan) is not None
+
+
+# v1 체크섬 전이 상한. build_plan은 2026-12-30부터 v2만 만들므로
+# 그 뒤 날짜의 v1 계획은 전이 기간(개장 전 마지막 날)까지만
+# 인정한다. v1은 created_at·remaining_after·공시 목록을 덮지 않아
+# 무기한 인정하면 변조 표면이 남는다(검수 M5). 이 날짜 뒤 v1
+# 계획이 실제로 남아 있으면 노트북 로그 확인 후 결정할 일이다.
+_V1_CHECKSUM_LAST_PLAN_DATE = "2027-01-03"
+
+
+def _plan_epoch_state(plan) -> bool | None:
+    """계획이 계정 초기화 이후인가. True/False, 증명 불가면 None.
+
+    v2는 체크섬이 덮는 created_at으로 판정한다. v1은 created_at을
+    덮지 않으므로 변조된 created_at으로 초기화 전 계획이
+    되살아나지 않게, v1 체크섬이 덮는 plan_date로 판정한다
+    (검수 클로드 v1·챗지피티 M5). 초기화 날짜 당일 v1 계획은
+    시각을 증명할 수 없어 옛 계획으로 본다.
+    """
+    kind = _checksum_kind(plan)
+    if kind == "v2":
+        created = plan.get("created_at")
+        if isinstance(created, datetime):
+            ts = created
+        else:
+            try:
+                ts = datetime.fromisoformat(str(created))
+            except (TypeError, ValueError):
+                return None
+        epoch = datetime.fromisoformat(ACCOUNT_EPOCH)
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=epoch.tzinfo)
+        return ts >= epoch
+    if kind == "v1":
+        plan_date = _valid_date_str(plan.get("plan_date"))
+        if plan_date is None \
+                or plan_date > _V1_CHECKSUM_LAST_PLAN_DATE:
+            return None
+        return plan_date > ACCOUNT_EPOCH[:10]
+    return None
+
+
+def _severity_int(value) -> int | None:
+    """severity를 int로. 깨진 값(bool/NaN/문자열 등)은 None."""
+    if value is None:
+        return 0
+    number = _finite_float(value)
+    return None if number is None else int(number)
+
+
+def _disclosure_events_broken(record: dict) -> bool:
+    """공시 이벤트 구조가 깨졌는가. 깨진 행은 계획에서 격리한다.
+
+    비-list/비-dict 이벤트나 읽을 수 없는 severity가 있으면 아침
+    판단이 무엇을 보고 통과시켰는지 알 수 없어 그 종목만 뺀다.
+    """
+    events = record.get("disclosure_events")
+    if events is None:
         return False
-    items = plan.get("items") or []
-    if plan["checksum"] == _checksum(
-            plan.get("plan_date"), items,
-            cancelled_staged=plan.get("cancelled_staged"),
-            window=plan.get("window"),
-            created_at=plan.get("created_at")):
+    if not isinstance(events, list):
         return True
-    return plan["checksum"] == _checksum_v1(plan.get("plan_date"), items)
+    return any(not isinstance(ev, dict)
+               or _severity_int(ev.get("severity")) is None
+               for ev in events)
 
 
 def _known_sev3(record: dict) -> list[str]:
     """아침 판단 때 이미 알고 있던 severity 3 접수번호(옛 필드)."""
-    return sorted(str(ev["rcept_no"])
-                  for ev in record.get("disclosure_events") or []
-                  if int(ev.get("severity") or 0) >= 3 and ev.get("rcept_no"))
+    events = record.get("disclosure_events")
+    if not isinstance(events, list):
+        return []
+    return sorted(str(ev["rcept_no"]) for ev in events
+                  if isinstance(ev, dict) and ev.get("rcept_no")
+                  and (_severity_int(ev.get("severity")) or 0) >= 3)
 
 
 def _known_disclosures(record: dict) -> list[str]:
@@ -270,9 +417,11 @@ def _known_disclosures(record: dict) -> list[str]:
     적용한다. 아침에 경고로 반영해 비중을 줄인 공시를 장중에 다시
     차단 사유로 쓰면 같은 신호를 두 번 세는 것이다.
     """
-    return sorted(str(ev["rcept_no"])
-                  for ev in record.get("disclosure_events") or []
-                  if ev.get("rcept_no"))
+    events = record.get("disclosure_events")
+    if not isinstance(events, list):
+        return []
+    return sorted(str(ev["rcept_no"]) for ev in events
+                  if isinstance(ev, dict) and ev.get("rcept_no"))
 
 
 def build_plan(decision_records: list[dict], plan_date: str,
@@ -289,45 +438,175 @@ def build_plan(decision_records: list[dict], plan_date: str,
     재통과한 종목은 나머지 전액이 2차 계획이 되고, 통과하지 못한
     종목은 cancelled_staged에 기록돼 나머지가 취소된다.
     """
-    staged_state = staged_state or {}
+    # 깨진 입력은 그 행/종목만 격리하고 나머지는 계획한다.
+    # 분할 상태 자체가 깨졌으면 어느 종목에 나머지가 있는지 알 수
+    # 없어 신규·2차 모두 만들지 않는다(모르면 보류).
+    staged_broken = staged_state is not None \
+        and not isinstance(staged_state, dict)
+    if not isinstance(staged_state, dict):
+        staged_state = {}
+    if isinstance(held_codes, str):
+        held_set: set[str] | None = {held_codes}
+    elif isinstance(held_codes, (set, list, tuple, dict)):
+        held_set = {c for c in held_codes if isinstance(c, str)}
+    else:
+        held_set = None
+    try:
+        records = list(decision_records) \
+            if decision_records is not None else []
+    except TypeError:
+        records = []
+    # 같은 종목에 차단 행이 하나라도 있으면 순서와 무관하게 종목
+    # 전체를 차단한다([PASS, blocked]에서 뒤 차단을 무시하면 안
+    # 된다, 검수 클로드). 반대로 구조가 깨진 행(금액 NaN, 깨진
+    # 단기 층 등)은 정상 행을 막지 않는다(검수 챗지피티 L2):
+    # seen은 계획/취소 같은 확정 결과가 나온 뒤에만 넣는다.
+    hard_blocked: set[str] = set()
+    held_row_codes: set[str] = set()
+    held_suspect_codes: set[str] = set()
+    for r in records:
+        if not isinstance(r, dict) \
+                or r.get("record_type") not in (None, "decision"):
+            continue
+        code = r.get("stock_code")
+        if not isinstance(code, str) or not code:
+            continue
+        if r.get("held") is True:
+            held_row_codes.add(code)
+        elif "held" in r and not isinstance(r.get("held"), bool):
+            # held="true"/1/None 같은 비bool 값은 보유 여부를
+            # 증명하지 못한다. "true"를 미보유로 읽으면 보유
+            # 종목이 1차 신규로 재진입하고, "false"를 미보유로
+            # 읽는 것도 같은 손상을 반대 방향으로 믿는 것이다
+            # (재검수 M3). 키 자체가 없는 옛 기록은 기존 계약대로
+            # 미보유로 보되, 키가 있는데 bool이 아니면 종목 전체를
+            # 차단 쪽으로 둔다(2차 나머지는 취소 기록).
+            held_suspect_codes.add(code)
+        order_status = r.get("order_status")
+        short_term = r.get("short_term")
+        if r.get("blocked") \
+                or (isinstance(r.get("decision"), str)
+                    and r.get("decision") != "PASS") \
+                or (isinstance(order_status, str)
+                    and order_status in _INELIGIBLE_STATUSES) \
+                or (isinstance(order_status, (list, tuple, set))
+                    and any(isinstance(s, str)
+                            and s in _INELIGIBLE_STATUSES
+                            for s in order_status)) \
+                or (isinstance(short_term, dict)
+                    and short_term.get("decision") in ("DEFER", "EXCLUDE")):
+            hard_blocked.add(code)
     items: list[dict] = []
     seen: set[str] = set()
-    for r in decision_records:
+    for r in records:
+        if staged_broken or not isinstance(r, dict):
+            continue
         if r.get("record_type") not in (None, "decision"):
             continue
         code = r.get("stock_code")
-        if not code or code in seen:
+        if not isinstance(code, str) or not code or code in seen \
+                or code in hard_blocked or code in held_suspect_codes:
             continue
-        seen.add(code)
-        verdict = (r.get("short_term") or {}).get("decision")
-        eligible = (not r.get("blocked")
-                    and r.get("decision") == "PASS"
-                    and verdict not in ("DEFER", "EXCLUDE")
-                    and r.get("order_status") not in _INELIGIBLE_STATUSES)
+        # 구조가 깨진 행은 그 행만 버리고 seen에 넣지 않는다.
+        # order_status가 list면 집합 조회가 크래시하고, 단기 층
+        # dict에 판정이 없으면(빈 dict 포함) 통과로 읽으면 안
+        # 된다(검수 M1/M3). short_term=None은 단기 층 없음이라는
+        # 기존 계약이라 그대로 받는다.
+        order_status = r.get("order_status")
+        if order_status is not None \
+                and not isinstance(order_status, str):
+            continue
+        short_term = r.get("short_term")
+        if short_term is None:
+            verdict = None
+        elif isinstance(short_term, dict) \
+                and short_term.get("decision") in (
+                    "PASS", "DEFER", "EXCLUDE"):
+            verdict = short_term.get("decision")
+        else:
+            continue
+        if r.get("decision") != "PASS" \
+                or _disclosure_events_broken(r):
+            continue
+        eligible = True
+        # 키가 있는데 값이 None인 분할 상태는 손상이다. 없는 것과
+        # 같게 읽으면 1차 신규로 되살아난다(검수 H2).
+        staged_present = code in staged_state
         staged = staged_state.get(code)
-        if staged and staged.get("remaining_amount_krw", 0) > 0:
+        staged_remaining = _money_int(staged.get("remaining_amount_krw")) \
+            if isinstance(staged, dict) else None
+        if staged_present and (not isinstance(staged, dict)
+                               or staged_remaining is None
+                               or staged_remaining < 0):
+            # 나머지가 있는데 금액을 읽을 수 없으면 1차 신규로
+            # 되살리지 않는다(중복 매수 방지). 취소 기록도 금액을
+            # 몰라 남기지 않는다.
+            seen.add(code)
+            continue
+        if staged_remaining:
             # 2차는 실제 보유 종목만. 옛 로그의 분할 나머지가
             # 보유 없는 종목으로 되살아나면 유령 매수가 된다.
-            actually_held = bool(r.get("held")) or (
-                held_codes is not None and code in held_codes)
-            if not eligible or not actually_held:
+            # held는 정확히 True만 보유다("false" 문자열은 보유가
+            # 아니다, 검수 클로드).
+            actually_held = r.get("held") is True \
+                or code in held_row_codes \
+                or (held_set is not None and code in held_set)
+            staged_target = _money_int(staged.get("target_amount_krw"))
+            if not eligible or not actually_held \
+                    or staged_target is None or staged_target <= 0 \
+                    or staged_remaining > staged_target:
+                # 나머지가 목표를 넘으면 이미 산 금액 계산이 음수가
+                # 돼 목표 초과 매수가 된다. 깨진 상태로 보고 취소.
+                seen.add(code)
                 continue  # 아래에서 취소로 기록
             # 확인형 분할 2차: 나머지 전액이 기본이지만, 오늘 판단이
             # 제한한다. 오늘 목표 비중(공시 경고가 이미 반영된 값)이
             # 있으면 오늘 목표 금액에서 1차로 산 금액을 뺀 만큼까지만,
             # 목표가 없으면 오늘 공시 경고 배수(1/1.5/3)로 나눈 만큼만
             # 산다. 제한으로 잘린 몫은 취소다(다음 날로 넘기지 않음).
-            remaining = int(staged["remaining_amount_krw"])
-            already = int(staged["target_amount_krw"]) - remaining
+            remaining = staged_remaining
+            already = staged_target - remaining
             # 깨진 경고/목표 비중이 계획 생성을 크래시시키지 않게
-            # 격리한다. 경고는 risk_budget 규약대로 정규화하고
-            # (비유한 값은 2단계로 축소 방향), 목표 비중이 비유한/
-            # 파싱 불가면 목표가 없는 것으로 보고 경고 배수 경로를 탄다.
+            # 격리한다. 경고는 risk_budget 규약대로 정규화한다
+            # (비유한 값은 2단계로 축소 방향).
             warning = normalize_warning(r.get("llm_warning"))
-            today_target_pct = _finite_float(r.get("target_weight_pct"))
+            # 목표 비중 키가 있는데 읽을 수 없으면("bad"/False/
+            # None/NaN) 목표 없음이 아니라 2차 취소다(재검수 M2).
+            # 경고 배수 경로로 읽으면 경고 0일 때 나머지 전액이
+            # 계획돼 오늘 목표 제한이 사라진다. 키 자체가 없는
+            # 기록만 기존 계약대로 경고 배수 경로를 탄다
+            # (daily_run은 항상 키를 넣고, 키 없는 호출은 옛
+            # 기록·직접 호출뿐임을 grep으로 확인했다).
+            if "target_weight_pct" in r:
+                today_target_pct = _finite_float(
+                    r.get("target_weight_pct"))
+                if today_target_pct is None \
+                        or not 0 < today_target_pct <= 100:
+                    seen.add(code)
+                    continue  # 아래에서 취소로 기록
+            else:
+                today_target_pct = None
             capital = _finite_float(capital_krw)
-            if today_target_pct is not None and capital:
-                today_target = int(capital * today_target_pct / 100)
+            # 목표 비중이 있는데 자본이 깨졌거나 원금 상한
+            # (config CAPITAL_KRW, daily_run 실행 경로 가드와
+            # 같은 값)을 넘으면 경고 배수 경로로 우회하지 않고
+            # 취소한다. capital=1e308·pct=100이면 곱셈이 inf가
+            # 돼 int 변환에서 전체 계획이 크래시한다(재검수 L1).
+            # capital_krw=None(인자 미전달)만 기존대로 경고 배수
+            # 경로를 탄다.
+            if today_target_pct is not None \
+                    and capital_krw is not None \
+                    and (capital is None or capital <= 0
+                         or capital > CAPITAL_KRW):
+                seen.add(code)
+                continue  # 아래에서 취소로 기록
+            if today_target_pct is not None \
+                    and capital is not None and capital > 0:
+                today_target_raw = capital * today_target_pct / 100
+                if not math.isfinite(today_target_raw):
+                    seen.add(code)
+                    continue  # 아래에서 취소로 기록
+                today_target = int(today_target_raw)
                 planned = min(remaining, max(0, today_target - already))
                 limit_reason = (f"오늘 목표 {today_target:,}원"
                                 f"(목표 비중 {today_target_pct}%, "
@@ -338,13 +617,15 @@ def build_plan(decision_records: list[dict], plan_date: str,
                 planned = int(remaining / multiplier)
                 limit_reason = f"오늘 공시 경고 {warning}단계 배수 {multiplier}"
             if planned <= 0:
+                seen.add(code)
                 continue  # 아래에서 취소로 기록
+            seen.add(code)
             items.append({
                 "stock_code": code,
                 "corp_name": r.get("corp_name"),
                 "band": r.get("band"),
-                "weight_pct": r.get("weight_pct"),
-                "target_amount_krw": int(staged["target_amount_krw"]),
+                "weight_pct": _finite_float(r.get("weight_pct")),
+                "target_amount_krw": staged_target,
                 "planned_amount_krw": planned,
                 "staged_limit_reason": limit_reason,
                 "staged_cancelled_krw": remaining - planned,
@@ -356,17 +637,23 @@ def build_plan(decision_records: list[dict], plan_date: str,
                 "status": "pending",
             })
             continue
-        if not eligible or r.get("held"):
+        # 1차도 실제 보유 종목을 다시 사지 않는다. held 필드만
+        # 보면 held_codes에만 있는 보유 종목이 신규로 재진입한다
+        # (검수 H1).
+        if r.get("held") is True or code in held_row_codes \
+                or (held_set is not None and code in held_set):
+            seen.add(code)
             continue
-        target = int(r.get("order_amount_krw") or 0)
-        if target <= 0:
-            continue
+        target = _money_int(r.get("order_amount_krw"))
+        if target is None or target <= 0:
+            continue  # 깨진 금액 행은 정상 행을 막지 않는다(L2)
+        seen.add(code)
         planned = (target + 1) // 2  # 첫날 목표의 절반(올림)
         items.append({
             "stock_code": code,
             "corp_name": r.get("corp_name"),
             "band": r.get("band"),
-            "weight_pct": r.get("weight_pct"),
+            "weight_pct": _finite_float(r.get("weight_pct")),
             "target_amount_krw": target,
             "planned_amount_krw": planned,
             "remaining_after_krw": target - planned,
@@ -378,6 +665,13 @@ def build_plan(decision_records: list[dict], plan_date: str,
         })
 
     if allocatable_cash_krw is not None:
+        # 배분 현금이 깨진 값(NaN/inf/음수/bool)이면 현금 상한이
+        # 없는 것으로 읽지 않고 0으로 본다. 음수를 그대로 쓰면
+        # 축소분이 음수가 돼 remaining_after가 원래 나머지보다
+        # 부풀어 다음 날 초과 매수가 된다.
+        cash_cap = _money_int(allocatable_cash_krw)
+        allocatable_cash_krw = max(0, cash_cap) \
+            if cash_cap is not None else 0
         # 계획 총액이 배분 현금을 넘으면 비례 축소한다. 축소분은
         # remaining_after로 넘겨 다음 날 재심사에서 다시 판단한다.
         total_planned = sum(i["planned_amount_krw"] for i in items)
@@ -398,12 +692,17 @@ def build_plan(decision_records: list[dict], plan_date: str,
                      or i.get("status") == "cash_deferred"]
 
     planned_codes = {i["stock_code"] for i in items}
-    cancelled = [{"stock_code": code,
-                  "remaining_amount_krw": int(s["remaining_amount_krw"]),
-                  "reason": "다음 날 재심사 미통과로 나머지 취소"}
-                 for code, s in sorted(staged_state.items())
-                 if s.get("remaining_amount_krw", 0) > 0
-                 and code not in planned_codes]
+    cancelled = []
+    for code in sorted(c for c in staged_state if isinstance(c, str)):
+        s = staged_state[code]
+        remaining = _money_int(s.get("remaining_amount_krw")) \
+            if isinstance(s, dict) else None
+        if remaining is not None and remaining > 0 \
+                and code not in planned_codes:
+            cancelled.append({
+                "stock_code": code,
+                "remaining_amount_krw": remaining,
+                "reason": "다음 날 재심사 미통과로 나머지 취소"})
 
     plan = {
         "record_type": "execution_plan",
@@ -427,28 +726,57 @@ def plan_path(log_dir: str, plan_date: str) -> str:
 
 
 def save_plan(log_dir: str, plan: dict) -> str:
+    # plan_date가 경로 조각이면 계획 파일이 log_dir 밖으로
+    # 나가 독자가 못 본다. 날짜 형식을 먼저 고정한다.
+    plan_date = plan.get("plan_date") if isinstance(plan, dict) else None
+    if _valid_date_str(plan_date) != plan_date or plan_date is None:
+        raise ValueError(f"plan_date 형식이 아닙니다: {plan_date!r}")
     os.makedirs(log_dir, exist_ok=True)
-    path = plan_path(log_dir, plan["plan_date"])
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(plan, f, ensure_ascii=False, indent=1)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)  # 중단돼도 반쪽 파일이 남지 않는다
+    path = plan_path(log_dir, plan_date)
+    # 예측 가능한 tmp 이름은 심볼릭 링크 선점으로 임의 파일을
+    # 덮을 수 있다(write-ahead 감사 탐침). 고유 이름+O_EXCL로
+    # 새로 만든 정규 파일에만 쓴다.
+    tmp = f"{path}.tmp-{os.getpid()}-{uuid.uuid4().hex}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                 | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(sanitize_nonfinite(plan), f,
+                      ensure_ascii=False, indent=1,
+                      allow_nan=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)  # 중단돼도 반쪽 파일이 남지 않는다
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    if os.name != "nt":
+        dir_fd = os.open(log_dir, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
     return path
 
 
 def load_plan(log_dir: str | None, plan_date: str) -> dict | None:
-    if not log_dir:
+    # 날짜 형식이 깨졌으면 경로 조각으로 log_dir 밖을 읽지 않는다.
+    # dict가 아닌 JSON은 그대로 반환한다: 호출부(daily/intraday)가
+    # "계획 파일은 있는데 깨졌다"와 "계획 없음"을 구분한다.
+    if not log_dir or _valid_date_str(plan_date) != plan_date:
         return None
     path = plan_path(log_dir, plan_date)
     if not os.path.exists(path):
         return None
     try:
         with open(path, encoding="utf-8") as f:
-            return json.load(f)
+            plan = json.load(f)
     except (OSError, ValueError):
         return None
+    return plan
 
 
 class PlanLockUnavailable(RuntimeError):
@@ -475,7 +803,11 @@ def _file_lock(path: str, timeout: float = 0.0):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     fd = os.open(path, os.O_CREAT | os.O_RDWR
                  | getattr(os, "O_NOFOLLOW", 0), 0o644)
-    deadline = _time.monotonic() + max(0.0, timeout)
+    # NaN/inf 타임아웃은 마감 비교가 깨져 무한 대기가 된다.
+    # 깨진 값은 한 번만 시도하는 0으로 본다(fail-closed).
+    timeout_f = _finite_float(timeout)
+    deadline = _time.monotonic() + max(
+        0.0, timeout_f if timeout_f is not None else 0.0)
     try:
         while True:
             try:
@@ -529,13 +861,16 @@ def _memory_plan_lock_path(plan: dict) -> str:
     공유 파일 상태가 없어 순차 실행의 낡은 사본까지는 막지
     못하므로, 실제 주문 경로는 반드시 log_dir를 넘겨야 한다.
     """
+    raw_items = plan.get("items")
     key = json.dumps(
-        {"plan_date": plan.get("plan_date"),
-         "checksum": plan.get("checksum"),
-         "items": [{k: i.get(k) for k in (
-             "stock_code", "planned_amount_krw", "tranche")}
-             for i in plan.get("items") or []]},
-        ensure_ascii=False, sort_keys=True)
+        {"plan_date": str(plan.get("plan_date")),
+         "checksum": str(plan.get("checksum")),
+         "items": [{k: (i.get(k) if isinstance(i, dict) else None)
+                    for k in ("stock_code", "planned_amount_krw",
+                              "tranche")}
+                   for i in raw_items] if isinstance(raw_items, list)
+         else []},
+        ensure_ascii=False, sort_keys=True, default=str)
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
     return os.path.join(tempfile.gettempdir(),
                         f"opendart-plan-{digest}.lock")
@@ -550,7 +885,8 @@ def load_staged_state(log_dir: str | None, before_date: str) -> dict:
     않는다. 2차 실행이나 취소 기록이 있으면 상태가 지워진다.
     """
     state: dict[str, dict] = {}
-    if not log_dir or not os.path.isdir(log_dir):
+    if not log_dir or not os.path.isdir(log_dir) \
+            or _valid_date_str(before_date) != before_date:
         return state
     for name in sorted(os.listdir(log_dir)):
         if not (name.startswith("plan-") and name.endswith(".json")):
@@ -565,6 +901,9 @@ def load_staged_state(log_dir: str | None, before_date: str) -> dict:
             # 나머지를 살려 두면 2차를 다시 사게 되므로 버린다(fail-closed).
             state.clear()
             continue
+        if not isinstance(plan, dict):
+            state.clear()  # dict 아닌 계획은 읽지 못한 것과 같다
+            continue
         if str(plan.get("plan_date") or "") >= before_date:
             continue
         if not verify_plan(plan):
@@ -573,21 +912,54 @@ def load_staged_state(log_dir: str | None, before_date: str) -> dict:
             # (필드 수정·체크섬 필드 변경 배포 후 2차 재매수 방지).
             state.clear()
             continue
-        if not after_account_epoch(plan.get("created_at"),
-                                   plan.get("plan_date")):
+        epoch_state = _plan_epoch_state(plan)
+        if epoch_state is False:
             continue  # 초기화 전 옛 계좌 계획은 나머지를 만들지 않는다
-        for c in plan.get("cancelled_staged") or []:
-            state.pop(c.get("stock_code"), None)
-        for item in plan.get("items") or []:
+        if epoch_state is None:
+            # 초기화 이후인지 증명할 수 없는 계획(v2 created_at
+            # 손상, 전이 상한을 넘긴 v1 등) 안의 소비·취소 기록을
+            # 믿을 수 없어 이전 나머지도 버린다(fail-closed).
+            state.clear()
+            continue
+        # 구조가 깨진 계획(비-list/비-dict 행, 읽을 수 없는 금액,
+        # 차수 bool 등)은 그 안의 소비·취소 기록을 믿을 수 없어
+        # 이전 나머지도 버린다. v1 체크섬은 remaining_after 등을
+        # 덮지 않으므로 체크섬 통과만으로 필드 형식이 보장되지 않는다.
+        items = plan.get("items")
+        cancelled = plan.get("cancelled_staged")
+        if (items is not None and not isinstance(items, list)) \
+                or (cancelled is not None
+                    and not isinstance(cancelled, list)):
+            state.clear()
+            continue
+        broken = False
+        for c in cancelled or []:
+            if not isinstance(c, dict) \
+                    or not isinstance(c.get("stock_code"), str):
+                broken = True
+                break
+            state.pop(c["stock_code"], None)
+        if broken:
+            state.clear()
+            continue
+        for item in items or []:
+            if not isinstance(item, dict):
+                broken = True
+                break
             code = item.get("stock_code")
             status = item.get("status")
             tranche = item.get("tranche")
-            carry = int(item.get("remaining_after_krw") or 0)
+            carry = _money_int(item.get("remaining_after_krw", 0))
+            if not isinstance(code, str) or not code \
+                    or type(tranche) is not int or tranche not in (1, 2) \
+                    or carry is None or carry < 0:
+                broken = True
+                break
             if tranche == 1:
                 # 1차는 접수돼야만 나머지가 생긴다(미실행 1차는 다음 날 새 판단).
                 if status not in ("accepted", "executed") or carry <= 0:
                     continue
-            elif tranche == 2:
+            else:
                 # 2차가 계획된 날 1차 나머지는 소비된다. planned 몫은 결과
                 # (접수/건너뜀/만료/ordering)와 무관하게 되살리지 않는다:
                 # 건너뜀은 취소, ordering은 체결 미상이라 재계획하면 중복 주문.
@@ -595,31 +967,62 @@ def load_staged_state(log_dir: str | None, before_date: str) -> dict:
                 if carry <= 0:
                     state.pop(code, None)
                     continue
-            else:
-                continue
+            target = _money_int(item.get("target_amount_krw"))
+            staged_cancelled = _money_int(
+                item.get("staged_cancelled_krw", 0))
+            if target is None or staged_cancelled is None \
+                    or staged_cancelled < 0 \
+                    or target - staged_cancelled <= 0 \
+                    or carry > target - staged_cancelled:
+                # 나머지가 목표를 넘으면 다음 날 초과 매수가 된다.
+                broken = True
+                break
             state[code] = {
                 # 2차에서 경고 제한으로 취소된 몫은 목표에서 뺀다. 그래야
                 # 다음 날 build_plan의 already(목표-나머지)가 실제 매수액이다.
-                "target_amount_krw": int(item["target_amount_krw"])
-                - int(item.get("staged_cancelled_krw") or 0),
+                "target_amount_krw": target - staged_cancelled,
                 "remaining_amount_krw": carry,
                 "first_date": item.get("first_date")
                               or plan.get("plan_date"),
             }
+        if broken:
+            state.clear()
     return state
+
+def _to_kst_time(value: time) -> time:
+    """시간대가 붙은 시각을 KST 벽시계로 바꾼다. naive는 그대로."""
+    offset = value.utcoffset() if value.tzinfo is not None else None
+    if offset is None:
+        return value.replace(tzinfo=None)
+    minutes = (value.hour * 60 + value.minute
+               - int(offset.total_seconds() // 60) + 9 * 60) % (24 * 60)
+    return time(minutes // 60, minutes % 60, value.second,
+                value.microsecond)
 
 
 def _parse_time(value) -> time:
-    if isinstance(value, time):
-        return value
+    """실행 판정 시각(KST 벽시계). 시간대 붙은 입력은 KST로 변환.
+
+    naive 입력은 KST로 본다(호출부 규약). UTC 10:00을 그대로
+    10:00으로 읽으면 19시 KST에 실행 창이 열린 것으로 판정한다.
+    읽을 수 없는 값은 ValueError(호출부가 매수를 막는다).
+    """
     if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(KST).time()
         return value.time()
+    if isinstance(value, time):
+        return _to_kst_time(value)
     text = str(value).strip()
     for fmt in ("%H:%M:%S", "%H:%M"):
         try:
             return datetime.strptime(text, fmt).time()
         except ValueError:
             continue
+    try:
+        return _to_kst_time(time.fromisoformat(text))
+    except ValueError:
+        pass
     raise ValueError(f"시각 형식이 아닙니다: {value!r}")
 
 
@@ -644,6 +1047,9 @@ def evaluate_item(item: dict, now, quote: dict | None = None,
     대기하고, 강제 실행 시각 이후에도 미확인이면 건너뛴다.
     """
     now_t = _parse_time(now)
+    if not isinstance(item, dict):
+        return {"action": "SKIP", "reason_code": "item_broken",
+                "reasons": ["계획 항목이 dict가 아니라 건너뜀"]}
     if item.get("status") != "pending":
         return {"action": "SKIP", "reason_code": "already_done",
                 "reasons": [f"이미 처리된 계획(status={item.get('status')})"]}
@@ -693,16 +1099,21 @@ def evaluate_item(item: dict, now, quote: dict | None = None,
     gated = (down is None or up is None
              or change <= down or change >= up)
     if gated:
+        # 사유 문구는 검증된 임계값으로 쓴다. 원본이 문자열/None이면
+        # 서식 지정이 크래시해 차단 판정 자체가 사라진다.
+        gate_text = (f"{down if down is not None else '?'}%/"
+                     f"{up:+}%" if up is not None else
+                     f"{down if down is not None else '?'}%/?%")
         if now_t >= FORCE_AT:
             return {"action": "SKIP",
                     "reason_code": "safety_gate_at_force",
                     "reasons": [f"당일 등락 {change:+.2f}%가 안전 게이트"
-                                f"({down_pct}%/{up_pct:+}%)"
+                                f"({gate_text})"
                                 "에 걸려 강제 실행에서도 건너뜀"
                                 "(강제 실행이 게이트를 풀지 못함)"]}
         return {"action": "WAIT", "reason_code": "safety_gate_wait",
                 "reasons": [f"당일 등락 {change:+.2f}%가 안전 게이트"
-                            f"({down_pct}%/{up_pct:+}%)"
+                            f"({gate_text})"
                             "에 걸려 대기"]}
     if now_t >= FORCE_AT:
         return {"action": "EXECUTE", "reason_code": "forced_execution",
@@ -723,7 +1134,8 @@ def gate_shadow_verdicts(item: dict, now, quote: dict | None = None,
     gated는 등락률이 그 조합 임계값을 넘었는지 여부로,
     등락률을 모르면 None이다.
     """
-    probe = dict(item, status="pending")
+    probe = dict(item, status="pending") if isinstance(item, dict) \
+        else {"status": "pending"}
     _price, change = _quote_fields(quote)
     combos = []
     for down in GATE_SHADOW_DOWN_PCTS:
@@ -745,13 +1157,48 @@ def gate_shadow_verdicts(item: dict, now, quote: dict | None = None,
     return {"version": GATE_SHADOW_VERSION, "combos": combos}
 
 
-def _parse_ts(value):
-    """ISO 시각을 시간대 포함 datetime으로. 못 읽으면 가장 이른 값."""
-    try:
-        dt = datetime.fromisoformat(str(value))
-    except (TypeError, ValueError):
-        return datetime.min.replace(tzinfo=timezone.utc)
-    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+_EPOCH_DT = datetime.fromisoformat(ACCOUNT_EPOCH)
+_EPOCH_TZ = _EPOCH_DT.tzinfo
+
+
+def _parse_ts_or_none(value):
+    """ISO 시각을 시간대 포함 datetime으로. 못 읽으면 None.
+
+    naive 시각은 계정 기준과 같은 KST로 본다. UTC로 보면 손으로
+    쓴 대조 기록이 9시간 늦게 읽혀 주문 전 대조가 주문 뒤 대조로
+    둔갑한다(클로드 재검수). 못 읽는 시각을 가장 이른 값으로
+    바꾸면 깨진 불명 매수가 과거 대조로 해제되고(재검수 H1),
+    가장 늦은 값으로 바꾸면 깨진 대조가 해제 증거가 되므로,
+    읽을 수 없음 자체를 None으로 남겨 양쪽 다 fail-closed로
+    처리한다.
+    """
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            dt = datetime.fromisoformat(value.strip())
+        except ValueError:
+            return None
+    else:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=_EPOCH_TZ)
+
+
+# 주문이 이미 나갔음을 보여 주는 계획 항목 필드. status가
+# pending인데 이 증거가 있으면 accepted/ordering에서 상태만
+# 되돌린 것으로 보고 재주문하지 않는다(재검수 H2). status는
+# 체크섬 밖이라 상태만 되돌리면 체크섬이 유지된 채 두 번
+# 주문하게 된다.
+_ORDER_EVIDENCE_FIELDS = (
+    "accepted_at", "accepted_qty", "ord_no",
+    "ordering_at", "ordering_qty",
+)
+
+
+def _order_evidence_fields(item: dict) -> list[str]:
+    return [f for f in _ORDER_EVIDENCE_FIELDS
+            if item.get(f) is not None and item.get(f) != ""
+            and item.get(f) is not False]
 
 
 def load_unresolved_buy_codes(log_dir: str | None) -> set[str]:
@@ -786,7 +1233,7 @@ def load_unresolved_buy_codes(log_dir: str | None) -> set[str]:
                 lines = f.readlines()
         except FileNotFoundError:
             continue
-        except OSError:
+        except (OSError, UnicodeError):
             codes.add("__log_unreadable__")
             continue
         for idx, line in enumerate(lines):
@@ -800,18 +1247,49 @@ def load_unresolved_buy_codes(log_dir: str | None) -> set[str]:
             if not isinstance(r, dict):
                 codes.add("__log_unreadable__")
                 continue
-            if after_account_epoch(r.get("run_at"), r.get("date")):
-                records.append((str(r.get("date") or ""),
-                                str(r.get("run_at") or ""), name, idx, r))
-    for _d, _t, _n, _i, r in sorted(records):
+            ts = _parse_ts_or_none(r.get("run_at"))
+            if ts is not None:
+                if ts >= _EPOCH_DT:
+                    records.append((name, idx, ts, r))
+            else:
+                # 시각을 못 읽는 기록은 날짜가 초기화보다 확실히
+                # 이전일 때만 옛 기록으로 버린다. 초기화 당일이거나
+                # 날짜까지 깨졌으면 초기화 이후 기록일 수 있어
+                # 버리지 않는다(깨진 불명 매수가 사라지면 현금
+                # 재사용이 열린다).
+                rec_date = _valid_date_str(r.get("date"))
+                if rec_date is None or rec_date >= ACCOUNT_EPOCH[:10]:
+                    records.append((name, idx, None, r))
+    # 깨진 시각 기록은 해제 증거로도, 해제 대상 판정으로도 쓰지
+    # 않는다(재검수 H1·클로드 정렬 지적의 확정 방향):
+    # - 시각을 못 읽는 대조 기록은 날짜가 뒤여도 해제하지 못한다.
+    #   수동으로 run_at을 바로잡은 대조 기록이 필요하다.
+    # - 시각을 못 읽는 불명 매수는 어떤 대조로도 해제되지 않고
+    #   수동 확인 전까지 보류로 남는다.
+    # 정상 시각 기록끼리는 기존 동작(시각 순서대로 뒤 대조만
+    # 해제)을 유지한다. 문자열 정렬은 오프셋이 섞인 기록의
+    # 순서를 뒤집으므로 파싱한 시각으로 정렬한다.
+    broken_unresolved: set[str] = set()
+    for _n, _i, ts, r in sorted(
+            records,
+            key=lambda x: (x[2] is None, x[2] or _EPOCH_DT,
+                           x[0], x[1])):
         code = r.get("stock_code")
-        if not code:
+        is_resolution = is_reconciliation_resolution(r) \
+            and r.get("order_side") == "buy"
+        if not isinstance(code, str) or not code:
+            # 종목코드를 읽을 수 없는 불명 매수/대조 기록은 어느
+            # 종목의 현금인지 알 수 없어 손상 로그와 같이 중단한다.
+            if is_resolution or needs_reconciliation(r, "buy"):
+                codes.add("__log_unreadable__")
             continue
-        if is_reconciliation_resolution(r) \
-                and r.get("order_side") == "buy":
-            codes.discard(code)
+        if is_resolution:
+            if ts is not None and code not in broken_unresolved:
+                codes.discard(code)
         elif needs_reconciliation(r, "buy"):
             codes.add(code)
+            if ts is None:
+                broken_unresolved.add(code)
     # 로그 기록 전에 죽으면 불명 매수는 계획 파일 ordering으로만
     # 남는다. ordering 항목도 대조 전 불명으로 세어 재실행·익일
     # 현금 재사용을 막는다(재검수 H1/H5). 해제는 위와 같은
@@ -819,12 +1297,13 @@ def load_unresolved_buy_codes(log_dir: str | None) -> set[str]:
     # 않으므로 해제된 종목은 codes에서 이미 빠진 뒤 다시 넣지
     # 않도록 해제 집합을 따로 본다.
     resolved_at = {}
-    for _d, _t, _n, _i, r in records:
-        if is_reconciliation_resolution(r) \
+    for _n, _i, ts, r in records:
+        code = r.get("stock_code")
+        if ts is not None and isinstance(code, str) and code \
+                and is_reconciliation_resolution(r) \
                 and r.get("order_side") == "buy":
-            resolved_at[r.get("stock_code")] = max(
-                resolved_at.get(r.get("stock_code"), ""),
-                str(r.get("run_at") or ""))
+            if code not in resolved_at or ts > resolved_at[code]:
+                resolved_at[code] = ts
     for name in names:
         if not (name.startswith("plan-") and name.endswith(".json")):
             continue
@@ -837,15 +1316,97 @@ def load_unresolved_buy_codes(log_dir: str | None) -> set[str]:
         if not isinstance(plan, dict):
             codes.add("__plan_unreadable__")
             continue
-        if not after_account_epoch(plan.get("created_at"), None):
+        # v1 체크섬 계획만 plan_date로 판정한다(created_at 변조로
+        # 초기화 전 계획이 되살아나는 경로 차단). 체크섬이 없거나
+        # 깨진 계획도 ordering 증거는 버리지 않으므로 기존대로
+        # created_at으로 판정한다.
+        if _checksum_kind(plan) == "v1":
+            epoch_state = _plan_epoch_state(plan)
+            if epoch_state is False:
+                continue  # 확실히 초기화 전 v1 계획
+        else:
+            epoch_state = True if after_account_epoch(
+                plan.get("created_at"), None) else None
+        if epoch_state is None:
+            # created_at이 깨진 최근 계획은 초기화 전으로 단정할
+            # 수 없다. ordering 증거를 버리지 않게 halt한다
+            # (챗지피티 최종 재검수 H1). 파일명 날짜가 초기화
+            # 날짜보다 확실히 이전일 때만 옛 계획으로 건너뛴다.
+            file_date = name[5:13]
+            if file_date.isdigit() and file_date >= \
+                    ACCOUNT_EPOCH[:10].replace("-", ""):
+                codes.add("__plan_unreadable__")
             continue
-        for item in plan.get("items") or []:
-            if isinstance(item, dict) and item.get("status") == "ordering":
+        plan_items = plan.get("items")
+        if not isinstance(plan_items, list):
+            # items가 없거나 None인 계획은 손상이다. ordering
+            # 증거가 숨어 있을 수 있어 중단한다(검수 H5).
+            codes.add("__plan_unreadable__")
+            continue
+        for item in plan_items:
+            if not isinstance(item, dict):
+                codes.add("__plan_unreadable__")
+                continue
+            status = item.get("status")
+            if not isinstance(status, str) \
+                    or status not in _KNOWN_PLAN_ITEM_STATUSES:
+                # "orderin" 같은 알 수 없는 상태는 ordering의
+                # 손상일 수 있어 불명 매수 중단 쪽으로 본다(검수
+                # H5). list/dict status는 집합 조회가 TypeError로
+                # 전체를 크래시시키므로 문자열인지 먼저 본다
+                # (재검수 M1). status는 체크섬에 넣지 않는다:
+                # 실행 중 상태 전이마다 체크섬이 바뀌고 기존 계획
+                # 파일 호환이 깨지는 설계 변경이라 최소 방어만 한다.
+                codes.add("__plan_unreadable__")
+                continue
+            if status == "pending" and _order_evidence_fields(item):
+                # accepted/ordering 증거가 남은 pending은 상태만
+                # 되돌린 것으로 보고 대조 보류에 넣는다(재검수
+                # H2). 대조 기록만으로는 풀리지 않고, 사람이
+                # 실제 상태를 확인해 status를 바로잡아야 한다.
                 code = item.get("stock_code")
-                if code and _parse_ts(resolved_at.get(code)) < _parse_ts(
-                        plan.get("created_at")):
+                if isinstance(code, str) and code:
+                    codes.add(code)
+                else:
+                    codes.add("__plan_unreadable__")
+                continue
+            if status == "ordering":
+                code = item.get("stock_code")
+                if not isinstance(code, str) or not code:
+                    # 어느 종목 주문인지 몰라도 현금은 쓰였을 수 있다.
+                    codes.add("__plan_unreadable__")
+                    continue
+                # 대조 해제는 그 주문 시도(ordering_at)보다 뒤의
+                # 대조만 유효하다. 계획 생성 뒤·주문 전 대조가
+                # 새 ordering 보류를 해제하면 현금 재사용이
+                # 열린다(챗지피티 검수 H1). ordering_at을 못
+                # 읽으면 깨진 시각 불명 매수와 같은 규칙으로
+                # 대조로 해제되지 않고 수동 확인 전까지 남는다.
+                ordering_ts = _parse_ts_or_none(item.get("ordering_at"))
+                resolved_ts = resolved_at.get(code)
+                if ordering_ts is None or resolved_ts is None \
+                        or resolved_ts <= ordering_ts:
                     codes.add(code)
     return codes
+
+
+def _block_reason(mapping, code, broken_reason: str):
+    """종목별 차단 사유 dict 조회. dict가 아니면 전부 차단으로 본다.
+
+    긴급 차단/공시 미확인 목록이 깨진 형식이면 어느 종목이
+    차단인지 알 수 없어 차단을 풀지 않는다(fail-closed). 키가
+    있는데 사유가 None/빈 문자열인 경우도 차단이다: 값의
+    truthiness로 판정하면 차단 목록에 오른 종목이 우회한다
+    (검수 H3).
+    """
+    if mapping is None:
+        return None
+    if not isinstance(mapping, dict):
+        return broken_reason
+    if code not in mapping:
+        return None
+    reason = mapping[code]
+    return reason if reason else broken_reason
 
 
 def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
@@ -869,9 +1430,7 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
     disclosure_unverified: {종목코드: 사유} 당일 공시를 장중 직접
     조회로 확인하지 못한 종목. 해당 계획은 실행하지 않는다.
     """
-    quotes = quotes or {}
-    urgent_blocks = urgent_blocks or {}
-    disclosure_unverified = disclosure_unverified or {}
+    quotes = quotes if isinstance(quotes, dict) else {}
     run_date = run_date or plan.get("plan_date")
     run_at = run_at or datetime.now().astimezone().isoformat(timespec="seconds")
     # 판정 시각을 따로 남긴다. run_at은 실행 시작 시각이라 시세·공시
@@ -884,25 +1443,60 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
     if execute:
         if client is None:
             raise RuntimeError("--execute에는 키움 클라이언트가 필요합니다.")
-        if not getattr(client, "mock", False):
+        # mock="false" 같은 truthy 문자열이 모의 확인을 통과하면
+        # 안 된다. 정확히 True일 때만 모의로 본다. 실제
+        # KiwoomClient는 mock=True(bool)로 고정되고 KIWOOM_MOCK이
+        # "1"이 아니면 생성 자체가 거부되므로(kiwoom_client.py),
+        # 1/"true" 거부가 실제 하루를 잃게 하지 않는다.
+        if getattr(client, "mock", False) is not True:
             raise RuntimeError("실계좌 주문은 비활성화되어 있습니다(모의투자만 허용).")
 
     # 실행 시점 현금 상한: 계획이 아침에 만들어졌어도 지금 주문가능
     # 현금을 넘는 주문은 내지 않는다. 남은 현금을 순서대로 차감한다.
-    cash_remaining = available_cash_krw
-    if execute and cash_remaining is None and client is not None \
-            and hasattr(client, "cash_detail"):
-        try:
-            # 아침 계획과 같은 현금 함수(D+2/미수불가 기준).
-            cash_remaining = allocatable_cash_from_detail(
-                client.cash_detail())
-        except Exception:
-            cash_remaining = 0  # 현금을 모르면 사지 않는다(fail-closed)
+    # 깨진 현금 값(NaN/inf/음수/bool/문자열)은 0으로 본다.
+    # float 현금을 그대로 쓰면 수량이 float가 된다.
+    cash_unknown = False
+    if available_cash_krw is None:
+        cash_remaining = None
+    else:
+        cash_int = _money_int(available_cash_krw)
+        cash_remaining = max(0, cash_int) if cash_int is not None else 0
+    if execute and cash_remaining is None:
+        cash_detail = getattr(client, "cash_detail", None) \
+            if client is not None else None
+        if callable(cash_detail):
+            try:
+                # 아침 계획과 같은 현금 함수(D+2/미수불가 기준).
+                # 반환값을 그대로 믿지 않고 정규화한다: None이면
+                # 상한 없음, float면 float 수량, 문자열이면 크래시가
+                # 된다(검수 클로드 높음).
+                cash_int = _money_int(
+                    allocatable_cash_from_detail(cash_detail()))
+                cash_remaining = max(0, cash_int) \
+                    if cash_int is not None else 0
+            except Exception:
+                cash_remaining = 0  # 현금을 모르면 사지 않는다(fail-closed)
+        else:
+            # 현금 조회 기능 자체가 없으면 무제한으로 사지 않고
+            # 보류한다(검수 M4). 실제 키움 클라이언트는
+            # cash_detail을 항상 가진다.
+            cash_unknown = True
+            cash_remaining = 0
     plan_ok = verify_plan(plan)
     date_ok = plan.get("plan_date") == run_date
     # 계정 초기화 전 계획은 같은 날짜라도 실행하지 않는다.
-    # created_at이 없으면 초기화 이후임을 증명할 수 없어 차단한다.
-    epoch_ok = after_account_epoch(plan.get("created_at"), None)
+    # 초기화 이후임을 증명할 수 없으면 차단한다(v1은 plan_date로
+    # 판정, _plan_epoch_state 참조).
+    epoch_ok = _plan_epoch_state(plan) is True
+    # 판정 시각(now)이 datetime이면 그 날짜(KST)도 실행 날짜와
+    # 같아야 한다. 시각만 보고 날짜를 버리면 내일 11시 판정으로
+    # 오늘 계획이 실행된다.
+    run_day = _valid_date_str(run_date)
+    now_day = None
+    if isinstance(now, datetime):
+        now_day = (now.astimezone(KST) if now.tzinfo is not None
+                   else now).date().isoformat()
+    now_date_ok = now_day is None or now_day == run_day
     # 불명 매수가 남아 있으면 남은 신규 매수를 중단한다(E').
     # 기준가 현금 유보는 체결가보다 작을 수 있어 중단으로 한다.
     halt_new_buys = bool(unresolved_buy_codes)
@@ -919,19 +1513,34 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
         "접수 여부 불명 매수가 대조 전이라 남은 신규 "
         "매수를 중단함(현금 재사용 방지)")
     records: list[dict] = []
-    for item in plan.get("items") or []:
-        code = item["stock_code"]
+    raw_items = plan.get("items")
+    seen_codes: set[str] = set()
+    for raw_item in raw_items if isinstance(raw_items, list) else []:
+        # 깨진 항목 하나가 나머지 항목 실행까지 죽이지 않게 격리한다.
+        item = raw_item if isinstance(raw_item, dict) else {}
+        raw_code = item.get("stock_code")
+        code = raw_code if isinstance(raw_code, str) and raw_code \
+            else None
+        duplicate = code is not None and code in seen_codes
+        if code is not None:
+            seen_codes.add(code)
+        urgent_reason = _block_reason(
+            urgent_blocks, code, "긴급 차단 목록 형식 오류로 차단")
+        disclosure_reason = _block_reason(
+            disclosure_unverified, code,
+            "공시 미확인 목록 형식 오류로 미확인 처리")
         # 기록에는 검증된 시세만 남긴다. NaN/inf/파싱 불가 값은
         # None으로 바꿔 게이트 차단 사유와 기록이 어긋나지 않고
         # JSONL에 비표준 NaN 토큰이 남지 않게 한다.
-        quote_price, quote_change = _quote_fields(quotes.get(code))
+        quote_price, quote_change = _quote_fields(
+            quotes.get(code) if code else None)
         record = {
             "record_type": "execution",
             "date": run_date,
             "run_at": run_at,
             "verdict_at": verdict_at,
             "plan_checksum": plan.get("checksum"),
-            "urgent_block_reason": urgent_blocks.get(code),
+            "urgent_block_reason": urgent_reason,
             "plan_date": plan.get("plan_date"),
             "stock_code": code,
             "corp_name": item.get("corp_name"),
@@ -951,12 +1560,29 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
             "order_status": None,
             "order_error": None,
             "ord_no": None,
-            "disclosure_unverified_reason": disclosure_unverified.get(code),
+            "disclosure_unverified_reason": disclosure_reason,
             # dry-run 관측은 그림자 표본이 아니다(관측 주기가
             # 정규 실행과 달라 진입 시점을 만들 수 있다).
             "dry_run": not execute,
         }
-        if not plan_ok:
+        # pending인데 주문 증거가 있으면 상태만 되돌린 것으로
+        # 보고 재주문하지 않는다(재검수 H2). SKIP으로 소멸시키지
+        # 않고 WAIT·수동 대조 보류로 남겨 사람이 실제 상태를
+        # 확인해 status를 바로잡을 수 있게 한다. 체크섬/날짜
+        # 검사보다 먼저 본다: 그 검사들의 SKIP이 pending을
+        # skipped로 덮으면 증거 신호가 사라진다.
+        evidence_fields = _order_evidence_fields(item) \
+            if item.get("status") == "pending" else []
+        if evidence_fields:
+            verdict = {
+                "action": "WAIT",
+                "reason_code": "pending_with_order_evidence",
+                "reasons": [
+                    "pending 항목에 주문 증거("
+                    + ", ".join(evidence_fields)
+                    + ")가 남아 있어 이미 주문이 나간 것으로 보고 "
+                    "재주문을 차단함(수동 대조 보류, fail-closed)"]}
+        elif not plan_ok:
             verdict = {"action": "SKIP", "reason_code": "plan_tampered",
                        "reasons": ["계획 체크섬 불일치로 전체 실행 거부"
                                    "(금액 수정/종목 추가 방지)"]}
@@ -967,10 +1593,18 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
             verdict = {"action": "SKIP", "reason_code": "plan_date_mismatch",
                        "reasons": [f"계획 날짜({plan.get('plan_date')})와 "
                                    f"실행 날짜({run_date})가 달라 만료"]}
+        elif not now_date_ok:
+            verdict = {"action": "SKIP", "reason_code": "now_date_mismatch",
+                       "reasons": [f"판정 날짜({now_day})와 실행 날짜"
+                                   f"({run_date})가 달라 실행 거부"]}
+        elif code is None:
+            verdict = {"action": "SKIP", "reason_code": "item_broken",
+                       "reasons": ["계획 항목 종목코드가 없어 건너뜀"
+                                   "(나머지 항목은 계속 판정)"]}
         else:
             verdict = evaluate_item(
-                item, now, quotes.get(code), urgent_blocks.get(code),
-                disclosure_unverified_reason=disclosure_unverified.get(code))
+                item, now, quotes.get(code), urgent_reason,
+                disclosure_unverified_reason=disclosure_reason)
         record.update(action=verdict["action"],
                       reason_code=verdict["reason_code"],
                       reasons=verdict["reasons"],
@@ -986,14 +1620,21 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
         # 경우는 게이트가 만든 실제 차이라 재생에서 봐야 한다
         # (조합별 종결은 gate_shadow_analysis.replay가 맡는다).
         shadow_sample = orderable_item(item.get("planned_amount_krw"),
-                                       item.get("tranche"))
-        if plan_ok and date_ok and epoch_ok and shadow_sample:
+                                       item.get("tranche")) \
+            and not evidence_fields
+        if plan_ok and date_ok and epoch_ok \
+                and now_date_ok and code is not None and shadow_sample:
             record["gate_shadow"] = gate_shadow_verdicts(
-                item, now, quotes.get(code), urgent_blocks.get(code),
-                disclosure_unverified_reason=disclosure_unverified.get(code))
+                item, now, quotes.get(code), urgent_reason,
+                disclosure_unverified_reason=disclosure_reason)
 
         if verdict["action"] == "WAIT":
-            record["order_status"] = "waiting"
+            if verdict["reason_code"] == \
+                    "pending_with_order_evidence":
+                record["order_status"] = "waiting_reconciliation"
+                record["reconciliation_required"] = True
+            else:
+                record["order_status"] = "waiting"
         elif verdict["action"] == "SKIP":
             record["order_status"] = verdict["reason_code"]
             # pending만 skipped로 바꾼다. 이미 주문이 나간 상태
@@ -1005,6 +1646,18 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
             if execute and item.get("status") == "pending":
                 item["status"] = "skipped"
                 item["skip_reason_code"] = verdict["reason_code"]
+        elif duplicate:
+            # 같은 종목 항목이 계획에 두 개면 계획 금액을 두 번
+            # 사게 된다. 첫 항목만 판정하고 나머지는 건너뛴다.
+            record["action"] = "SKIP"
+            record["reason_code"] = "duplicate_plan_item"
+            record["reasons"] = record["reasons"] + [
+                "같은 종목 계획 항목이 중복돼 건너뜀(중복 매수 방지)"]
+            record["reason"] = " / ".join(record["reasons"])
+            record["order_status"] = "duplicate_plan_item"
+            if execute:
+                item["status"] = "skipped"
+                item["skip_reason_code"] = "duplicate_plan_item"
         elif not orderable_item(item.get("planned_amount_krw"),
                                 item.get("tranche")):
             record["action"] = "SKIP"
@@ -1031,6 +1684,16 @@ def _execute_plan_locked(plan: dict, now, quotes: dict | None = None,
                 else "waiting_reconciliation")
             if not log_unreadable_halt:
                 record["reconciliation_required"] = True
+        elif cash_unknown and execute:
+            # 현금 상한을 확인할 방법이 없어 보류한다. pending을
+            # 남겨 현금 조회가 되는 다음 실행에서 재판정한다(M4).
+            record["action"] = "WAIT"
+            record["reason_code"] = "cash_unknown"
+            record["reasons"] = record["reasons"] + [
+                "주문가능 현금을 확인할 수 없어(현금 조회 기능 없음) "
+                "신규 매수를 보류함(fail-closed)"]
+            record["reason"] = " / ".join(record["reasons"])
+            record["order_status"] = "waiting"
         else:  # EXECUTE
             # EXECUTE 판정은 검증된 현재가가 있을 때만 나오므로
             # quote_price는 None이 아니다(evaluate_item과 같은 검증).
@@ -1124,12 +1787,16 @@ def _blocked_records(plan: dict, quotes: dict, run_date, run_at,
     주문하지 않고 항목 상태도 바꾸지 않는다. pending은 그대로
     남아 다음 작업이 다시 시도할 수 있다(fail-closed).
     """
-    disclosure_unverified = disclosure_unverified or {}
     records = []
-    for item in plan.get("items") or []:
-        code = item.get("stock_code")
+    raw_items = plan.get("items") if isinstance(plan, dict) else None
+    for raw_item in raw_items if isinstance(raw_items, list) else []:
+        item = raw_item if isinstance(raw_item, dict) else {}
+        raw_code = item.get("stock_code")
+        code = raw_code if isinstance(raw_code, str) and raw_code \
+            else None
         quote_price, quote_change = _quote_fields(
-            (quotes or {}).get(code))
+            quotes.get(code) if isinstance(quotes, dict) and code
+            else None)
         records.append({
             "record_type": "execution",
             "date": run_date,
@@ -1156,8 +1823,9 @@ def _blocked_records(plan: dict, quotes: dict, run_date, run_at,
             "order_status": reason_code,
             "order_error": reason,
             "ord_no": None,
-            "disclosure_unverified_reason":
-                disclosure_unverified.get(code),
+            "disclosure_unverified_reason": _block_reason(
+                disclosure_unverified, code,
+                "공시 미확인 목록 형식 오류로 미확인 처리"),
         })
     return records
 
@@ -1190,18 +1858,20 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
     없으면(테스트 등 메모리 호출) 같은 계획 내용끼리만 잠금을
     공유하고 파일 상태 재읽기는 없다.
     """
+    if not isinstance(plan, dict):
+        raise ValueError("plan은 dict여야 합니다.")
     if not execute:
         # dry-run은 호출자 객체도 바꾸지 않는다. 잠금 안 파일
         # 재조회가 plan을 교체하므로 지역 사본으로 평가한다.
         plan = copy.deepcopy(plan)
-    quotes = quotes or {}
+    quotes = quotes if isinstance(quotes, dict) else {}
     run_date = run_date or plan.get("plan_date")
     run_at = run_at or datetime.now().astimezone() \
         .isoformat(timespec="seconds")
     if execute:
         if client is None:
             raise RuntimeError("--execute에는 키움 클라이언트가 필요합니다.")
-        if not getattr(client, "mock", False):
+        if getattr(client, "mock", False) is not True:
             raise RuntimeError(
                 "실계좌 주문은 비활성화되어 있습니다(모의투자만 허용).")
 
@@ -1225,11 +1895,18 @@ def execute_plan(plan: dict, now, quotes: dict | None = None,
                 "다른 작업이 같은 계획을 실행 중이라 주문하지 않음"
                 f"(fail-closed): {e}", disclosure_unverified)
 
+    lock_date = plan.get("plan_date") or run_date
+    if _valid_date_str(lock_date) != lock_date:
+        # 날짜가 경로 조각이면 잠금 파일이 log_dir 밖으로 나간다.
+        return _blocked_records(
+            plan, quotes, run_date, run_at, "plan_file_unavailable",
+            "계획 날짜 형식이 깨져 계획 파일을 열지 않음"
+            "(fail-closed)", disclosure_unverified)
     try:
-        with plan_file_lock(log_dir, plan.get("plan_date") or run_date):
+        with plan_file_lock(log_dir, lock_date):
             fresh = load_plan(log_dir, plan.get("plan_date")) \
                 if plan.get("plan_date") else None
-            if fresh is None:
+            if not isinstance(fresh, dict):
                 return _blocked_records(
                     plan, quotes, run_date, run_at,
                     "plan_file_unavailable",

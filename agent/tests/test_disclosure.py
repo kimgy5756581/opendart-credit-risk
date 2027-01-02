@@ -35,7 +35,8 @@ class WarningLevelTest(unittest.TestCase):
         self.assertEqual(warning_level([ev("admin_issue", 2, 5)], TODAY), 1)
 
     def test_two_severity2_is_2(self):
-        events = [ev("admin_issue", 2, 5), ev("substantive_review", 2, 40)]
+        events = [ev("admin_issue", 2, 5),
+                  ev("substantive_review", 2, 40, rcept="20261120000002")]
         self.assertEqual(warning_level(events, TODAY), 2)
 
     def test_recent_halt_is_1_old_halt_is_0(self):

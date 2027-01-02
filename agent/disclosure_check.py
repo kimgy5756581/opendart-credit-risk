@@ -54,10 +54,10 @@ import re
 import sys
 import urllib.parse
 import urllib.request
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from guardrail import DEFAULT_SUPABASE_URL, _get  # noqa: E402
+from guardrail import DEFAULT_SUPABASE_URL, _get, kst_today  # noqa: E402
 from risk_budget import normalize_warning  # noqa: E402
 
 EVENT_TYPE_KO = {
@@ -84,6 +84,65 @@ HALT_WINDOW_DAYS = 30
 # log_dir 아래 같은 이름 파일을 읽는다.
 DEFAULT_LLM_WARNINGS_PATH = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "logs", "llm_warnings.json")
+
+
+def _coerce_today(today=None) -> date:
+    """today 정규화: 없으면 KST 오늘, datetime이면 날짜 부분만.
+
+    date.today()는 실행 환경 시간대(UTC 러너 등)에 따라 하루 전이
+    돼 경고 파일 날짜 대조와 당일 공시 조회 창이 어긋난다.
+    """
+    if today is None:
+        return kst_today()
+    if isinstance(today, datetime):
+        return today.date()
+    if isinstance(today, date):
+        return today
+    raise TypeError(f"today는 date여야 합니다: {type(today).__name__}")
+
+
+def _severity(value) -> int | None:
+    """severity 엄격 해석: 정수 0~3 또는 숫자 문자열만. 그 외 None.
+
+    bool(True=1)·float(NaN 크래시)·"2.0"·범위 밖 99를 그대로
+    int()로 바꾸면 크래시하거나 없는 심각도가 생긴다.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 <= value <= 3 else None
+    if isinstance(value, str) and value.strip() in ("0", "1", "2", "3"):
+        return int(value.strip())
+    return None
+
+
+def _dedupe_events(events) -> list[dict]:
+    """같은 접수번호 이벤트는 한 번만(심각도 높은 쪽 유지).
+
+    접수번호 없는 행은 서로 다른 공시일 수 있어 그대로 둔다.
+    """
+    out: list[dict] = []
+    index: dict[str, int] = {}
+    broken_rows = 0
+    for ev in events or []:
+        if not isinstance(ev, dict):
+            broken_rows += 1
+            continue
+        rcept = str(ev.get("rcept_no")).strip() if ev.get("rcept_no") else ""
+        if not rcept:
+            out.append(ev)
+            continue
+        if rcept in index:
+            prev = out[index[rcept]]
+            def _score(e):
+                sev = _severity(e.get("severity"))
+                return sev if sev is not None else -1
+            if _score(ev) > _score(prev):
+                out[index[rcept]] = ev
+            continue
+        index[rcept] = len(out)
+        out.append(ev)
+    return out
 
 
 def dart_url(rcept_no: str) -> str:
@@ -156,13 +215,25 @@ def classify_disclosure_rows(rows: list[dict],
     raw_count로만 세고 이벤트로 만들지 않는다.
     """
     events = []
-    for row in rows or []:
+    if not isinstance(rows, (list, tuple)):
+        return events
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        row_stock = str(row.get("stock_code") or "").strip()
+        if stock_code and row_stock and row_stock != str(stock_code):
+            continue  # 다른 종목 공시를 이 종목으로 귀속하지 않는다
         classified = classify_report_name(row.get("report_nm"))
         if classified is None:
             continue
-        raw_dt = str(row.get("rcept_dt") or "")
+        raw_dt = str(row.get("rcept_dt") or "").strip()
         if len(raw_dt) == 8 and raw_dt.isdigit():
-            event_dt = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:]}"
+            candidate = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:]}"
+            try:
+                date.fromisoformat(candidate)
+                event_dt = candidate
+            except ValueError:
+                event_dt = raw_dt  # 깨진 날짜는 그대로 남겨 경고에서 격리
         else:
             event_dt = raw_dt[:10]
         rcept_no = str(row["rcept_no"]) if row.get("rcept_no") else None
@@ -193,8 +264,24 @@ def fetch_corp_code_map(stock_codes: list[str]) -> dict[str, str]:
     path = ("companies?select=corp_code,stock_code"
             f"&stock_code=in.({urllib.parse.quote(codes, safe=',\"')})")
     rows = _get(path, base_url, anon_key)
-    return {r["stock_code"]: r["corp_code"] for r in rows
-            if r.get("stock_code") and r.get("corp_code")}
+    if not isinstance(rows, list):
+        raise RuntimeError("companies 조회 응답이 목록이 아닙니다.")
+    mapping: dict[str, str] = {}
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        stock, corp = r.get("stock_code"), r.get("corp_code")
+        if not stock or not corp:
+            continue
+        stock, corp = str(stock), str(corp)
+        if stock in mapping and mapping[stock] != corp:
+            # 상충 종목만 빼서 그 종목만 미확인이 되게 한다. 예외를
+            # 올리면 정상 종목까지 전부 미확인으로 매수가 막힌다.
+            mapping[stock] = None
+            continue
+        if stock not in mapping:
+            mapping[stock] = corp
+    return {k: v for k, v in mapping.items() if v}
 
 
 def _sanitize_error(error: Exception, api_key: str | None = None) -> str:
@@ -214,7 +301,7 @@ def fetch_today_disclosure_rows(corp_code: str, today: date | None = None,
     들어가므로 네트워크 예외는 종류만 남기고 문자열을 그대로
     올리지 않는다. status 013(조회된 데이터 없음)은 빈 목록이다.
     """
-    today = today or date.today()
+    today = _coerce_today(today)
     key = api_key if api_key is not None else os.environ.get("DART_API_KEY")
     if not key:
         raise RuntimeError("DART_API_KEY 환경변수가 없습니다.")
@@ -222,6 +309,7 @@ def fetch_today_disclosure_rows(corp_code: str, today: date | None = None,
         opener = urllib.request.build_opener(urllib.request.ProxyHandler())
     rows: list[dict] = []
     page = 1
+    expected_total = None
     while True:
         query = urllib.parse.urlencode({
             "crtfc_key": key,
@@ -241,22 +329,73 @@ def fetch_today_disclosure_rows(corp_code: str, today: date | None = None,
             raise RuntimeError(
                 f"OpenDART list.json 조회 실패(corp_code={corp_code}): "
                 f"{type(e).__name__}") from None
+        if not isinstance(data, dict):
+            raise RuntimeError(
+                "OpenDART list.json 응답이 객체가 아닙니다"
+                f"(corp_code={corp_code}).")
         status = str(data.get("status") or "")
         if status == "013":  # 조회된 데이터가 없습니다
+            raw_count = data.get("total_count")
+            count_ok = raw_count is None or (
+                (isinstance(raw_count, int)
+                 and not isinstance(raw_count, bool)
+                 and raw_count == 0)
+                or (isinstance(raw_count, str)
+                    and raw_count.strip() == "0"))
+            if data.get("list") not in (None, []) or not count_ok:
+                raise RuntimeError(
+                    "OpenDART list.json 013인데 목록/건수가 있습니다"
+                    f"(corp_code={corp_code}).")
             break
         if status != "000":
             message = _sanitize_error(
                 RuntimeError(str(data.get("message") or "")), key)
             raise RuntimeError(
                 f"OpenDART list.json status={status} {message}".strip())
-        rows.extend(data.get("list") or [])
-        try:
-            total_page = int(data.get("total_page") or 1)
-        except (TypeError, ValueError):
-            total_page = 1
+        if "list" not in data:
+            raise RuntimeError(
+                "OpenDART list.json list 누락"
+                f"(corp_code={corp_code}).")
+        page_rows = data.get("list")
+        if not isinstance(page_rows, list):
+            raise RuntimeError(
+                "OpenDART list.json list가 행 목록이 아닙니다"
+                f"(corp_code={corp_code}).")
+        # 비-dict 행은 여기서 전체를 버리지 않고 그대로 넘긴다.
+        # 호출자(check_intraday)가 행별로 격리해 정상 행을 살린다.
+        rows.extend(page_rows)
+        raw_count = data.get("total_count")
+        if raw_count is not None:
+            if isinstance(raw_count, bool) or not (
+                    isinstance(raw_count, int)
+                    or (isinstance(raw_count, str)
+                        and raw_count.strip().isdigit())):
+                raise RuntimeError(
+                    f"OpenDART list.json total_count 해석 불가: {raw_count!r}")
+            expected_total = int(raw_count)
+        raw_total = data.get("total_page")
+        if isinstance(raw_total, bool) or raw_total is None:
+            raise RuntimeError(
+                "OpenDART list.json total_page 없음"
+                f"(corp_code={corp_code}).")
+        elif isinstance(raw_total, int):
+            total_page = raw_total
+        elif isinstance(raw_total, str) and raw_total.strip().isdigit():
+            total_page = int(raw_total.strip())
+        else:
+            # "2.0" 같은 값을 1로 뭉개면 뒷페이지 공시가 조용히 사라진다.
+            raise RuntimeError(
+                f"OpenDART list.json total_page 해석 불가: {raw_total!r}")
+        if total_page < 1 or total_page > 100:
+            raise RuntimeError(
+                f"OpenDART list.json total_page 범위 밖: {total_page}")
         if page >= total_page:
             break
         page += 1
+    if expected_total is not None and len(rows) != expected_total:
+        raise RuntimeError(
+            f"OpenDART list.json 건수 모순: total_count={expected_total} "
+            f"수신={len(rows)} (corp_code={corp_code})")
     return rows
 
 
@@ -275,8 +414,12 @@ def check_intraday_disclosures(stock_codes: list[str],
     fetch_rows(corp_code, today) -> 행 목록을 주입하면 네트워크
     없이 테스트할 수 있고, 그때는 키가 없어도 된다(목 전용).
     """
-    today = today or date.today()
-    codes = list(dict.fromkeys(stock_codes or []))
+    today = _coerce_today(today)
+    if isinstance(stock_codes, str):
+        stock_codes = [stock_codes]
+    codes = list(dict.fromkeys(
+        c for c in (stock_codes or [])
+        if isinstance(c, str) and c.strip()))
     result = {code: {"status": "unverified", "checked": False,
                      "corp_code": None, "raw_count": None,
                      "events": [], "error": None, "date": today.isoformat()}
@@ -288,6 +431,10 @@ def check_intraday_disclosures(stock_codes: list[str],
         for entry in result.values():
             entry["error"] = ("DART_API_KEY 환경변수 없음: "
                               "당일 공시 미확인")
+        return result
+    if corp_code_map is not None and not isinstance(corp_code_map, dict):
+        for entry in result.values():
+            entry["error"] = "corp_code_map 형식 오류: 당일 공시 미확인"
         return result
     if corp_code_map is None:
         try:
@@ -313,9 +460,51 @@ def check_intraday_disclosures(stock_codes: list[str],
         except Exception as e:
             entry["error"] = _sanitize_error(e, key)
             continue
+        if not isinstance(rows, (list, tuple)):
+            # 조회 실패(None 등)를 "공시 0건 확인 완료"로 둔갑시키지 않는다.
+            entry["error"] = "당일 공시 조회 결과 형식 오류: 미확인"
+            continue
+        own, foreign, broken = [], 0, 0
+        for r in rows:
+            if not isinstance(r, dict):
+                broken += 1
+                continue
+            row_corp = str(r["corp_code"]) if r.get("corp_code") else None
+            row_stock = str(r["stock_code"]) if r.get("stock_code") else None
+            if not (isinstance(r.get("rcept_no"), str)
+                    and r["rcept_no"].strip()) or not (
+                    isinstance(r.get("report_nm"), str)
+                    and r["report_nm"].strip()):
+                broken += 1
+                continue
+            if row_corp == str(corp_code):
+                own.append(r)  # 우선주 등 종목코드 달라도 자기 회사
+            elif row_corp is not None:
+                foreign += 1
+            elif row_stock == code:
+                own.append(r)
+                broken += 1  # corp_code 누락: 이벤트는 남기되 미확인
+            else:
+                broken += 1  # 귀속 확인 불가 행은 버리고 미확인
+        try:
+            # corp_code로 이미 자기 회사 행만 남겼으므로 stock_code로
+            # 다시 거르지 않는다(우선주 등 같은 회사 다른 종목코드 행의
+            # 부도 공시가 조용히 버려지는 것을 막는다).
+            events = _dedupe_events(
+                classify_disclosure_rows(own, stock_code=None))
+        except Exception as e:
+            entry["error"] = _sanitize_error(e, key)
+            continue
+        if foreign or broken:
+            # 상태는 미확인(계획 매수 차단)이지만 자기 회사 이벤트는
+            # 남긴다. 버리면 보유 종목 severity3 긴급 매도가 꺼진다.
+            entry.update(events=events, raw_count=len(rows),
+                         error=(f"다른 회사 공시 {foreign}건·손상 행 "
+                                f"{broken}건: 당일 공시 미확인"))
+            continue
         entry.update(status="checked", checked=True,
-                     raw_count=len(rows or []),
-                     events=classify_disclosure_rows(rows, stock_code=code),
+                     raw_count=len(rows),
+                     events=events,
                      error=None)
     return result
 
@@ -329,19 +518,35 @@ def merge_intraday_disclosures(disclosures: dict | None,
     이벤트 기준 규칙 단계 중 높은 쪽이라, 장중 공시로 단계가
     내려가지 않는다. 미확인 종목은 상태·사유를 평가에 남긴다.
     """
-    today = today or date.today()
+    today = _coerce_today(today)
     out = {code: dict(assessment)
            for code, assessment in (disclosures or {}).items()}
     for code, check in (intraday or {}).items():
+        if not isinstance(check, dict):
+            check = {"status": "unverified", "events": [],
+                     "error": "장중 조회 결과 형식 오류",
+                     "raw_count": None, "corp_code": None}
         base = dict(out.get(code) or {"warning": 0, "rule_warning": 0,
                                       "reason": "최근 90일 신용 이벤트 없음",
                                       "events": [], "source": "rule"})
-        existing = list(base.get("events") or [])
+        existing = [ev for ev in (base.get("events") or [])
+                    if isinstance(ev, dict)]
         known = {str(ev.get("rcept_no")) for ev in existing
                  if ev.get("rcept_no")}
-        new_events = [ev for ev in check.get("events") or []
-                      if str(ev.get("rcept_no")) not in known]
-        merged = sorted(new_events + existing,
+        incoming = _dedupe_events(
+            [ev for ev in (check.get("events") or [])
+             if isinstance(ev, dict)])
+        existing_by_rcept = {
+            str(ev["rcept_no"]): ev for ev in existing if ev.get("rcept_no")}
+        new_events = []
+        for ev in incoming:
+            prev = existing_by_rcept.get(str(ev.get("rcept_no")))
+            if prev is None:
+                new_events.append(ev)
+            elif (_severity(ev.get("severity")) or 0) > \
+                    (_severity(prev.get("severity")) or 0):
+                new_events.append(ev)  # 같은 접수번호 심각도 상향
+        merged = sorted(_dedupe_events(incoming + existing),
                         key=lambda e: str(e.get("event_dt")), reverse=True)
         for ev in merged:
             ev.setdefault("event_type_ko",
@@ -350,9 +555,10 @@ def merge_intraday_disclosures(disclosures: dict | None,
             if ev.get("rcept_no") and not ev.get("url"):
                 ev["url"] = dart_url(str(ev["rcept_no"]))
         rule_level = warning_level(merged, today)
-        base["warning"] = max(int(base.get("warning") or 0), rule_level)
-        base["rule_warning"] = max(int(base.get("rule_warning") or 0),
-                                   rule_level)
+        base["warning"] = max(normalize_warning(base.get("warning")),
+                              rule_level)
+        base["rule_warning"] = max(
+            normalize_warning(base.get("rule_warning")), rule_level)
         base["events"] = merged
         base["intraday_disclosure_status"] = check.get("status")
         base["intraday_disclosure_error"] = check.get("error")
@@ -361,7 +567,8 @@ def merge_intraday_disclosures(disclosures: dict | None,
         base["corp_code"] = check.get("corp_code")
         reason = str(base.get("reason") or "")
         if new_events:
-            top = max(int(ev.get("severity") or 0) for ev in new_events)
+            top = max(_severity(ev.get("severity")) or 0
+                      for ev in new_events)
             reason += (f" / 장중 직접 조회 새 공시 {len(new_events)}건"
                        f"(최대 심각도 {top})")
             if base.get("source") in (None, "rule"):
@@ -375,23 +582,47 @@ def merge_intraday_disclosures(disclosures: dict | None,
 
 def fetch_events(stock_codes: list[str], days: int = WINDOW_DAYS,
                  today: date | None = None) -> list[dict]:
-    """최근 days일 credit_events 행 목록. SUPABASE_URL/SUPABASE_ANON_KEY 사용."""
+    """최근 days일 credit_events 행 목록. SUPABASE_URL/SUPABASE_ANON_KEY 사용.
+
+    limit 절삭으로 오래된 severity3가 조용히 사라지지 않게 offset
+    페이지네이션으로 전부 가져온다. 상한(5000행)을 넘거나 응답이
+    행 목록이 아니면 예외를 올려 호출자가 미확인으로 처리하게 한다.
+    """
     if not stock_codes:
         return []
     base_url = os.environ.get("SUPABASE_URL", DEFAULT_SUPABASE_URL)
     anon_key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_ANON_KEY"))
     if not anon_key:
         raise RuntimeError("SUPABASE_ANON_KEY 환경변수가 없습니다.")
-    since = ((today or date.today()) - timedelta(days=days)).isoformat()
+    if isinstance(days, bool) or not isinstance(days, int) or days < 0:
+        raise ValueError(f"days는 0 이상 정수여야 합니다: {days!r}")
+    since = (_coerce_today(today) - timedelta(days=days)).isoformat()
     codes = ",".join(stock_codes)
-    path = (
-        "credit_events?select=event_type,severity,event_dt,rcept_no,"
-        "companies!inner(corp_name,stock_code)"
-        f"&event_dt=gte.{since}"
-        f"&companies.stock_code=in.({urllib.parse.quote(codes, safe=',\"')})"
-        "&order=event_dt.desc&limit=500"
-    )
-    return _get(path, base_url, anon_key)
+    page_size, hard_cap = 500, 5000
+    rows: list[dict] = []
+    offset = 0
+    while True:
+        path = (
+            "credit_events?select=event_type,severity,event_dt,rcept_no,"
+            "companies!inner(corp_name,stock_code)"
+            f"&event_dt=gte.{since}"
+            f"&companies.stock_code=in.({urllib.parse.quote(codes, safe=',\"')})"
+            "&order=event_dt.desc,rcept_no.desc,event_type.asc,severity.desc"
+            f"&limit={page_size}&offset={offset}"
+        )
+        page = _get(path, base_url, anon_key)
+        if not isinstance(page, list) or \
+                not all(isinstance(r, dict) for r in page):
+            raise RuntimeError("credit_events 조회 응답이 행 목록이 아닙니다.")
+        rows.extend(page)
+        if len(rows) > hard_cap:
+            raise RuntimeError(
+                f"credit_events 조회가 상한 {hard_cap}행을 넘었습니다.")
+        if not page:
+            return rows
+        # 서버 Max rows가 요청 limit보다 작아도 실제 수신 건수만큼
+        # 전진해 빈 페이지까지 읽는다(짧은 페이지를 끝으로 오인 금지).
+        offset += len(page)
 
 
 def _event_date(ev: dict) -> date | None:
@@ -403,18 +634,38 @@ def _event_date(ev: dict) -> date | None:
 
 
 def warning_level(events: list[dict], today: date | None = None) -> int:
-    """순수 로직: 한 종목의 이벤트 목록 -> 경고 단계 0/1/2. 네트워크 없음."""
-    today = today or date.today()
+    """순수 로직: 한 종목의 이벤트 목록 -> 경고 단계 0/1/2. 네트워크 없음.
+
+    같은 접수번호 중복은 한 번만 센다. 날짜·심각도가 깨진 이벤트는
+    조용히 버리지 않는다: 심각도 3이면 날짜가 깨져도 2단계,
+    그 외 깨진 행은 최소 1단계로 남긴다(경고는 비중 축소 방향이라
+    깨진 입력을 경고 없음으로 처리하는 쪽이 위험하다).
+    """
+    today = _coerce_today(today)
     sev2_count = 0
     level = 0
-    for ev in events:
+    if any(not isinstance(ev, dict)
+           or _severity(ev.get("severity")) is None
+           or _event_date(ev) is None for ev in (events or [])):
+        level = 1  # 깨진 행이 섞이면 경고 없음으로 뭉개지 않는다
+    for ev in _dedupe_events(events):
+        sev = _severity(ev.get("severity"))
         dt = _event_date(ev)
-        if dt is None:
+        if sev is None or dt is None:
+            if sev is not None and sev >= 3:
+                return 2
+            level = max(level, 1)
             continue
         age = (today - dt).days
-        if age < 0 or age > WINDOW_DAYS:
+        if age < 0:
+            # 미래 날짜 이벤트는 날짜 오류로 보고 최소 주의로 남긴다.
+            if sev >= 3:
+                return 2
+            if sev >= 1:
+                level = max(level, 1)
             continue
-        sev = int(ev.get("severity") or 0)
+        if age > WINDOW_DAYS:
+            continue
         if sev >= 3:
             return 2
         if sev == 2:
@@ -428,14 +679,24 @@ def warning_level(events: list[dict], today: date | None = None) -> int:
 
 
 def _reason(level: int, events: list[dict], today: date) -> str:
+    broken = sum(1 for e in (events or [])
+                 if not isinstance(e, dict)
+                 or _severity(e.get("severity")) is None
+                 or _event_date(e) is None
+                 or _event_date(e) > today)
     if level == 0 or not events:
         return "최근 90일 신용 이벤트 없음"
+    if not [e for e in events if isinstance(e, dict)
+            and _event_date(e) is not None
+            and 0 <= (today - _event_date(e)).days <= WINDOW_DAYS]:
+        return (f"경고 {level}단계: 깨진/미래 날짜 이벤트 행 "
+                f"{broken}건 등으로 최소 단계 유지")
     recent = [e for e in events
               if (d := _event_date(e)) is not None
               and 0 <= (today - d).days <= WINDOW_DAYS]
     if not recent:
         return "최근 90일 신용 이벤트 없음"
-    top = max(recent, key=lambda e: (int(e.get("severity") or 0),
+    top = max(recent, key=lambda e: (_severity(e.get("severity")) or 0,
                                      str(e.get("event_dt"))))
     name = EVENT_TYPE_KO.get(top.get("event_type"), top.get("event_type"))
     return (f"경고 {level}단계: {str(top.get('event_dt'))[:10]} {name}"
@@ -444,8 +705,10 @@ def _reason(level: int, events: list[dict], today: date) -> str:
 
 def assess_events(events: list[dict], today: date | None = None) -> dict:
     """한 종목 이벤트 목록 -> {warning, reason, events(링크 포함), source}."""
-    today = today or date.today()
+    today = _coerce_today(today)
     level = warning_level(events, today)
+    raw_events = events
+    events = _dedupe_events(events)
     enriched = []
     for ev in sorted(events, key=lambda e: str(e.get("event_dt")), reverse=True):
         enriched.append({
@@ -458,7 +721,7 @@ def assess_events(events: list[dict], today: date | None = None) -> dict:
             "url": dart_url(ev["rcept_no"]) if ev.get("rcept_no") else None,
         })
     return {"warning": level, "rule_warning": level,
-            "reason": _reason(level, events, today),
+            "reason": _reason(level, raw_events, today),
             "events": enriched, "source": "rule"}
 
 
@@ -507,11 +770,12 @@ def parse_llm_warning(text: str) -> int | None:
     if m:
         try:
             value = json.loads(m.group(0)).get("warning")
-            if value in (0, 1, 2):
-                return int(value)
+            if type(value) is int and value in (0, 1, 2):
+                return value
         except (ValueError, AttributeError):
             pass
-    m = re.search(r"(?:warning|경고(?:\s*단계)?)\s*[:=]?\s*([0-2])", text)
+    m = re.search(
+        r"(?:warning|경고(?:\s*단계)?)\s*[:=]?\s*([0-2])(?![0-9.])", text)
     if m:
         return int(m.group(1))
     stripped = text.strip()
@@ -553,9 +817,9 @@ def _apply_llm_level(assessment: dict, llm_level, cited,
     - 상향 폭은 규칙 단계에서 최대 +1. 파일과 API가 겹쳐도 합쳐서
       +1을 넘지 않는다(rule_warning 기준 상한).
     """
-    rule_level = int(assessment.get("rule_warning",
-                                    assessment.get("warning") or 0))
-    current = int(assessment.get("warning") or 0)
+    rule_level = normalize_warning(
+        assessment.get("rule_warning", assessment.get("warning")))
+    current = normalize_warning(assessment.get("warning"))
     if llm_level is None or isinstance(llm_level, bool):
         return assessment
     if type(llm_level) is not int:
@@ -569,8 +833,9 @@ def _apply_llm_level(assessment: dict, llm_level, cited,
         return dict(assessment, rule_warning=rule_level,
                     llm_file_warning=llm_level if source == "llm_file"
                     else assessment.get("llm_file_warning"))
-    known = {str(ev.get("rcept_no")) for ev in assessment.get("events", [])
-             if ev.get("rcept_no")}
+    known = {str(ev.get("rcept_no"))
+             for ev in (assessment.get("events") or [])
+             if isinstance(ev, dict) and ev.get("rcept_no")}
     cited = str(cited).strip() if cited else None
     if not cited or cited not in known:
         return dict(assessment, rule_warning=rule_level,
@@ -628,7 +893,7 @@ def _normalize_llm_warning_entries(data, today: date) -> dict[str, dict]:
 def load_llm_warnings(path: str | None = None,
                       today: date | None = None) -> dict[str, dict]:
     """logs/llm_warnings.json 읽기. 없거나 깨졌으면 빈 dict(규칙만)."""
-    today = today or date.today()
+    today = _coerce_today(today)
     path = path or DEFAULT_LLM_WARNINGS_PATH
     try:
         with open(path, encoding="utf-8") as f:
@@ -650,6 +915,13 @@ def apply_llm_warning_entries(assessments: dict[str, dict],
     out = {}
     for code, assessment in assessments.items():
         entry = entries.get(code)
+        if not isinstance(entry, dict):
+            if entry:
+                out[code] = dict(assessment, llm_uplift_rejected=(
+                    "LLM 경고 항목 형식 오류 거부"))
+            else:
+                out[code] = assessment
+            continue
         if not entry:
             out[code] = assessment
             continue
@@ -706,16 +978,36 @@ def check_disclosures(stock_codes: list[str],
     어느 쪽이든 상향은 접수번호 인용 시에만, 규칙 단계에서 최대 +1까지다.
     LLM 실패 시 규칙 단계만 쓴다.
     """
-    today = today or date.today()
+    today = _coerce_today(today)
+    if isinstance(stock_codes, str):
+        stock_codes = [stock_codes]
+    stock_codes = list(dict.fromkeys(
+        c for c in (stock_codes or [])
+        if isinstance(c, str) and c.strip()))
     if events is None:
         events = fetch_events(stock_codes, today=today)
+    if not isinstance(events, (list, tuple)):
+        raise TypeError("events는 행 목록이어야 합니다.")
     by_code: dict[str, list[dict]] = {c: [] for c in stock_codes}
-    for ev in events:
-        code = (ev.get("companies") or {}).get("stock_code") \
+    broken_rows = 0
+    for ev in events or []:
+        if not isinstance(ev, dict):
+            broken_rows += 1
+            continue
+        companies = ev.get("companies")
+        code = (companies.get("stock_code")
+                if isinstance(companies, dict) else None) \
             or ev.get("stock_code")
-        if code in by_code:
+        if not isinstance(code, str) or not code:
+            broken_rows += 1
+        elif code in by_code:
             by_code[code].append(ev)
 
+    if broken_rows:
+        # 어느 종목 행인지 알 수 없는 깨진 행은 전 종목 최소 주의로 남긴다.
+        for code in stock_codes:
+            by_code[code].append({"event_type": None, "severity": None,
+                                  "event_dt": None, "rcept_no": None})
     if llm_warnings is None and llm_warnings_path:
         llm_warnings = load_llm_warnings(llm_warnings_path, today=today)
     result = {}
@@ -740,9 +1032,13 @@ def attach_warnings(passed: list[dict],
                     warnings: dict[str, dict]) -> list[dict]:
     """통과 종목 dict에 llm_warning/공시 이유/이벤트를 붙인 새 목록 반환."""
     out = []
-    for item in passed:
+    for item in passed or []:
+        if not isinstance(item, dict) or not item.get("stock_code"):
+            continue
         item = dict(item)
-        w = warnings.get(item["stock_code"]) or {}
+        w = (warnings or {}).get(item["stock_code"]) or {}
+        if not isinstance(w, dict):
+            w = {}
         item["llm_warning"] = normalize_warning(w.get("warning", 0))
         item["disclosure_reason"] = w.get("reason", "")
         item["disclosure_events"] = w.get("events", [])

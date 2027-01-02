@@ -22,6 +22,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import math
+import stat
 import time as _time
 import uuid
 from contextlib import contextmanager
@@ -302,9 +304,68 @@ def intent_by_id(records) -> dict:
             if is_order_intent(r)}
 
 
+def sanitize_nonfinite(value):
+    """비유한 float를 None으로 바꾼 사본(표준 JSON 보장).
+
+    결과 기록의 부가 float(NaN 등) 때문에 즉시 기록이 거부돼
+    짝 없는 의도 보류가 생기는 것을 막는다(클로드·챗지피티
+    검수 M2). 핵심 필드 검증은 호출자 몫이다.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: sanitize_nonfinite(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_nonfinite(v) for v in value]
+    return value
+
+
+def _valid_intent_record(record) -> bool:
+    """의도/결과 기록으로 읽힐 수 있는 모양인가.
+
+    append 성공만으로 주문을 허용하므로, 독자가 의도로 읽지
+    못하는 기록(목록, intent_id 없음, 방향 없음)을 썼다고
+    성공을 돌려주면 write-ahead가 없는 것과 같다
+    (2027-01-01 write-ahead 감사).
+    """
+    if not isinstance(record, dict):
+        return False
+    if not isinstance(record.get("intent_id"), str) \
+            or not record["intent_id"]:
+        return False
+    if not isinstance(record.get("stock_code"), str) \
+            or not record["stock_code"]:
+        return False
+    if record.get("order_side") not in ("buy", "sell"):
+        return False
+    # 독자의 epoch 필터(run_at/date)가 버리는 기록은 보류가
+    # 생기지 않는다(클로드 검수 H3).
+    if not (record.get("run_at") or record.get("date")):
+        return False
+    if record.get("record_type") == "order_intent":
+        return (record.get("order_submitted") is True
+                and record.get("order_accepted") is None)
+    return (bool(record.get("ledger_stage"))
+            and record.get("order_submitted") is True)
+
+
+def _fsync_dir(path: str) -> None:
+    """새 파일/rename의 디렉터리 항목까지 내구화한다(POSIX).
+
+    Windows는 디렉터리 fd fsync가 없어 파일 fsync까지만 한다.
+    """
+    if os.name == "nt":
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def append_order_intent(log_dir: str | None, filename: str,
                         record: dict) -> bool:
-    """의도 기록 한 줄을 로그에 즉시 append하고 fsync한다.
+    """의도/결과 기록 한 줄을 로그에 즉시 append하고 fsync한다.
 
     실패하면 False. 호출자는 주문하지 않아야 한다. 쓰기는
     log_append_lock 안에서 한다: 실행 끝 일괄 append
@@ -316,33 +377,72 @@ def append_order_intent(log_dir: str | None, filename: str,
     방향뿐이고, 일괄 append는 log_append_lock만 잡으므로
     순환 대기는 없다. 이 함수는 log_append_lock 안에서 다시
     호출되지 않는다(재진입 불가 잠금).
+
+    파일명은 decisions-/intraday-YYYYMMDD.jsonl만 허용한다:
+    경로 탈출로 독자가 못 보는 곳에 쓰면 성공으로 돌려줘도
+    보류가 생기지 않는다. 심볼릭 링크·비정규 파일도 거부하고
+    (O_NOFOLLOW+정규 파일 확인), 쓴 뒤 마지막 줄을 다시 읽어
+    같은 intent_id로 파싱되는지 확인한 뒤에만 True다.
+    NaN/Infinity는 표준 JSON이 아니라 거부한다.
     """
-    if not log_dir:
+    if not log_dir or not _valid_intent_record(record):
+        return False
+    if log_file_date(filename) is None:
+        return False
+    try:
+        line = json.dumps(sanitize_nonfinite(record),
+                          ensure_ascii=False,
+                          allow_nan=False)
+    except (TypeError, ValueError):
         return False
     try:
         os.makedirs(log_dir, exist_ok=True)
         path = os.path.join(log_dir, filename)
         with log_append_lock(log_dir):
-            # 마지막 줄이 잘린 채 끝난 로그(강제 종료 흔적)에
-            # 그대로 붙이면 의도까지 한 줄로 합쳐져 읽히지
-            # 않는다(재검수 H3). 구분 개행을 먼저 넣어 의도
-            # 줄을 분리한다. 잘린 조각은 그 자체로
-            # 건너뛰어지고, 그 주문의 의도는 짝 없이 남아
-            # 보류가 유지된다. 마지막 바이트 확인과 append가
-            # 같은 잠금 안에 있어야 동시 append와 어긋나지
-            # 않는다.
+            if os.path.islink(path):
+                return False
+            existed = os.path.lexists(path)
             prefix = ""
-            if os.path.exists(path) and os.path.getsize(path) > 0:
+            if existed and os.path.getsize(path) > 0:
                 with open(path, "rb") as fh:
                     fh.seek(-1, os.SEEK_END)
                     if fh.read(1) != b"\n":
                         prefix = "\n"
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(prefix
-                        + json.dumps(record, ensure_ascii=False)
-                        + "\n")
-                f.flush()
-                os.fsync(f.fileno())
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT
+                         | os.O_APPEND
+                         | getattr(os, "O_NOFOLLOW", 0), 0o644)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return False
+                payload = (prefix + line + "\n").encode("utf-8")
+                view = payload
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        return False
+                    view = view[written:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            if not existed:
+                _fsync_dir(log_dir)
+            # 읽기 재확인: 쓴 줄이 독자에게 같은 의도로 보이는지
+            # 잠금 안에서 확인한다. 마지막 줄이 우리 줄이 아니면
+            # 성공으로 치지 않는다.
+            with open(path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                fh.seek(max(0, size - len(line.encode("utf-8")) - 2))
+                tail = fh.read()
+            last = [ln for ln in tail.split(b"\n") if ln.strip()]
+            if not last:
+                return False
+            parsed = json.loads(last[-1])
+            if not isinstance(parsed, dict) \
+                    or parsed.get("intent_id") != record["intent_id"] \
+                    or parsed.get("stock_code") != record["stock_code"] \
+                    or parsed.get("order_side") != record["order_side"]:
+                return False
     except (OSError, TypeError, ValueError,
             LogAppendLockUnavailable):
         return False
@@ -350,7 +450,7 @@ def append_order_intent(log_dir: str | None, filename: str,
 
 
 _LOG_FILE_RE = re.compile(
-    r"^(?:decisions|intraday)-(\d{8})\.jsonl$")
+    r"(?:decisions|intraday)-([0-9]{8})\.jsonl")
 
 
 def log_file_date(name: str) -> str | None:
@@ -361,7 +461,7 @@ def log_file_date(name: str) -> str | None:
     접미사가 붙은 이름)은 None이라 호출자가 날짜 판정 불가로
     보고 기존 strict 정책을 유지한다.
     """
-    match = _LOG_FILE_RE.match(name or "")
+    match = _LOG_FILE_RE.fullmatch(name or "")
     if not match:
         return None
     try:

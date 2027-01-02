@@ -18,12 +18,25 @@
 --   4) 이 파일을 migrations/로 옮겨 적용
 --   5) anon 조회 42501 확인 + 공개 점수·차트 회귀 확인
 drop policy if exists public_read on public.credit_events;
-revoke select on public.credit_events from anon;
-revoke select on public.credit_events from public;
-revoke select on public.credit_events from authenticated;
+-- select만이 아니라 전부 회수한다. Supabase 기본 권한으로
+-- anon에 쓰기 권한이 남아 있으면 RLS 정책 부재에만 기대게 된다.
+revoke all on public.credit_events from anon, authenticated, public;
+-- 재생성 프로시저 실행 권한도 공개 경로에서 끊는다(소유자 접속인
+-- 매일 수집은 영향 없음). PostgREST는 프로시저를 노출하지 않지만
+-- 기본 PUBLIC EXECUTE를 남겨둘 이유가 없다.
+revoke execute on procedure public.rebuild_credit_events()
+  from public, anon, authenticated;
 do $$ begin
-  if has_table_privilege('anon', 'public.credit_events', 'select')
-  or has_table_privilege('authenticated', 'public.credit_events', 'select')
+  -- 컬럼 단위 권한까지 본다(has_table_privilege는 컬럼 권한을 놓침).
+  if has_any_column_privilege('anon', 'public.credit_events', 'select')
+  or has_any_column_privilege('authenticated', 'public.credit_events', 'select')
   then raise exception 'credit_events 공개 권한이 되살아남';
+  end if;
+  -- 반대 방향: 에이전트 전용 역할이 읽을 수 있어야 한다.
+  -- service_role은 RLS는 우회해도 GRANT는 우회하지 못하므로,
+  -- 권한이 빠지면 긴급 매도가 조용히 막히기 전에 여기서 드러낸다.
+  if not has_table_privilege('service_role', 'public.credit_events', 'select')
+  or not has_table_privilege('service_role', 'public.companies', 'select')
+  then raise exception 'service_role 에이전트 조회 권한 없음';
   end if;
 end $$;

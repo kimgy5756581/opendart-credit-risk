@@ -230,18 +230,26 @@ class BuildPlanBrokenWarningTest(unittest.TestCase):
             self.assertEqual(plan["items"][0]["planned_amount_krw"],
                              expected, repr(warning))
 
-    def test_nan_target_pct_falls_back_to_warning_multiplier(self):
+    def test_nan_target_pct_cancels_tranche2(self):
+        # 재검수 M2: pct 키가 있는데 읽을 수 없으면(NaN 포함)
+        # 경고 배수 경로로 우회하지 않고 2차를 취소한다. 키 자체가
+        # 없을 때만 경고 배수 경로를 탄다.
         staged = {"005930": {"target_amount_krw": 1_000_000,
                              "remaining_amount_krw": 500_000,
                              "first_date": "2026-12-29"}}
         rec = decision(held=True, order_amount_krw=0,
                        order_status="skip_held")
-        rec["target_weight_pct"] = float("nan")
         rec["llm_warning"] = 2
         plan = build_plan([rec], DATE, staged_state=staged,
                           held_codes={"005930"},
                           capital_krw=10_000_000)
         self.assertEqual(plan["items"][0]["planned_amount_krw"], 166_666)
+        rec["target_weight_pct"] = float("nan")
+        plan = build_plan([rec], DATE, staged_state=staged,
+                          held_codes={"005930"},
+                          capital_krw=10_000_000)
+        self.assertEqual(plan["items"], [])
+        self.assertEqual(len(plan["cancelled_staged"]), 1)
 
 
 if __name__ == "__main__":

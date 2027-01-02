@@ -68,10 +68,13 @@ from config import (CAPITAL_KRW, MAIN_BASE_PCT, MAIN_CAP_PCT,
                     MAIN_RISK_CAP_PCT, MAX_HOLDINGS, MAX_NEW_PER_DAY,
                     MAX_NEW_PER_SOURCE, MAX_PRICE_KRW,
                     MIN_AVG_TRADING_VALUE_20D_KRW)
-from guardrail import DEFAULT_SUPABASE_URL, _get
+from guardrail import (AUDIT_BLOCK_CLASSES, DEFAULT_SUPABASE_URL, _audit_broken,
+                       _num as _guardrail_num,
+                       _audit_class, _get, _parse_snapshot_date, kst_today)
 from ml_brake import annotate_ml_brake, apply_ml_brake
 from risk_budget import allocate
 from short_term import evaluate as evaluate_short_term
+from short_term import fetch_calendar
 from short_term import indicators as short_term_indicators
 
 RULE_VERSION = "candidate-funnel-v4-20261230-new6"
@@ -157,20 +160,89 @@ _CODE_RE = re.compile(r"[0-9A-Z]{6}")
 _BAND_RANK = {"safe": 0, "grey": 1, "distress": 2, "critical": 3}
 
 
-def _worse_row(a: dict, b: dict) -> dict:
-    """중복 행 중 더 나쁜 구간·낮은 Z″ 쪽(차단 우회 방지)."""
+def _impairment_broken(row: dict) -> bool:
+    """자본잠식률 손상 여부. 정상 결측(None)과 구분한다."""
+    if row.get("_impairment_broken"):
+        return True
+    # guardrail 파서와 같은 기준: None만 결측, 빈 문자열·비정상
+    # 쉼표("4,9"→49 둔갑)·bool·비유한은 손상이다.
+    value, broken = _guardrail_num(row.get("impairment_pct"))
+    return broken or (value is not None and not math.isfinite(value))
+
+
+def _equity_broken(row: dict) -> bool:
+    if row.get("_equity_broken"):
+        return True
+    value, broken = _guardrail_num(row.get("equity"))
+    return broken or (value is not None and not math.isfinite(value))
+
+
+def _worse_row(a: dict, b: dict, today: date | None = None) -> dict:
+    """중복 행 중 더 나쁜 쪽(차단 우회 방지, 순서 무관).
+
+    후보 단계 차단 근거가 중복 제거에서 사라지면 안 된다.
+    우선순위: 명시적 critical 근거(자본잠식 50% 이상·감사의견
+    차단·자본총계 음수) > critical 구간 > distress 구간 > 그 밖의
+    후보 차단 근거(스냅샷 결측·깨짐·오래됨·미래, 감사의견 형식
+    손상, Z″ 결측, 미래 사업연도, 자본잠식률·자본총계 손상) >
+    정상 grey > 정상 safe. 구간을 스냅샷보다 먼저 비교하면
+    오래된 safe가 정상 grey에 밀려 차단 근거가 소실된다
+    (2027-01-02 챗지피티 검수 H1). Z″ 결측 동등값 0.6은
+    guardrail과 같다.
+    """
+    today = today or kst_today()
+
     def key(r):
-        z2 = r.get("z2")
-        return (_BAND_RANK.get(r.get("band"), 4),
-                -(z2 if z2 is not None else -1e18))
+        impairment = _num(r.get("impairment_pct"))
+        equity = _num(r.get("equity"))
+        critical = (
+            (impairment is not None and impairment >= 50)
+            or (equity is not None and equity < 0)
+            or _audit_class(r.get("audit_opinion_class"))
+            in AUDIT_BLOCK_CLASSES)
+        snap, snap_state = _parse_snapshot_date(r.get("snapshot_date"))
+        snap_age = (today - snap).days if snap is not None else None
+        snapshot_bad = snap_state != "valid" or (
+            snap_age is not None
+            and (snap_age < 0 or snap_age > SNAPSHOT_MAX_AGE_DAYS))
+        bsns = _num(r.get("bsns_year"))
+        candidate_block = (
+            snapshot_bad
+            or _audit_broken(r.get("audit_opinion_class"))
+            or _num(r.get("z2")) is None
+            or (bsns is not None and bsns > today.year)
+            or _impairment_broken(r) or _equity_broken(r)
+            or ((_num(r.get("debt_ratio_pct")) or 0) < 0))
+        band = r.get("band")
+        if critical:
+            tier = 6
+        elif band == "critical":
+            tier = 5
+        elif band == "distress":
+            tier = 4
+        elif candidate_block or band not in ("safe", "grey"):
+            tier = 3
+        elif band == "grey":
+            tier = 2
+        else:
+            tier = 1
+        z2 = _num(r.get("z2"))
+        z2_key = z2 if z2 is not None else 0.6
+        return (tier, -z2_key,
+                impairment if impairment is not None else -1e18)
     return b if key(b) > key(a) else a
 
 
 def _raw_codes(codes) -> list:
-    if not codes:
+    if codes is None or codes == "" or (
+            isinstance(codes, (list, tuple, set, frozenset, dict))
+            and not codes):
         return []
     if isinstance(codes, (str, bytes)) or (
-            isinstance(codes, dict) and "stock_code" in codes):
+            isinstance(codes, dict) and "stock_code" in codes) \
+            or not hasattr(codes, "__iter__"):
+        # 숫자 같은 비반복 입력은 크래시 대신 코드 1개로 취급해
+        # invalid_code_inputs가 신규 선택을 닫게 한다.
         codes = [codes]
     out = []
     for c in codes:
@@ -188,8 +260,18 @@ def invalid_code_inputs(*inputs) -> list:
     행 쪽과 달리 제외 집합은 코드가 안 맞으면 제외 누락 =
     초과 매수 방향으로 새므로, 버리지 않고 세서 신규를 닫는다.
     """
-    return [c for inp in inputs for c in _raw_codes(inp)
-            if not _CODE_RE.fullmatch(normalize_stock_code(c))]
+    out = []
+    for inp in inputs:
+        if inp is not None and inp != "" \
+                and not isinstance(inp, (str, bytes, dict)) \
+                and not hasattr(inp, "__iter__"):
+            # 숫자 스칼라는 코드 목록이 아니다. 123을 "000123"으로
+            # 읽으면 호출자 버그가 제외 1건으로 둔갑한다.
+            out.append(inp)
+            continue
+        out.extend(c for c in _raw_codes(inp)
+                   if not _CODE_RE.fullmatch(normalize_stock_code(c)))
+    return out
 
 
 def normalize_prior_new_selections(prior) -> list[dict]:
@@ -206,6 +288,8 @@ def normalize_prior_new_selections(prior) -> list[dict]:
     if isinstance(prior, (str, bytes)):
         prior = [prior.decode() if isinstance(prior, bytes) else prior]
     if isinstance(prior, dict) and "stock_code" in prior:
+        prior = [prior]
+    if not isinstance(prior, dict) and not hasattr(prior, "__iter__"):
         prior = [prior]
     if isinstance(prior, dict):
         entries = [{"stock_code": code, "candidate_source": source}
@@ -268,6 +352,12 @@ def normalize_row(row: dict) -> dict:
     code = normalize_stock_code(
         row.get("stock_code") or companies.get("stock_code"))
     out = dict(row)
+    # candidate_inputs에는 감사의견 열이 없어 보통 키가 없지만,
+    # 결측이 NaN으로 실려 온 행은 생산자 경계에서 None으로
+    # 바꾼다(guardrail이 NaN을 형식 손상으로 막지 않게, 클로드 M1).
+    audit_value = out.get("audit_opinion_class")
+    if isinstance(audit_value, float) and math.isnan(audit_value):
+        out["audit_opinion_class"] = None
     out["stock_code"] = code
     out["corp_name"] = row.get("corp_name") or companies.get("corp_name")
     out["companies"] = {"corp_name": out["corp_name"], "stock_code": code}
@@ -276,6 +366,12 @@ def normalize_row(row: dict) -> dict:
                   "operating_profit", "prev_operating_profit", "revenue",
                   "operating_margin_pct"):
         out[field] = _num(row.get(field))
+    # 손상된 자본잠식률("oops"·bool·NaN·inf)을 정상 결측으로
+    # 바꾸지 않는다. guardrail처럼 손상 여부를 따로 보존한다.
+    out["_impairment_broken"] = _impairment_broken(row)
+    if "equity" in row:
+        out["equity"] = _num(row.get("equity"))
+        out["_equity_broken"] = _equity_broken(row)
     if out["z2_change"] is None and out["z2"] is not None \
             and out["prev_z2"] is not None:
         out["z2_change"] = round(out["z2"] - out["prev_z2"], 4)
@@ -298,6 +394,10 @@ def fetch_candidate_rows(page_size: int = 1000) -> dict[str, dict]:
         "prev_z2,z2_change,impairment_pct,current_ratio_pct,debt_ratio_pct,"
         "operating_profit,prev_operating_profit,revenue,operating_margin_pct"
     )
+    if isinstance(page_size, bool) or not isinstance(page_size, int) \
+            or page_size <= 0:
+        # 0 이하 페이지 크기는 offset이 안 늘어 무한 루프가 된다.
+        raise ValueError(f"page_size가 잘못됨: {page_size!r}")
     rows: dict[str, dict] = {}
     offset = 0
     while True:
@@ -306,6 +406,9 @@ def fetch_candidate_rows(page_size: int = 1000) -> dict[str, dict]:
             f"&order=stock_code.asc&limit={page_size}&offset={offset}"
         )
         page = _get(path, base_url, anon_key)
+        if not isinstance(page, list) or any(
+                not isinstance(raw, dict) for raw in page):
+            raise RuntimeError("candidate_inputs 응답 모양이 깨짐")
         for raw in page:
             row = normalize_row(raw)
             if row["stock_code"]:
@@ -436,7 +539,10 @@ def _market_metric(raw: dict | None) -> dict | None:
         surge = last_value / avg_value
     volatility = _num(raw.get("volatility_20d_pct"))
     return {
-        "price": int(price) if price and price > 0 else None,
+        # 원 단위 주가는 정수다. 250,000.9를 절단해 가격 상한을
+        # 통과시키지 않는다.
+        "price": (int(price) if price and price > 0
+                  and price == int(price) else None),
         "avg_trading_value_20d_krw": (
             int(avg_value) if avg_value and avg_value > 0 else None),
         "last_trading_value_krw": (
@@ -477,23 +583,55 @@ def _eligible_queue(pool: list[dict], source: str,
     """공통 안전 조건을 적용하고 단계별 통과 수를 센다."""
     counts = {
         "pool": len(pool),
+        "snapshot_row_blocked": 0,
         "market_checked": 0,
         "liquidity_price_pass": 0,
         "warning0_pass": 0,
         "short_pass": 0,
     }
     eligible = []
+    seen_codes: set[str] = set()
     for row in pool:
         code = row["stock_code"]
-        if run_day is not None and row.get("snapshot_date"):
-            try:
-                _snap = date.fromisoformat(
-                    str(row["snapshot_date"])[:10])
-            except ValueError:
+        if code in seen_codes:
+            continue
+        seen_codes.add(code)
+        if run_day is not None:
+            # 스냅샷 날짜가 없으면 신선도를 확인할 수 없어
+            # 통과시키지 않는다. 오염 문자열("2027-01-01xyz")도
+            # 앞 10자만 읽지 않고 guardrail과 같은 엄격 파서를 쓴다.
+            _snap, _snap_state = _parse_snapshot_date(
+                row.get("snapshot_date"))
+            if _snap_state != "valid" or _snap is None:
+                counts["snapshot_row_blocked"] += 1
                 continue
             _age = (run_day - _snap).days
             if _age < 0 or _age > SNAPSHOT_MAX_AGE_DAYS:
+                counts["snapshot_row_blocked"] += 1
                 continue
+            _bsns = _num(row.get("bsns_year"))
+            if _bsns is not None and _bsns > run_day.year:
+                continue
+        # 자본잠식 50% 이상·감사의견 차단은 guardrail이 막지만,
+        # 대기열에 남으면 출처 쿼터와 그림자 선택을 오염시킨다.
+        _impairment = _num(row.get("impairment_pct"))
+        if _impairment is not None and _impairment >= 50:
+            continue
+        if _impairment_broken(row) or _equity_broken(row):
+            continue
+        _equity = _num(row.get("equity"))
+        if _equity is not None and _equity < 0:
+            continue
+        # 음수 부채비율은 자본총계 음수와 같은 근거다(부채가
+        # 음수일 수 없으므로). 품질 점수에서 최고점을 받는
+        # 방향이라 대기열 진입 자체를 막는다.
+        _debt = _num(row.get("debt_ratio_pct"))
+        if _debt is not None and _debt < 0:
+            continue
+        if _audit_class(row.get("audit_opinion_class")) \
+                in AUDIT_BLOCK_CLASSES \
+                or _audit_broken(row.get("audit_opinion_class")):
+            continue
         metric = _market_metric(market.get(code))
         if metric is None:
             continue
@@ -526,10 +664,11 @@ def _eligible_queue(pool: list[dict], source: str,
 def _source_priority(run_date: str | date | None) -> tuple[str, str]:
     """자리가 1개뿐일 때 날짜 홀짝으로 출처 우선순위를 번갈아 둔다."""
     try:
-        day = date.fromisoformat(str(run_date)[:10]) if run_date else date.today()
+        day = date.fromisoformat(str(run_date)[:10]) if run_date \
+            else kst_today()
         ordinal = day.toordinal()
     except ValueError:
-        ordinal = date.today().toordinal()
+        ordinal = kst_today().toordinal()
     if ordinal % 2:
         return BUY_SOURCES
     return tuple(reversed(BUY_SOURCES))
@@ -629,18 +768,34 @@ def build_candidates(rows: dict[str, dict] | list[dict],
     prior_codes = {r["stock_code"] for r in prior_new}
     reserved = _code_set(reserved_codes)
     if isinstance(rows, dict):
-        all_rows = [normalize_row(r) for r in rows.values()]
+        raw_rows = list(rows.values())
+    elif isinstance(rows, (list, tuple)):
+        raw_rows = list(rows)
     else:
-        all_rows = [normalize_row(r) for r in rows]
+        raw_rows = []
+    # dict가 아닌 행이 섞이면 전 종목 자료가 깨진 것으로 보고
+    # 크래시 대신 신규 선택을 닫는다(제외 입력 깨짐과 같은 방향).
+    broken_rows = sum(1 for r in raw_rows if not isinstance(r, dict))
+    if broken_rows:
+        invalid_inputs = invalid_inputs + [
+            f"broken_row:{broken_rows}"]
+    all_rows = [normalize_row(r) for r in raw_rows
+                if isinstance(r, dict)]
     # 같은 종목 중복 행은 더 나쁜 구간·낮은 Z″ 쪽을 남긴다.
     # 마지막 행이 안전 구간으로 덮어써 차단을 우회하지 못하게 한다.
+    try:
+        _run_day_early = date.fromisoformat(str(run_date)[:10]) \
+            if run_date else kst_today()
+    except ValueError:
+        _run_day_early = kst_today()
     by_code: dict[str, dict] = {}
     for r in all_rows:
         code = r["stock_code"]
         if not code:
             continue
         prev = by_code.get(code)
-        by_code[code] = _worse_row(prev, r) if prev else r
+        by_code[code] = (_worse_row(prev, r, today=_run_day_early)
+                         if prev else r)
     # ML 브레이크 표시를 전 행에 붙인다. 점수가 없으면 표시만
     # missing으로 남고 대기열 순서는 품질 순서 그대로다.
     by_code = {code: annotate_ml_brake(row, ml_scores)
@@ -650,31 +805,32 @@ def build_candidates(rows: dict[str, dict] | list[dict],
     excluded = (held_codes | banned_codes | WATCH_PANEL_CODES
                 | prior_codes | reserved)
     # 스냅샷 신선도: 가장 최신 snapshot_date 기준 3일 초과면 신규
-    # 선택을 막는다. 날짜가 아예 없으면 여기서 막지 않고(테스트
-    # 주입 등) 가드레일/실제 입력의 날짜로 판정한다.
+    # 선택을 막는다. 행별 날짜 결측·깨짐도 _eligible_queue에서
+    # 막는다(guardrail은 결측을 경고만 하고 통과시키므로 후보
+    # 단계가 더 엄격하다).
     try:
         _run_day = date.fromisoformat(str(run_date)[:10]) if run_date \
-            else date.today()
+            else kst_today()
     except ValueError:
-        _run_day = date.today()
+        _run_day = kst_today()
     _snap_dates = []
     for r in all_rows:
-        try:
-            _snap_dates.append(date.fromisoformat(
-                str(r.get("snapshot_date") or "")[:10]))
-        except ValueError:
-            continue
+        _snap, _state = _parse_snapshot_date(r.get("snapshot_date"))
+        if _state == "valid" and _snap is not None:
+            _snap_dates.append(_snap)
     def _valid_snap(r):
-        try:
-            date.fromisoformat(str(r.get("snapshot_date") or "")[:10])
-            return True
-        except ValueError:
-            return False
-    snapshot_date = max(_snap_dates) if _snap_dates else None
+        return _parse_snapshot_date(r.get("snapshot_date"))[1] == "valid"
+    # 미래 날짜 행은 행별로 빠지므로 기준일 계산에서 뺀다.
+    # 한 행의 미래 날짜가 전체 선택을 닫거나 오래된 스냅샷을
+    # 가리지 않게 한다.
+    _past_dates = [d for d in _snap_dates if d <= _run_day]
+    snapshot_date = max(_past_dates) if _past_dates else None
     snapshot_age_days = ((_run_day - snapshot_date).days
                          if snapshot_date else None)
-    snapshot_blocked = (snapshot_age_days is not None
-                        and snapshot_age_days > SNAPSHOT_MAX_AGE_DAYS)
+    snapshot_blocked = (
+        (snapshot_age_days is not None
+         and snapshot_age_days > SNAPSHOT_MAX_AGE_DAYS)
+        or (bool(all_rows) and snapshot_date is None))
 
     safe_rows = [r for r in all_rows
                  if r.get("band") == "safe" and r.get("z2") is not None]
@@ -692,7 +848,11 @@ def build_candidates(rows: dict[str, dict] | list[dict],
         gem_pool, SOURCE_HIDDEN_GEM, market, disclosures, short_terms,
         run_day=_run_day)
 
-    safe_grey = [r for r in all_rows if r.get("band") in ("safe", "grey")]
+    # Z″가 없는 safe/grey는 구간 근거를 확인할 수 없어 핵심
+    # 후보로 쓰지 않는다(숨은 진주와 같은 기준).
+    safe_grey = [r for r in all_rows
+                 if r.get("band") in ("safe", "grey")
+                 and r.get("z2") is not None]
     if liquidity_ranking_failed:
         # 순위 조회 실패: 핵심 대기열을 비운다. 시장 자료가 있는
         # 다른 출처 종목을 핵심으로 라벨링하지 않는다.
@@ -700,12 +860,21 @@ def build_candidates(rows: dict[str, dict] | list[dict],
     elif liquidity_seed_codes is not None:
         _seeds = ([liquidity_seed_codes]
                   if isinstance(liquidity_seed_codes, (str, bytes))
-                  else liquidity_seed_codes)
-        seed_codes = [normalize_stock_code(c) for c in _seeds]
+                  else liquidity_seed_codes
+                  if hasattr(liquidity_seed_codes, "__iter__")
+                  else [])
+        # 숫자 씨앗 123을 "000123"으로 읽지 않는다. 순위 코드는
+        # 문자열이므로 문자열 아닌 항목은 버린다.
+        _seeds = [c for c in _seeds if isinstance(c, (str, bytes))]
+        # 중복 씨앗이 대기열을 같은 종목으로 채우지 않게 순서를
+        # 유지하며 한 번만 센다.
+        seed_codes = list(dict.fromkeys(
+            normalize_stock_code(c) for c in _seeds))
         seed_order = {code: i for i, code in enumerate(seed_codes)}
         core_seed = [by_code[code] for code in seed_codes
                      if code in by_code
-                     and by_code[code].get("band") in ("safe", "grey")]
+                     and by_code[code].get("band") in ("safe", "grey")
+                     and by_code[code].get("z2") is not None]
         core_seed.sort(key=lambda r: (
             -((_market_metric(market.get(r["stock_code"])) or {}).get(
                 "avg_trading_value_20d_krw") or 0),
@@ -938,8 +1107,9 @@ def build_candidates(rows: dict[str, dict] | list[dict],
     }
 
 
-def _bars_metric(bars: list[dict], today: date) -> tuple[dict, dict]:
-    verdict = evaluate_short_term(bars, today=today)
+def _bars_metric(bars: list[dict], today: date,
+                 calendar: list[str] | None = None) -> tuple[dict, dict]:
+    verdict = evaluate_short_term(bars, today=today, calendar=calendar)
     completed = [b for b in bars
                  if str(b.get("date") or "").replace("-", "")[:8]
                  < today.strftime("%Y%m%d")]
@@ -974,7 +1144,7 @@ def collect_candidate_inputs(rows: dict[str, dict], client,
     대기열 15개를 채우면 멈춘다. 관심 급증 씨앗도 순위 종목의
     일봉으로 검증한다. 주문은 하지 않는다.
     """
-    today = date.fromisoformat(run_date) if run_date else date.today()
+    today = date.fromisoformat(run_date) if run_date else kst_today()
     held_codes = _code_set(held_codes)
     banned_codes = _code_set(banned_codes)
     # 오늘 이미 계획·주문한 신규 종목과 자리 예약 종목은 다시
@@ -986,21 +1156,41 @@ def collect_candidate_inputs(rows: dict[str, dict], client,
                 | prior_codes | reserved)
     # 숨은 진주 예비 순서에도 ML 후순위를 적용해, 브레이크 종목만
     # 먼저 확인하다 대기열이 차서 비브레이크 종목을 못 보는 일을 막는다.
-    by_code = {code: annotate_ml_brake(normalize_row(row), ml_scores)
-               for code, row in rows.items()}
+    # 키 표기 변형("005930"/"A005930") 중복은 정규화 코드로
+    # 합치고 더 나쁜 행을 남긴다. 키와 행 코드가 다르면 행
+    # 코드를 기준으로 삼아 제외 집합과 어긋나지 않게 한다.
+    by_code: dict[str, dict] = {}
+    for row in (rows.values() if isinstance(rows, dict) else []):
+        if not isinstance(row, dict):
+            continue
+        normalized = annotate_ml_brake(normalize_row(row), ml_scores)
+        code = normalized["stock_code"]
+        if not code:
+            continue
+        prev = by_code.get(code)
+        by_code[code] = (_worse_row(prev, normalized, today=today)
+                         if prev else normalized)
     market: dict[str, dict] = {}
     short_terms: dict[str, dict] = {}
     disclosures: dict[str, dict] = {}
     fetch_counts = Counter()
 
+    calendar_box: dict = {}
+
     def fetch_bars(codes: list[str]) -> None:
+        if "calendar" not in calendar_box:
+            # 거래일 달력은 수집 1회당 한 번만 조회한다.
+            calendar_box["calendar"] = fetch_calendar(client, today) \
+                if client is not None else None
+            fetch_counts["calendar_calls"] += 1
         for code in dict.fromkeys(codes):
             if code in market or code in short_terms:
                 continue
             fetch_counts["daily_bars_calls"] += 1
             try:
                 bars = client.daily_bars(code)
-                metric, verdict = _bars_metric(bars, today)
+                metric, verdict = _bars_metric(bars, today,
+                                               calendar_box["calendar"])
                 market[code] = metric
                 short_terms[code] = verdict
             except Exception as e:  # 한 종목 실패는 그 종목만 연기
@@ -1014,7 +1204,10 @@ def collect_candidate_inputs(rows: dict[str, dict], client,
         fetch_counts["disclosure_batches"] += 1
         fetch_counts["disclosure_codes"] += len(missing)
         try:
-            disclosures.update(disclosure_checker(missing))
+            checked = disclosure_checker(missing)
+            if not isinstance(checked, dict):
+                raise TypeError("공시 확인 결과 모양이 깨짐")
+            disclosures.update(checked)
         except Exception:
             # 공시 확인 실패 종목은 경고 미확인으로 남아 큐에 들지 못한다.
             fetch_counts["disclosure_failures"] += 1
@@ -1024,8 +1217,12 @@ def collect_candidate_inputs(rows: dict[str, dict], client,
     if client is not None and hasattr(client, "trading_value_ranking"):
         try:
             ranking = client.trading_value_ranking()
-            seed_codes = [normalize_stock_code(r.get("stock_code"))
-                          for r in ranking if r.get("stock_code")]
+            seed_codes = list(dict.fromkeys(
+                normalize_stock_code(r.get("stock_code"))
+                for r in ranking
+                if isinstance(r, dict)
+                and isinstance(r.get("stock_code"), (str, bytes))
+                and r.get("stock_code")))
             fetch_counts["ranking_rows"] = len(seed_codes)
             if not seed_codes:
                 ranking_failed = True
@@ -1041,6 +1238,7 @@ def collect_candidate_inputs(rows: dict[str, dict], client,
         core_seed = [c for c in seed_codes
                      if c in by_code
                      and by_code[c].get("band") in ("safe", "grey")
+                     and by_code[c].get("z2") is not None
                      and c not in excluded][:CORE_SEED_SIZE]
         fetch_bars(core_seed)
         fetch_bars([c for c in seed_codes if c in by_code][:SURGE_WATCH_SIZE])

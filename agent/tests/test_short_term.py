@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import date
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from daily_run import run_daily  # noqa: E402
@@ -54,13 +55,22 @@ class ParseBarsTest(unittest.TestCase):
         c._post = fake_post
         out = c.daily_bars("005930", base_dt="20261230")
         self.assertEqual(seen["api_id"], "ka10081")
+        # 깨진 행 손상 정보가 클라이언트 경계를 살아남아야 한다.
+        def fake_post_broken(path, body, api_id):
+            return {"return_code": 0, "stk_dt_pole_chart_qry": [
+                {"dt": "20261230", "cur_prc": "", "trde_qty": "100"},
+                {"dt": "20261229", "cur_prc": "10000", "trde_qty": "100"}]}
+        c._post = fake_post_broken
+        out = c.daily_bars("005930", base_dt="20261230")
+        self.assertEqual([d.strftime("%Y%m%d") for d in out.invalid_dates],
+                         ["20261230"])
         self.assertEqual(seen["body"]["upd_stkpc_tp"], "1")  # 수정주가
         self.assertEqual(out[0]["close"], 10000)
 
 
 class EvaluateTest(unittest.TestCase):
     def test_flat_passes_with_liquidity_cap(self):
-        v = evaluate(flat())
+        v = evaluate(flat(), today=date(2026, 3, 15))
         self.assertEqual(v["decision"], "PASS")
         self.assertEqual(v["multiplier"], 1.0)
         # 평균 거래대금 100억 x 0.1% = 1,000만원
@@ -68,28 +78,28 @@ class EvaluateTest(unittest.TestCase):
         self.assertEqual(v["indicators"]["return_1d_pct"], 0.0)
 
     def test_shock_down_defers(self):
-        v = evaluate(bars([10_000] * 69 + [9_200]))  # 전일 -8%
+        v = evaluate(bars([10_000] * 69 + [9_200]), today=date(2026, 3, 15))  # 전일 -8%
         self.assertEqual(v["decision"], "DEFER")
         self.assertIn("급락", v["reasons"][0])
 
     def test_shock_up_defers(self):
-        v = evaluate(bars([10_000] * 69 + [11_100]))  # 전일 +11%
+        v = evaluate(bars([10_000] * 69 + [11_100]), today=date(2026, 3, 15))  # 전일 +11%
         self.assertEqual(v["decision"], "DEFER")
 
     def test_five_day_drop_defers(self):
         closes = [10_000] * 65 + [9_700, 9_400, 9_100, 8_900, 8_700]
-        v = evaluate(bars(closes))  # 5일 -13%, 전일은 -2.2%
+        v = evaluate(bars(closes), today=date(2026, 3, 15))  # 5일 -13%, 전일은 -2.2%
         self.assertEqual(v["decision"], "DEFER")
         self.assertIn("5일", v["reasons"][0])
 
     def test_drawdown_defers(self):
         closes = [10_000] * 10 + [14_000] + [9_700] * 59  # 고점 대비 -30.7%
-        v = evaluate(bars(closes))
+        v = evaluate(bars(closes), today=date(2026, 3, 15))
         self.assertEqual(v["decision"], "DEFER")
         self.assertIn("낙폭", v["reasons"][0])
 
     def test_penny_streak_excludes(self):
-        v = evaluate(bars([900] * 70))
+        v = evaluate(bars([900] * 70), today=date(2026, 3, 15))
         self.assertEqual(v["decision"], "EXCLUDE")
         self.assertEqual(v["indicators"]["below_1000_streak_days"], 70)
 
@@ -100,7 +110,7 @@ class EvaluateTest(unittest.TestCase):
         for i in range(20):
             price = int(price * (1.03 if i % 2 == 0 else 0.97))
             closes.append(price)
-        v = evaluate(bars(closes))
+        v = evaluate(bars(closes), today=date(2026, 3, 15))
         self.assertGreater(v["indicators"]["volatility_ratio"], 1.25)
         self.assertIn(v["multiplier"], (1.5, 2.0))
 
@@ -110,23 +120,22 @@ class EvaluateTest(unittest.TestCase):
 
 
     def test_today_incomplete_bar_removed(self):
-        from datetime import date
-        rows = flat(70) + [{"date": "20261230", "close": 5000.0,
+        rows = flat(70) + [{"date": "20260315", "close": 5000.0,
                             "volume": 1.0, "trading_value": 5000.0}]
-        kept = drop_today_bar(rows, today=date(2026, 12, 30))
+        kept = drop_today_bar(rows, today=date(2026, 3, 15))
         self.assertEqual(len(kept), 70)
-        v = evaluate(rows, today=date(2026, 12, 30))
+        v = evaluate(rows, today=date(2026, 3, 15))
         # 오늘 -50% 미완성 봉이 판정에 들어가지 않는다
         self.assertEqual(v["decision"], "PASS")
         self.assertEqual(v["indicators"]["bars"], 70)
 
     def test_60d_indicators_none_below_61_bars(self):
-        v = evaluate(flat(40))
+        v = evaluate(flat(40), today=date(2026, 2, 13))
         self.assertIsNone(v["indicators"]["volatility_60d_pct"])
         self.assertIsNone(v["indicators"]["volatility_ratio"])
         self.assertIsNone(v["indicators"]["drawdown_60d_pct"])
         self.assertIsNotNone(v["indicators"]["volatility_20d_pct"])
-        v61 = evaluate(flat(61))
+        v61 = evaluate(flat(61), today=date(2026, 3, 6))
         self.assertIsNotNone(v61["indicators"]["drawdown_60d_pct"])
 
     def test_apply_only_shrinks(self):
@@ -135,12 +144,11 @@ class EvaluateTest(unittest.TestCase):
         shrink = {"decision": "PASS", "multiplier": 2.0,
                   "order_cap_krw": 300_000}
         w, amt = apply_short_term(10.0, 1_000_000, shrink)
-        self.assertEqual(w, 5.0)
         self.assertEqual(amt, 300_000)  # 유동성 상한이 더 작다
-        # 배수가 1 미만으로 와도 비중을 늘리지 않는다
+        self.assertEqual(w, 3.0)  # 상한 비율만큼 비중도 함께 준다
+        # 배수가 1 미만인 판정은 깨진 판정이라 0으로 막는다
         bad = {"decision": "PASS", "multiplier": 0.5, "order_cap_krw": None}
-        self.assertEqual(apply_short_term(10.0, 1_000_000, bad),
-                         (10.0, 1_000_000))
+        self.assertEqual(apply_short_term(10.0, 1_000_000, bad), (0.0, 0))
 
 
 SCORES = {
@@ -153,7 +161,7 @@ SCORES = {
 
 class DailyRunShortTermTest(unittest.TestCase):
     def test_deferred_stock_not_ordered_and_logged(self):
-        verdicts = {"005930": evaluate(bars([10_000] * 69 + [9_200]))}
+        verdicts = {"005930": evaluate(bars([10_000] * 69 + [9_200]), today=date(2026, 3, 15))}
 
         class FakeClient:
             mock = True
@@ -190,7 +198,7 @@ class DailyRunShortTermTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             run_daily(["005930"], scores=SCORES, log_dir=d,
                       run_date="2026-12-30",
-                      short_term_results={"005930": evaluate(flat())})
+                      short_term_results={"005930": evaluate(flat(), today=date(2026, 3, 15))})
             out = os.path.join(d, "ops_summary.json")
             payload = export(log_dir=d, out_path=out)
             self.assertEqual(payload["operating_days"], 1)

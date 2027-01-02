@@ -1225,8 +1225,11 @@ class LogAppendLockTest(unittest.TestCase):
         from order_ledger import append_order_intent, order_submit_lock
         with tempfile.TemporaryDirectory() as td:
             with order_submit_lock(td, timeout=1.0):
+                from order_ledger import intent_fields
                 self.assertTrue(append_order_intent(
-                    td, "intraday-20261231.jsonl", {"n": 1}))
+                    td, "intraday-20261231.jsonl",
+                    {"date": "2026-12-31", "stock_code": "005930", "n": 1,
+                     **intent_fields("sell", "intent-lock")}))
             with open(os.path.join(td, "intraday-20261231.jsonl"),
                       encoding="utf-8") as f:
                 self.assertEqual([json.loads(line)["n"] for line in f],
